@@ -1,0 +1,301 @@
+import { DRINKS, LIMITS, byId, itemTitle, itemMods } from './menu.js';
+import { drinkIcon, esc, toast, registerServiceWorker, replay, chime } from './common.js';
+import { CUP_MARK } from './mark.js';
+import { mountOptions, defaults, tidy } from './options.js';
+
+// The phone sends its order to the server (functions/api), and the iPad picks it up within seconds.
+// Then this page follows the order: Received → Brewing → Ready, as the barista ticks drinks off.
+const $ = (id) => document.getElementById(id);
+const NAME_KEY = 'hbcoffee.me.name';
+const MINE_KEY = 'hbcoffee.me.orders';
+const MINE_FOR_MS = 4 * 3600000;
+const POLL_MS = 4000;
+
+const cart = [];
+let editing = null; // index in cart being changed, or null for a new drink
+let open = true;
+$('lockup').innerHTML = `${CUP_MARK}<span><b>Hebrews</b><small>Heartbeat coffee</small></span>`;
+$('name').value = localStorage.getItem(NAME_KEY) ?? '';
+
+const describe = (it) => itemMods(it).map((m) => m.label).concat(it.note ? [`“${it.note}”`] : []).join(' · ');
+
+function renderDrinks() {
+	const counts = {};
+	for (const it of cart) counts[it.drink] = (counts[it.drink] ?? 0) + 1;
+	$('drinks').innerHTML = DRINKS.map(
+		(d, i) => `<button type="button" class="drink" style="--i:${i}" data-drink="${d.id}">${drinkIcon(d, 64)}<span>${esc(d.label)}</span>${counts[d.id] ? `<b class="count">${counts[d.id]}</b>` : ''}</button>`,
+	).join('');
+	const wasHidden = $('bar').hidden;
+	$('bar').hidden = cart.length === 0;
+	$('review').textContent = `Review order · ${cart.length} drink${cart.length === 1 ? '' : 's'}`;
+	if (wasHidden && cart.length) replay($('bar'), 'in');
+}
+
+// ---------- Is the cart taking phone orders? ----------
+async function checkOpen() {
+	try {
+		const res = await fetch('/api/status', { cache: 'no-store' });
+		open = (await res.json()).open;
+	} catch {
+		open = true; // offline: let them try, and say so if it fails
+	}
+	$('closed').hidden = open;
+	updateSend();
+}
+
+// ---------- Choose a drink ----------
+const options = mountOptions($('options'), (d) => ($('pickSummary').textContent = [itemTitle(d), describe(d)].filter(Boolean).join(' · ')));
+function openPick(item, index) {
+	editing = index;
+	const drink = byId(DRINKS, item.drink);
+	$('pickIcon').innerHTML = `<span class="steamy">${drinkIcon(drink, 60)}</span>`;
+	$('pickTitle').textContent = drink.label;
+	$('pickAdd').textContent = index === null ? 'Add to order' : 'Save';
+	options.show(item);
+	$('pickSummary').textContent = [itemTitle(item), describe(item)].filter(Boolean).join(' · ');
+	$('pickSheet').showModal();
+	$('options').scrollTop = 0;
+}
+$('drinks').addEventListener('click', (e) => {
+	const id = e.target.closest('[data-drink]')?.dataset.drink;
+	if (!id) return;
+	if (cart.length >= LIMITS.items) return toast(`One order can have up to ${LIMITS.items} drinks.`);
+	openPick(defaults(id), null);
+});
+$('pickAdd').addEventListener('click', () => {
+	const item = tidy(options.draft());
+	if (editing === null) cart.push(item);
+	else cart[editing] = item;
+	$('pickSheet').close();
+	renderDrinks();
+	renderCart();
+	if (editing === null) replay(document.querySelector(`.drink[data-drink="${item.drink}"] .count`), 'pop');
+	else $('cartSheet').showModal();
+});
+
+// ---------- Review and send ----------
+function renderCart() {
+	$('cart').innerHTML = cart
+		.map(
+			(it, i) => `<li>${drinkIcon(byId(DRINKS, it.drink), 46)}<div data-edit="${i}"><b>${esc(itemTitle(it))}</b><span>${esc(describe(it))}</span></div><button type="button" data-rm="${i}" aria-label="Remove ${esc(itemTitle(it))}">×</button></li>`,
+		)
+		.join('');
+	updateSend();
+}
+let sending = false;
+function updateSend() {
+	$('send').disabled = sending || !open || !cart.length || !$('name').value.trim();
+	$('send').textContent = sending ? 'Sending…' : open ? 'Send order' : 'Phone orders are closed';
+}
+$('name').addEventListener('input', updateSend);
+$('review').addEventListener('click', () => {
+	renderCart();
+	checkOpen();
+	$('cartSheet').showModal();
+});
+$('cart').addEventListener('click', (e) => {
+	const rm = e.target.closest('[data-rm]');
+	if (rm) {
+		cart.splice(Number(rm.dataset.rm), 1);
+		renderCart();
+		renderDrinks();
+		if (!cart.length) $('cartSheet').close();
+		return;
+	}
+	const edit = e.target.closest('[data-edit]');
+	if (edit) {
+		$('cartSheet').close();
+		openPick(cart[Number(edit.dataset.edit)], Number(edit.dataset.edit));
+	}
+});
+
+$('cartForm').addEventListener('submit', async (e) => {
+	e.preventDefault();
+	const name = $('name').value.replace(/\s+/g, ' ').trim();
+	if (!name || !cart.length || sending) return;
+	localStorage.setItem(NAME_KEY, name);
+	sending = true;
+	updateSend();
+	try {
+		const res = await fetch('/api/orders', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name, items: cart }) });
+		const data = await res.json().catch(() => ({}));
+		if (!res.ok) {
+			if (res.status === 409) {
+				open = false;
+				$('closed').hidden = false;
+			}
+			throw new Error(data.error ?? 'That didn’t go through. Please try again.');
+		}
+		remember({ id: data.id, name: data.name, items: data.items, status: data.status, at: Date.now() });
+		cart.length = 0;
+		$('name').blur();
+		$('cartSheet').close();
+		renderDrinks();
+		follow(data.id);
+	} catch (err) {
+		toast(err instanceof TypeError ? 'No connection. Check your Wi-Fi and try again.' : err.message, { ms: 4500 });
+	} finally {
+		sending = false;
+		updateSend();
+	}
+});
+
+// ---------- My orders (kept on this phone for a few hours) ----------
+function mine() {
+	try {
+		const list = JSON.parse(localStorage.getItem(MINE_KEY) ?? '[]');
+		return list.filter((o) => Date.now() - o.at < MINE_FOR_MS);
+	} catch {
+		return [];
+	}
+}
+function remember(order) {
+	const list = mine().filter((o) => o.id !== order.id);
+	list.push(order);
+	localStorage.setItem(MINE_KEY, JSON.stringify(list.slice(-5)));
+}
+function renderMine() {
+	const live = mine().filter((o) => o.status !== 'cancelled' && o.status !== 'gone');
+	const last = live.at(-1);
+	$('mine').hidden = !last;
+	if (last) $('mine').textContent = last.status === 'ready' ? `${last.name}, your order is ready ›` : `Follow your order (${label(last.status)}) ›`;
+}
+$('mine').addEventListener('click', () => {
+	const last = mine().at(-1);
+	if (last) follow(last.id);
+});
+
+// ---------- Follow an order ----------
+const label = (s) => ({ new: 'received', making: 'brewing', ready: 'ready', cancelled: 'cancelled' })[s] ?? s;
+const ART = {
+	// The cup mark on its own; the cube drops in as the order is received, steam rises while it's brewing.
+	new: () => CUP_MARK,
+	making: () => `${CUP_MARK}<svg class="track-steam" viewBox="0 0 40 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true"><path class="steam" d="M10 22c-4-5 4-8 0-14"/><path class="steam" d="M20 22c-4-5 4-8 0-14"/><path class="steam" d="M30 22c-4-5 4-8 0-14"/></svg>`,
+	ready: () => CUP_MARK,
+	cancelled: () => CUP_MARK,
+};
+const KICKER = {
+	new: 'Order received',
+	making: 'He’s brewing it now',
+	ready: 'Ready! Come and grab it',
+	cancelled: 'This order was cancelled',
+};
+const NOTE = {
+	new: 'Keep this page open. It updates by itself.',
+	making: 'Keep this page open. It updates by itself.',
+	ready: 'Enjoy! Say hi to the barista.',
+	cancelled: 'Please check with the barista at the coffee cart.',
+};
+
+let following = null;
+let pollTimer = null;
+let shown = null;
+
+function renderTrack(order) {
+	const s = order.status;
+	const changed = shown !== s;
+	shown = s;
+	$('track').dataset.status = s;
+	$('trackName').textContent = order.name;
+	$('trackKicker').textContent = KICKER[s] ?? '';
+	$('trackNote').textContent = NOTE[s] ?? '';
+	const at = ['new', 'making', 'ready'].indexOf(s);
+	for (const li of $('steps').children) {
+		const i = ['new', 'making', 'ready'].indexOf(li.dataset.step);
+		li.classList.toggle('done', at >= 0 && i <= at);
+		li.classList.toggle('now', i === at);
+	}
+	$('trackItems').innerHTML = order.items.map((it) => `<li>${drinkIcon(byId(DRINKS, it.drink), 36)}<span><b>${esc(itemTitle(it))}</b>${describe(it) ? `<small>${esc(describe(it))}</small>` : ''}</span></li>`).join('');
+	if (changed) {
+		$('trackArt').innerHTML = ART[s]?.() ?? CUP_MARK;
+		replay($('trackArt'), s === 'ready' ? 'cheer' : 'drop');
+		if (s === 'ready') {
+			navigator.vibrate?.([120, 80, 120]);
+			chime();
+			confetti();
+		}
+	}
+}
+
+function confetti() {
+	if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+	const box = document.createElement('div');
+	box.className = 'confetti';
+	box.innerHTML = Array.from({ length: 26 }, (_, i) => {
+		const x = (Math.random() * 2 - 1) * 46;
+		const r = Math.round(Math.random() * 720 - 360);
+		const d = 900 + Math.random() * 700;
+		return `<i style="--x:${x}vw;--r:${r}deg;--d:${d}ms;--delay:${i * 18}ms" class="${i % 3 === 0 ? 'sq' : ''}"></i>`;
+	}).join('');
+	$('track').append(box);
+	setTimeout(() => box.remove(), 2200);
+}
+
+async function poll() {
+	clearTimeout(pollTimer);
+	const id = following;
+	if (!id) return;
+	try {
+		const res = await fetch(`/api/orders/${id}`, { cache: 'no-store' });
+		if (res.status === 404) {
+			update(id, { status: 'gone' });
+			return closeTrack();
+		}
+		if (res.ok) {
+			const data = await res.json();
+			update(id, { status: data.status });
+			if (following === id) renderTrack({ ...data, id });
+			if (data.status === 'ready' || data.status === 'cancelled') return; // nothing more will change
+		}
+	} catch {}
+	if (following === id && !document.hidden) pollTimer = setTimeout(poll, POLL_MS);
+}
+function update(id, patch) {
+	const list = mine();
+	const o = list.find((x) => x.id === id);
+	if (!o) return;
+	Object.assign(o, patch);
+	localStorage.setItem(MINE_KEY, JSON.stringify(list));
+}
+
+function follow(id) {
+	const o = mine().find((x) => x.id === id);
+	if (!o) return;
+	following = id;
+	shown = null;
+	renderTrack(o);
+	$('track').hidden = false;
+	$('page').hidden = true;
+	$('bar').hidden = true;
+	window.scrollTo(0, 0);
+	poll();
+}
+function closeTrack() {
+	following = null;
+	clearTimeout(pollTimer);
+	$('track').hidden = true;
+	$('page').hidden = false;
+	renderDrinks();
+	renderMine();
+	replay($('lockup'), 'drop');
+}
+$('newOrder').addEventListener('click', closeTrack);
+document.addEventListener('visibilitychange', () => {
+	if (document.hidden) return;
+	if (following) poll();
+	else checkOpen();
+});
+
+for (const d of document.querySelectorAll('dialog')) {
+	d.addEventListener('click', (e) => {
+		if (e.target === d || e.target.closest('[data-close]')) d.close();
+	});
+}
+
+renderDrinks();
+renderMine();
+checkOpen();
+// Came back to the page with an order on the go: pick up where they left off.
+const current = mine().filter((o) => o.status === 'new' || o.status === 'making').at(-1);
+if (current) follow(current.id);
+registerServiceWorker();

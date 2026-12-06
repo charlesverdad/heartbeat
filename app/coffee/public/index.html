@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+	<title>Hebrews · Heartbeat Church coffee</title>
+	<meta name="description" content="Hebrews: the Heartbeat Church coffee cart. He brews; you sip.">
+	<meta name="theme-color" content="#ffffff">
+	<meta name="apple-mobile-web-app-capable" content="yes">
+	<meta name="mobile-web-app-capable" content="yes">
+	<meta name="apple-mobile-web-app-status-bar-style" content="default">
+	<meta name="apple-mobile-web-app-title" content="Hebrews">
+	<link rel="manifest" href="/manifest.webmanifest">
+	<link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+	<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+	<link rel="preload" href="/fonts/InterTight-700.woff2" as="font" type="font/woff2" crossorigin>
+	<link rel="stylesheet" href="/app.css">
+	<link rel="stylesheet" href="/station.css">
+	<script type="module" src="/station.js"></script>
+</head>
+<body>
+	<header class="bar">
+		<div class="wordmark drop" id="wordmark"></div>
+		<div class="bar-tools">
+			<button class="btn" id="showQR" type="button">
+				<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="2" width="6" height="6" rx="1"/><rect x="12" y="2" width="6" height="6" rx="1"/><rect x="2" y="12" width="6" height="6" rx="1"/><path d="M12 12h2v2h-2zM16 16h2v2h-2zM16 12h2M12 16v2"/></svg>
+				Order by phone
+			</button>
+			<div class="switcher" role="tablist" aria-label="View">
+				<span class="switcher-thumb" aria-hidden="true"></span>
+				<button role="tab" type="button" data-view="order" aria-selected="true" aria-controls="orderView">Order</button>
+				<button role="tab" type="button" data-view="barista" aria-selected="false" aria-controls="barista">Barista <span class="badge num" id="badge" hidden></span></button>
+			</div>
+		</div>
+	</header>
+
+	<main class="order-view" id="orderView">
+		<section class="drinks-pane" aria-label="Drinks">
+			<div class="drinks" id="drinks"></div>
+		</section>
+
+		<section class="build-pane" aria-label="This order">
+			<div class="build-card">
+				<div class="hello" id="hello">
+					<div class="hello-mark" id="helloMark"></div>
+					<h1>What can He brew you?</h1>
+					<p>Pick a drink to start an order.</p>
+				</div>
+				<div class="build-head" id="buildHead" hidden></div>
+				<div class="options" id="options"></div>
+			</div>
+			<form class="finish" id="finish" autocomplete="off">
+				<ul class="tray" id="tray" aria-label="Drinks already in this order"></ul>
+				<div class="finish-row">
+					<input id="name" class="name-input" maxlength="24" placeholder="Name" autocapitalize="words" spellcheck="false" enterkeyhint="done" aria-label="Name for the order">
+					<button class="btn" id="another" type="button" disabled>+ Another</button>
+					<button class="btn primary" id="add" type="submit" disabled>Add to list</button>
+				</div>
+			</form>
+		</section>
+	</main>
+
+	<div class="scrim" id="scrim" hidden></div>
+
+	<aside class="barista" id="barista" aria-label="Barista" aria-hidden="true" inert>
+		<header class="barista-head">
+			<div>
+				<h2>Brewing</h2>
+				<p class="barista-count num" id="count"></p>
+			</div>
+			<div class="barista-tools">
+				<button class="btn" type="button" id="history">History</button>
+				<button class="btn close" type="button" id="closeBarista" aria-label="Back to ordering">
+					<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M8 4l6 6-6 6"/></svg>
+				</button>
+			</div>
+		</header>
+		<div class="phone-row">
+			<button class="toggle" id="phoneToggle" type="button" role="switch" aria-checked="false">
+				<span class="toggle-text"><b>Phone orders</b><span id="phoneState">Off</span></span>
+				<span class="sw" aria-hidden="true"></span>
+			</button>
+		</div>
+		<div class="todo" id="todo"></div>
+		<details class="done" id="doneBox">
+			<summary><span>Done today</span><span class="num" id="doneCount"></span></summary>
+			<ul class="done-list" id="doneList"></ul>
+		</details>
+	</aside>
+
+	<dialog class="poster" id="qrDialog" aria-labelledby="qrTitle">
+		<div class="poster-body">
+			<div class="wordmark" id="posterMark"></div>
+			<h2 id="qrTitle">Order from your phone</h2>
+			<div class="poster-qr" id="posterQR"></div>
+			<ol class="poster-steps">
+				<li><b>1</b>Scan with your phone’s camera</li>
+				<li><b>2</b>Choose your drink and add your name</li>
+				<li><b>3</b>We’ll show you when it’s ready</li>
+			</ol>
+			<p class="poster-url num" id="posterURL"></p>
+			<p class="poster-off" id="posterOff" hidden>Phone orders are off. <button type="button" id="posterOn">Turn them on</button></p>
+		</div>
+		<div class="poster-actions">
+			<button class="btn" type="button" id="printQR">Print</button>
+			<button class="btn primary" type="button" data-close>Done</button>
+		</div>
+	</dialog>
+
+	<dialog class="pin" id="pinDialog" aria-labelledby="pinTitle">
+		<h2 id="pinTitle">Barista PIN</h2>
+		<p>Phone orders need the barista PIN, once on this iPad.</p>
+		<div class="pin-dots" id="pinDots" aria-live="polite"></div>
+		<div class="keypad" id="keypad"></div>
+		<button class="btn" type="button" data-close>Cancel</button>
+	</dialog>
+
+	<dialog class="sheet" id="historyDialog" aria-labelledby="historyTitle">
+		<header class="sheet-head">
+			<div>
+				<h2 id="historyTitle">History</h2>
+				<p>Kept on this iPad for 6 months.</p>
+			</div>
+			<div class="sheet-tools">
+				<button class="btn" type="button" id="export">Export CSV</button>
+				<button class="btn primary" type="button" data-close>Done</button>
+			</div>
+		</header>
+		<div class="history" id="historyBody"></div>
+	</dialog>
+
+	<div class="update" id="update" hidden>
+		<span>A new version is ready.</span>
+		<button type="button" id="updateBtn">Update</button>
+	</div>
+</body>
+</html>

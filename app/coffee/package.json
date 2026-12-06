@@ -1,0 +1,13 @@
+{
+	"name": "heartbeat-coffee",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"build": "node build.mjs",
+		"dev": "node build.mjs && wrangler d1 migrations apply coffee --local && wrangler pages dev --port 8788 --binding STATION_PIN=1234",
+		"test": "node --test test/*.test.mjs"
+	},
+	"devDependencies": {
+		"wrangler": "4.171.0"
+	}
+}
