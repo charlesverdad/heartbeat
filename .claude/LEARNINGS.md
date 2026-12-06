@@ -837,3 +837,6 @@ Decided by Opus 5.5, for Charles's request to "only correct a few" lines:
 - **Service worker precache on Pages:** cache the clean URLs (`/`, `/order`); Pages 308s `*.html`. Never cache `/api/`.
 - **Flex row in a grid cell overflowing:** an `<input>`'s intrinsic width sets the grid item's min-content; give the input `flex: 1 1 0; width: 0` and the grid `minmax(0, 1fr)`.
 - **chrome-devtools MCP may never connect;** puppeteer-core in the scratchpad driving system Chrome is a quick fallback.
+- **D1 race-free gates:** put the condition in the write (`INSERT ... SELECT ... WHERE (SELECT value FROM meta ...) = '1'`, then check `meta.changes`), and count rate-limit attempts by inserting first and counting in the same `batch` (transactional). A read-then-write check let Codex land 16 guesses past an 8-try limit.
+- **zsh doesn't word-split `$VAR`:** `curl $P` with `P='-H x: y'` sends one bogus argument. Quote headers inline.
+- **Keychain secret into a header without printing it:** `security find-generic-password -s NAME -w | sed 's/^/x-header: /' | curl -H @- URL`.
