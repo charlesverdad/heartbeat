@@ -20,10 +20,11 @@ Decided by Opus 5.5:
    ready). Deleting a phone order on the iPad tells the phone it was cancelled.
 5. **Phone orders are gated**: accepted only while the barista's switch is on and the iPad synced in the last 2
    minutes. No one can order into an empty cart.
-6. **Barista PIN** (4 digits, Pages secret `STATION_PIN`, from the keychain item `heartbeat-coffee-station-pin`)
+6. **Barista PIN** (6 digits after the Codex review; was 4, Pages secret `STATION_PIN`, from the keychain item `heartbeat-coffee-station-pin`)
    protects the station API. Entered once per iPad; a changed PIN switches phone orders off on the iPad and asks
-   again. 8 wrong tries per 10 min per IP.
-7. **Abuse limits**: 4 orders per phone (hashed IP) per 10 min, 200 per hour overall; names ≤24 chars, ≤8 drinks,
+   again. 8 wrong tries per 10 min per IP, 20 across all IPs; past that only IPs that used the right PIN in the
+   last week (the iPad) may try, so rotating IPs can neither search the PIN nor lock the barista out.
+7. **Abuse limits**: 4 orders per phone (a random device id, hashed) and 30 per IP per 10 min (church Wi-Fi is one IP), 200 per hour overall; names ≤24 chars, ≤8 drinks,
    drinks validated by the same `cleanItem` the iPad uses. Phone orders are deleted after 7 days.
 8. **Separate preview database** (`coffee-preview`), so PR previews can't put orders on the real iPad.
 9. **The scan-a-code flow was removed** (codec.js, jsQR, camera permission): the server replaces it.
@@ -33,6 +34,15 @@ Decided by Opus 5.5:
     the order's name flying to the Barista tab, ticket arrival bounce, tick bursts, finished tickets sliding away,
     a progress line and confetti on the phone when ready, a chime on new phone orders and on ready. All of it off
     under reduced motion.
+
+## Review fixes (Codex, PR #60), decided by Opus 5.5
+
+All seven Codex findings were real and fixed: atomic PIN attempt counting + station-wide budget + 6-digit PIN;
+the "open" check moved into the INSERT (no stranded orders when the barista closes mid-request); statuses keep
+flowing to phones after phone orders are switched off; idempotency key on phone orders; phones keep polling
+(slower) after Ready/Cancelled so an Undo reaches them; updates are batched at 100 and the server refuses (never
+truncates) more; per-phone limit keyed on a device id instead of the shared Wi-Fi IP. GLM review could not run:
+NanoGPT's weekly quota was exhausted.
 
 ## v2 (2026-12-06), after Charles's feedback (1, 5, 6 and 7 superseded by v3)
 

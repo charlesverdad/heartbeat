@@ -8,7 +8,7 @@ import { qrSVG } from './qr.js';
 
 const $ = (id) => document.getElementById(id);
 const LATE_MIN = 8;
-const PIN_LEN = 4;
+const PIN_LEN = 6;
 const TICK = '<svg class="tick" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 10.5l3.5 3.5 7.5-8"/></svg>';
 
 const store = createStore(localStorage);
@@ -429,6 +429,7 @@ renderList();
 renderPhone();
 sync.resume();
 document.addEventListener('visibilitychange', () => !document.hidden && sync.resume());
+window.addEventListener('online', () => sync.resume());
 stayAwake();
 registerServiceWorker((reload) => {
 	$('update').hidden = false;

@@ -2,7 +2,7 @@
 //
 // Public (the phone):
 //   GET  /api/status            { open }  phone ordering is open while the barista has it on and the iPad is running
-//   POST /api/orders            { name, items }  ->  { id, name, items, status }
+//   POST /api/orders            { name, items, key }  ->  { id, name, items, status }   key: idempotency; header x-device: per-phone limit
 //   GET  /api/orders/:id        { name, items, status }  the phone polls this to follow its order
 // Station (the iPad, header x-station-pin):
 //   POST /api/station/sync      { open, after, updates: [{ id, status }] }  ->  { orders: [...new since after], cursor, open }
@@ -13,10 +13,14 @@ import { cleanItem, LIMITS } from '../../public/menu.js';
 const STATION_TIMEOUT_MS = 2 * 60 * 1000; // ordering closes by itself when the iPad stops syncing
 const KEEP_MS = 7 * 24 * 3600 * 1000; // phone orders are only a hand-off: keep a week
 const FIRST_SYNC_MS = 4 * 3600 * 1000; // a fresh iPad picks up open orders from the last 4 hours
-const PER_PHONE = { count: 4, ms: 10 * 60 * 1000 }; // orders per phone per 10 minutes
+const PER_PHONE = { count: 4, ms: 10 * 60 * 1000 }; // orders per phone (device id) per 10 minutes
+const PER_IP = { count: 30, ms: 10 * 60 * 1000 }; // orders per public IP (the church Wi-Fi is one IP) per 10 minutes
 const PER_HOUR = 200; // orders across everyone per hour
-const PIN_TRIES = { count: 8, ms: 10 * 60 * 1000 };
+const PIN_TRIES = { count: 8, ms: 10 * 60 * 1000 }; // per IP
+const PIN_BUDGET = 20; // wrong PINs across all IPs per 10 minutes; past it, only the paired iPad may try
+const TRUST_MS = 7 * 86400000; // an IP that used the right PIN stays trusted this long
 const STATUSES = ['new', 'making', 'ready', 'cancelled'];
+const MAX_UPDATES = 100; // sync.js sends at most this many; refusing more (not truncating) means none is silently dropped
 
 const json = (data, status = 200) =>
 	new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } });
@@ -62,10 +66,20 @@ async function status(env) {
 	return json({ open: isOpen(await meta(env), Date.now()) });
 }
 
+const CLOSED = 'Phone orders are closed right now. Please order at the coffee cart.';
+const KEY_RE = /^[A-Za-z0-9-]{8,64}$/;
+const publicOrder = (row) => ({ id: row.id, name: row.name, items: JSON.parse(row.items), status: row.status });
+
 async function placeOrder(request, env) {
 	const now = Date.now();
-	if (!isOpen(await meta(env), now)) return fail('Phone orders are closed right now. Please order at the coffee cart.', 409);
 	const body = await readJSON(request);
+	// A retry of an order that already went through (the response was lost on bad Wi-Fi): hand back the same order.
+	const key = typeof body?.key === 'string' && KEY_RE.test(body.key) ? body.key : null;
+	if (key) {
+		const prior = await env.DB.prepare('SELECT * FROM orders WHERE client_key = ?').bind(key).first();
+		if (prior) return json(publicOrder(prior), 200);
+	}
+	if (!isOpen(await meta(env), now)) return fail(CLOSED, 409);
 	const name = typeof body?.name === 'string' ? body.name.replace(/\s+/g, ' ').trim().slice(0, LIMITS.name) : '';
 	if (!name) return fail('Please add your name.');
 	if (!Array.isArray(body.items) || !body.items.length) return fail('Add at least one drink.');
@@ -77,37 +91,75 @@ async function placeOrder(request, env) {
 		return fail(String(message));
 	}
 	const client = await clientOf(request, env);
-	const [mine, all] = await env.DB.batch([
-		env.DB.prepare('SELECT COUNT(*) AS n FROM orders WHERE client = ? AND created_at > ?').bind(client, now - PER_PHONE.ms),
+	const rawDevice = request.headers.get('x-device') ?? '';
+	const device = KEY_RE.test(rawDevice) ? (await sha(`device|${rawDevice}|${env.STATION_PIN ?? ''}`)).slice(0, 24) : client;
+	const [mine, ip, all] = await env.DB.batch([
+		env.DB.prepare('SELECT COUNT(*) AS n FROM orders WHERE device = ? AND created_at > ?').bind(device, now - PER_PHONE.ms),
+		env.DB.prepare('SELECT COUNT(*) AS n FROM orders WHERE client = ? AND created_at > ?').bind(client, now - PER_IP.ms),
 		env.DB.prepare('SELECT COUNT(*) AS n FROM orders WHERE created_at > ?').bind(now - 3600 * 1000),
 	]);
-	if (mine.results[0].n >= PER_PHONE.count) return fail('That’s a lot of coffee! Please wait a few minutes before ordering again.', 429);
+	if (mine.results[0].n >= PER_PHONE.count || ip.results[0].n >= PER_IP.count)
+		return fail('That’s a lot of coffee! Please wait a few minutes before ordering again.', 429);
 	if (all.results[0].n >= PER_HOUR) return fail('The cart is very busy. Please order at the counter.', 429);
 	const id = newId();
-	await env.DB.batch([
-		env.DB.prepare('INSERT INTO orders (id, name, items, status, client, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)').bind(id, name, JSON.stringify(items), 'new', client, now, now),
-		env.DB.prepare('DELETE FROM orders WHERE created_at < ?').bind(now - KEEP_MS),
-	]);
+	// Open is re-checked inside the insert itself: if the barista closed ordering a moment ago (and the iPad has
+	// stopped syncing), the insert does nothing instead of leaving an order no one will see.
+	let inserted;
+	try {
+		[inserted] = await env.DB.batch([
+			env.DB.prepare(
+				`INSERT INTO orders (id, name, items, status, client, device, client_key, created_at, updated_at)
+				 SELECT ?, ?, ?, 'new', ?, ?, ?, ?, ?
+				 WHERE (SELECT value FROM meta WHERE key = 'open') = '1'
+				   AND CAST((SELECT value FROM meta WHERE key = 'seen') AS INTEGER) > ?`,
+			).bind(id, name, JSON.stringify(items), client, device, key, now, now, now - STATION_TIMEOUT_MS),
+			env.DB.prepare('DELETE FROM orders WHERE created_at < ?').bind(now - KEEP_MS),
+		]);
+	} catch (err) {
+		// Two retries with the same key raced: the other one won.
+		const prior = key && (await env.DB.prepare('SELECT * FROM orders WHERE client_key = ?').bind(key).first());
+		if (prior) return json(publicOrder(prior), 200);
+		throw err;
+	}
+	if (!inserted.meta.changes) return fail(CLOSED, 409);
 	return json({ id, name, items, status: 'new' }, 201);
 }
 
 async function getOrder(env, id) {
-	const row = await env.DB.prepare('SELECT name, items, status FROM orders WHERE id = ?').bind(id).first();
+	const row = await env.DB.prepare('SELECT id, name, items, status FROM orders WHERE id = ?').bind(id).first();
 	if (!row) return fail('Not found', 404);
-	return json({ name: row.name, items: JSON.parse(row.items), status: row.status });
+	return json(publicOrder(row));
 }
 
 // ---------- Station ----------
+// Every attempt is written down first, in the same transaction as the counts, so parallel guesses can't slip past
+// the limits; a right PIN deletes its own row. Past the station-wide budget only trusted IPs (the paired iPad) may try.
 async function stationAuth(request, env) {
 	if (!env.STATION_PIN) return fail('The barista PIN is not set up on the server.', 503);
 	const client = await clientOf(request, env);
 	const now = Date.now();
-	const tries = await env.DB.prepare('SELECT COUNT(*) AS n FROM pin_failures WHERE client = ? AND at > ?').bind(client, now - PIN_TRIES.ms).first();
-	if (tries.n >= PIN_TRIES.count) return fail('Too many wrong PINs. Wait ten minutes.', 429);
-	if (safeEqual(request.headers.get('x-station-pin') ?? '', env.STATION_PIN)) return null;
-	await env.DB.batch([
+	const since = now - PIN_TRIES.ms;
+	const [attempt, mine, all, trusted] = await env.DB.batch([
 		env.DB.prepare('INSERT INTO pin_failures (client, at) VALUES (?, ?)').bind(client, now),
-		env.DB.prepare('DELETE FROM pin_failures WHERE at < ?').bind(now - PIN_TRIES.ms),
+		env.DB.prepare('SELECT COUNT(*) AS n FROM pin_failures WHERE client = ? AND at > ?').bind(client, since),
+		env.DB.prepare('SELECT COUNT(*) AS n FROM pin_failures WHERE at > ?').bind(since),
+		env.DB.prepare('SELECT at FROM station_trusted WHERE client = ? AND at > ?').bind(client, now - TRUST_MS),
+	]);
+	const row = attempt.meta.last_row_id;
+	const isTrusted = trusted.results.length > 0;
+	// Counts include this attempt, hence ">".
+	if (mine.results[0].n > PIN_TRIES.count || (all.results[0].n > PIN_BUDGET && !isTrusted))
+		return fail('Too many wrong PINs. Wait ten minutes.', 429);
+	if (safeEqual(request.headers.get('x-station-pin') ?? '', env.STATION_PIN)) {
+		await env.DB.batch([
+			env.DB.prepare('DELETE FROM pin_failures WHERE rowid = ?').bind(row),
+			env.DB.prepare('INSERT INTO station_trusted (client, at) VALUES (?, ?) ON CONFLICT (client) DO UPDATE SET at = excluded.at').bind(client, now),
+		]);
+		return null;
+	}
+	await env.DB.batch([
+		env.DB.prepare('DELETE FROM pin_failures WHERE at < ?').bind(since),
+		env.DB.prepare('DELETE FROM station_trusted WHERE at < ?').bind(now - TRUST_MS),
 	]);
 	return fail('Wrong PIN', 401);
 }
@@ -119,7 +171,9 @@ async function sync(request, env) {
 		env.DB.prepare("UPDATE meta SET value = ? WHERE key = 'seen'").bind(String(now)),
 		env.DB.prepare("UPDATE meta SET value = ? WHERE key = 'open'").bind(body.open ? '1' : '0'),
 	];
-	for (const u of Array.isArray(body.updates) ? body.updates.slice(0, 200) : []) {
+	const updates = Array.isArray(body.updates) ? body.updates : [];
+	if (updates.length > MAX_UPDATES) return fail(`At most ${MAX_UPDATES} updates per sync.`);
+	for (const u of updates) {
 		if (typeof u?.id === 'string' && STATUSES.includes(u.status))
 			writes.push(env.DB.prepare('UPDATE orders SET status = ?, updated_at = ? WHERE id = ?').bind(u.status, now, u.id));
 	}

@@ -10,6 +10,27 @@ const NAME_KEY = 'hbcoffee.me.name';
 const MINE_KEY = 'hbcoffee.me.orders';
 const MINE_FOR_MS = 4 * 3600000;
 const POLL_MS = 4000;
+const POLL_SETTLED_MS = 15000; // ready or cancelled can still be undone on the iPad
+const DEVICE_KEY = 'hbcoffee.me.device';
+const SENDING_KEY = 'hbcoffee.me.sending';
+
+const newKey = () => (crypto.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`);
+// A random id for this phone, so the per-phone limit isn't shared by everyone on the church Wi-Fi.
+const device = localStorage.getItem(DEVICE_KEY) || newKey();
+localStorage.setItem(DEVICE_KEY, device);
+
+// The idempotency key for the order being sent. Kept while the same order is retried (a lost response must not
+// make a second ticket); a changed cart or name gets a new key.
+function sendKey(payload) {
+	const sig = JSON.stringify(payload);
+	try {
+		const saved = JSON.parse(localStorage.getItem(SENDING_KEY) ?? 'null');
+		if (saved?.sig === sig) return saved.key;
+	} catch {}
+	const key = newKey();
+	localStorage.setItem(SENDING_KEY, JSON.stringify({ sig, key }));
+	return key;
+}
 
 const cart = [];
 let editing = null; // index in cart being changed, or null for a new drink
@@ -117,7 +138,12 @@ $('cartForm').addEventListener('submit', async (e) => {
 	sending = true;
 	updateSend();
 	try {
-		const res = await fetch('/api/orders', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name, items: cart }) });
+		const payload = { name, items: cart };
+		const res = await fetch('/api/orders', {
+			method: 'POST',
+			headers: { 'content-type': 'application/json', 'x-device': device },
+			body: JSON.stringify({ ...payload, key: sendKey(payload) }),
+		});
 		const data = await res.json().catch(() => ({}));
 		if (!res.ok) {
 			if (res.status === 409) {
@@ -126,6 +152,7 @@ $('cartForm').addEventListener('submit', async (e) => {
 			}
 			throw new Error(data.error ?? 'That didn’t go through. Please try again.');
 		}
+		localStorage.removeItem(SENDING_KEY);
 		remember({ id: data.id, name: data.name, items: data.items, status: data.status, at: Date.now() });
 		cart.length = 0;
 		$('name').blur();
@@ -235,6 +262,7 @@ async function poll() {
 	clearTimeout(pollTimer);
 	const id = following;
 	if (!id) return;
+	let settled = false;
 	try {
 		const res = await fetch(`/api/orders/${id}`, { cache: 'no-store' });
 		if (res.status === 404) {
@@ -245,10 +273,11 @@ async function poll() {
 			const data = await res.json();
 			update(id, { status: data.status });
 			if (following === id) renderTrack({ ...data, id });
-			if (data.status === 'ready' || data.status === 'cancelled') return; // nothing more will change
+			settled = data.status === 'ready' || data.status === 'cancelled';
 		}
 	} catch {}
-	if (following === id && !document.hidden) pollTimer = setTimeout(poll, POLL_MS);
+	// Keep watching, more slowly once settled: the barista can undo "ready" or restore a deleted order.
+	if (following === id && !document.hidden) pollTimer = setTimeout(poll, settled ? POLL_SETTLED_MS : POLL_MS);
 }
 function update(id, patch) {
 	const list = mine();

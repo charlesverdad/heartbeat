@@ -5,6 +5,8 @@
 
 const KEYS = { pin: 'hbcoffee.station.pin', on: 'hbcoffee.station.phone', cursor: 'hbcoffee.station.cursor', sent: 'hbcoffee.station.sent' };
 const EVERY_MS = 3000;
+const RETRY_MS = 15000; // while phone orders are off but statuses are still owed to phones
+const BATCH = 100; // the server's MAX_UPDATES
 const FORGET_MS = 2 * 86400000;
 
 // What the phone should see for a local order.
@@ -47,6 +49,7 @@ export function createSync({ store, storage, fetch: fetchFn = globalThis.fetch, 
 		for (const [id, [s]] of Object.entries(sent)) if (!present.has(id) && s !== 'cancelled') updates.push({ id, status: 'cancelled' });
 		return updates;
 	}
+	const owed = () => !!pin && pending().length > 0;
 
 	async function request(path, body) {
 		const res = await fetchFn(path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-station-pin': pin }, body: JSON.stringify(body) });
@@ -74,7 +77,7 @@ export function createSync({ store, storage, fetch: fetchFn = globalThis.fetch, 
 	}
 
 	async function once({ open = on } = {}) {
-		const updates = pending();
+		const updates = pending().slice(0, BATCH); // only what is sent gets marked as delivered
 		try {
 			const data = await request('/api/station/sync', { open, after: cursor, updates });
 			const t = now();
@@ -102,11 +105,14 @@ export function createSync({ store, storage, fetch: fetchFn = globalThis.fetch, 
 		}
 	}
 
+	// Runs while phone orders are on, and also while they're off but phones are still owed a status
+	// (the barista switched off and is finishing the last drinks, or deleted one): those keep retrying.
 	function loop() {
 		clearTimeout(timer);
-		if (!on) return;
-		tick().finally(() => {
+		if (!pin || (!on && !owed())) return;
+		tick({ open: on }).finally(() => {
 			if (on) timer = setTimeout(loop, EVERY_MS);
+			else if (owed()) timer = setTimeout(loop, state.online === false ? RETRY_MS : 0);
 		});
 	}
 	function stop() {
@@ -148,15 +154,16 @@ export function createSync({ store, storage, fetch: fetchFn = globalThis.fetch, 
 			stop();
 			setState({ on: false });
 			await tick({ open: false }).catch(() => {});
+			loop(); // keep delivering statuses still owed
 		},
-		// Status changes made on the iPad go out at once instead of on the next tick.
+		// Status changes made on the iPad go out at once instead of on the next tick, phone orders on or off.
 		nudge() {
-			if (on && pending().length) loop();
+			if (owed()) loop();
 		},
-		// Pending status updates still go out while phone orders are off (e.g. finishing the last orders).
-		flush: () => (pin && pending().length ? tick({ open: on }) : Promise.resolve()),
+		// One sync now if anything is owed (tests; the loop does this by itself).
+		flush: () => (owed() ? tick({ open: on }) : Promise.resolve()),
 		resume() {
-			if (on) loop();
+			loop();
 		},
 	};
 }

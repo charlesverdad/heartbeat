@@ -25,7 +25,7 @@ The PIN lives in the macOS keychain of whoever deploys:
 ```bash
 security find-generic-password -s heartbeat-coffee-station-pin -w        # show it
 # change it (then enter the new one on the iPad):
-security add-generic-password -U -a hebrews -s heartbeat-coffee-station-pin -w "$(python3 -c 'import secrets;print(f"{secrets.randbelow(10000):04d}")')"
+security add-generic-password -U -a hebrews -s heartbeat-coffee-station-pin -w "$(python3 -c 'import secrets;print(f"{secrets.randbelow(1000000):06d}")')"
 app/coffee/set-pin.sh
 ```
 
@@ -41,8 +41,9 @@ Safari, so use the app). The server keeps phone orders for 7 days, hashed IPs on
 - `public/sync.js`: while phone orders are on, the iPad syncs every 3 s: pulls new phone orders into the order book,
   pushes each phone order's status back (`new` / `making` / `ready` / `cancelled` when deleted).
 - `functions/api/[[path]].js`: the API. Phone: `GET /api/status`, `POST /api/orders`, `GET /api/orders/:id`.
-  iPad (header `x-station-pin`): `POST /api/station/check`, `POST /api/station/sync`. Limits: 4 orders per phone per
-  10 min, 200 per hour overall, 8 wrong PINs per 10 min.
+  iPad (header `x-station-pin`): `POST /api/station/check`, `POST /api/station/sync`. Limits: 4 orders per phone
+  (device id) and 30 per IP per 10 min, 200 per hour overall; 8 wrong PINs per IP and 20 across all IPs per 10 min,
+  after which only the paired iPad's IP may still try. Orders carry an idempotency key, so a retry never doubles up.
 - `public/mark.js`: the Hebrews mark, the Heartbeat letters rearranged: C is the cup, B its handle, H a sugar cube
   dropping in. `public/icons/` are rendered from the same shapes.
 - `migrations/`: D1 schema. `wrangler.jsonc`: bindings (production `coffee`, previews `coffee-preview`).

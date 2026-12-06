@@ -106,3 +106,42 @@ test('checkPin', async () => {
 	assert.equal(await sync.checkPin('1234'), true);
 	await assert.rejects(sync.checkPin('0000'), (e) => e.status === 401);
 });
+
+test('statuses still reach phones after phone orders are switched off (review #3)', async () => {
+	const storage = memory();
+	const store = createStore(storage);
+	const server = fakeServer();
+	const sync = createSync({ store, storage, fetch: server.fetch });
+	store.subscribe(() => sync.nudge()); // as station.js does
+	server.queue.push({ id: 'bbbbbbbbbbbbbbbb', name: 'Ana', items: [{ drink: 'latte' }], status: 'new', createdAt: Date.now() });
+	sync.start('1234');
+	await new Promise((r) => setTimeout(r, 20));
+	await sync.stop();
+	store.toggleOrder('bbbbbbbbbbbbbbbb'); // finished after switching off
+	await new Promise((r) => setTimeout(r, 30));
+	assert.deepEqual(server.updates.at(-1), { id: 'bbbbbbbbbbbbbbbb', status: 'ready' });
+	assert.equal(server.lastOpen, false);
+});
+
+test('more than one batch of updates is delivered in full, 100 at a time (review #6)', async () => {
+	const storage = memory();
+	const store = createStore(storage);
+	const server = fakeServer();
+	let biggest = 0;
+	const inner = server.fetch;
+	server.fetch = (path, init) => {
+		if (init.body) biggest = Math.max(biggest, JSON.parse(init.body).updates.length);
+		return inner(path, init);
+	};
+	const sync = createSync({ store, storage, fetch: server.fetch });
+	for (let i = 0; i < 230; i++) server.queue.push({ id: `c${String(i).padStart(15, '0')}`, name: `P${i}`, items: [{ drink: 'tea' }], status: 'new', createdAt: Date.now() });
+	sync.start('1234');
+	await new Promise((r) => setTimeout(r, 20));
+	await sync.stop();
+	for (const o of store.todays()) store.toggleOrder(o.id);
+	sync.resume();
+	await new Promise((r) => setTimeout(r, 100));
+	assert.ok(biggest <= 100, `sent ${biggest} in one sync`);
+	const ready = new Set(server.updates.filter((u) => u.status === 'ready').map((u) => u.id));
+	assert.equal(ready.size, 230);
+});
