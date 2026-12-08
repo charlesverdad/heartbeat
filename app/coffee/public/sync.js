@@ -159,7 +159,7 @@ export function createSync({ store, storage, getMenu = () => null, fetch: fetchF
 		menuSent = -1;
 		write(KEYS.station, station);
 		write(KEYS.cursor, 0);
-		write(KEYS.sent, {});
+		write(KEYS.sent, sent);
 		write(KEYS.menuSent, -1);
 		setState({ error: null });
 	}

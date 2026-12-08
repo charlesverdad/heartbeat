@@ -151,7 +151,7 @@ dialog[open] { animation: rise .4s var(--out); }
 [aria-checked="true"] .tick path { stroke-dashoffset: 0; }
 
 /* ---------- Drink faces ---------- */
-/* drinkIcon() draws a face on every drink. Idle: a blink every few seconds, staggered per drink by --blink-delay.
+/* drinkIcon() draws sticker-style vessels (gradient ids are unique per icon) with a face on every drink. Idle: a blink every few seconds, staggered per drink by --blink-delay.
    Happy (^ ^, rosier cheeks, one little hop) when an ancestor is .steamy or [aria-pressed="true"], or always with mood: 'happy'. */
 .drink-icon { overflow: visible; }
 .df-eye { transform-box: fill-box; transform-origin: center; animation: df-blink var(--blink-dur, 5.2s) linear var(--blink-delay, 0s) infinite; }
