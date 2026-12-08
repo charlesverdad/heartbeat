@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chargeLlm, chargeSpeech, sessionCost, sydneyDay, TOKEN_SPAN_MS } from '../src/budget-core.mjs';
+import { chargeLlm, chargeSpeech, releaseSpeech, sessionCost, sydneyDay, TOKEN_SPAN_MS } from '../src/budget-core.mjs';
 import { buildMessages, parseCorrection, worthCorrecting } from '../src/correct.mjs';
 import { FinalQueue, worthCorrecting as clientWorth } from '../public/pipeline.mjs';
 
@@ -12,16 +12,33 @@ test('Sydney day boundaries', () => {
 	assert.equal(sydneyDay(Date.parse('2026-12-13T13:30:00Z')), '2026-12-14'); // 00:30 Monday, Sydney
 });
 
-test('speech minutes are counted between token fetches, at most 10 minutes each', () => {
-	let u = null;
-	let r = chargeSpeech(u, T0, 240);
+test('each token reserves 10 minutes; the next token or a stop gives back what was not used', () => {
+	let r = chargeSpeech(null, T0, 240, 'a');
 	assert.ok(r.ok);
-	assert.equal(r.usage.speechMs, 0);
-	r = chargeSpeech(r.usage, T0 + 8 * MIN, 240);
-	assert.equal(r.usage.speechMs, 8 * MIN);
-	// The page was closed for an hour: only one token's worth (10 min) is counted.
-	r = chargeSpeech(r.usage, T0 + 68 * MIN, 240);
+	assert.equal(r.usage.speechMs, TOKEN_SPAN_MS);
+	r = chargeSpeech(r.usage, T0 + 8 * MIN, 240, 'a'); // refresh after 8 min: 8 used + 10 reserved
 	assert.equal(r.usage.speechMs, 8 * MIN + TOKEN_SPAN_MS);
+	const u = releaseSpeech(r.usage, T0 + 11 * MIN, 'a'); // stopped 3 min later
+	assert.equal(u.speechMs, 11 * MIN);
+	assert.deepEqual(u.open, {});
+});
+
+test('concurrent sessions are each counted', () => {
+	let u = null;
+	for (let t = 0; t < 60 * MIN; t += 9 * MIN) {
+		for (const s of ['a', 'b', 'c']) u = chargeSpeech(u, T0 + t, 1000, s).usage;
+	}
+	for (const s of ['a', 'b', 'c']) u = releaseSpeech(u, T0 + 60 * MIN, s);
+	assert.equal(u.speechMs, 3 * 60 * MIN);
+});
+
+test('a failed or one-token session is charged only what it used; short sessions are not free', () => {
+	let u = chargeSpeech(null, T0, 240, 'x').usage;
+	u = releaseSpeech(u, T0, 'x'); // token could not be issued
+	assert.equal(u.speechMs, 0);
+	u = chargeSpeech(u, T0, 240, 'y').usage;
+	u = releaseSpeech(u, T0 + 5 * MIN, 'y'); // a 5-minute session
+	assert.equal(u.speechMs, 5 * MIN);
 });
 
 test('the daily speech cap refuses new tokens; a new Sydney day starts from zero', () => {
@@ -29,16 +46,17 @@ test('the daily speech cap refuses new tokens; a new Sydney day starts from zero
 	let t = T0;
 	let refused = 0;
 	for (let i = 0; i < 40; i++, t += 8 * MIN) {
-		const r = chargeSpeech(u, t, 60);
+		const r = chargeSpeech(u, t, 60, 's');
 		u = r.usage;
 		if (!r.ok) refused += 1;
 	}
 	assert.ok(refused > 0, 'refused past the cap');
-	assert.ok(u.speechMs <= 60 * MIN + 8 * MIN);
-	const tomorrow = chargeSpeech(u, Date.parse('2026-12-13T14:00:00Z'), 60);
+	assert.ok(u.speechMs <= 60 * MIN);
+	// Last token of the evening, then a morning start: nothing from last night lands on the new day.
+	const tomorrow = chargeSpeech(u, Date.parse('2026-12-13T22:00:00Z'), 60, 's');
 	assert.ok(tomorrow.ok);
 	assert.equal(tomorrow.usage.day, '2026-12-14');
-	assert.equal(tomorrow.usage.speechMs, 0);
+	assert.equal(tomorrow.usage.speechMs, TOKEN_SPAN_MS);
 });
 
 test('the daily LLM cap', () => {

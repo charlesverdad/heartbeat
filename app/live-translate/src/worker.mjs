@@ -158,6 +158,7 @@ export default {
 				try {
 					return json({ ...(await issueSpeechToken(env)), budget });
 				} catch (e) {
+					await budgetStub(env).speechRelease({ session: tb?.session }); // nothing was issued: give the time back
 					return json({ error: String(e.message || e) }, 502);
 				}
 			}
@@ -177,7 +178,7 @@ export default {
 				const input = {
 					en,
 					prev: Array.isArray(body.prev) ? body.prev.slice(-2).map((s) => str(s, 1000)) : [],
-					targets: Array.isArray(body.targets) ? body.targets.filter((t) => LANGS.includes(t)).slice(0, 2) : ['vi'],
+					targets: Array.isArray(body.targets) ? [...new Set(body.targets.filter((t) => LANGS.includes(t)))].slice(0, 2) : ['vi'],
 					passage: str(body.passage, 120),
 					names: vocab.phrases,
 				};
@@ -195,6 +196,7 @@ export default {
 				const b = await request.json().catch(() => null);
 				if (!b) return json({ error: 'bad request' }, 400);
 				const s = await budgetStub(env).report({ session: b.session, room: rooms.includes(b.room) ? b.room : '', user: who.email, audioSec: b.audioSec, segments: b.segments, ended: b.ended === true, stopReason: b.stopReason });
+				if (b.ended === true || b.paused === true) await budgetStub(env).speechRelease({ session: b.session });
 				return s ? json(s) : json({ error: 'bad session' }, 400);
 			}
 			if (path === '/api/config' && request.method === 'GET') {

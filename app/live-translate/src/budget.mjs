@@ -6,7 +6,7 @@
 // The caps live on the server so a stuck or misbehaving browser cannot run up a bill.
 
 import { DurableObject } from 'cloudflare:workers';
-import { caps, chargeLlm, chargeSpeech, prices, rollDay, sessionCost } from './budget-core.mjs';
+import { caps, chargeLlm, chargeSpeech, releaseSpeech, prices, rollDay, sessionCost } from './budget-core.mjs';
 
 export { caps, chargeLlm, chargeSpeech, prices, rollDay, sessionCost, sydneyDay, TOKEN_SPAN_MS } from './budget-core.mjs';
 
@@ -34,10 +34,17 @@ export class Budget extends DurableObject {
 	}
 
 	async speech({ session, room, user } = {}) {
-		const r = chargeSpeech(await this.load(), Date.now(), caps(this.env).speechMinutes);
+		const r = chargeSpeech(await this.load(), Date.now(), caps(this.env).speechMinutes, SESSION_ID.test(session || '') ? session : '');
 		await this.ctx.storage.put('usage', r.usage);
 		if (r.ok && this.touch(session, room, user)) this.sql.exec(`UPDATE sessions SET tokens_issued = tokens_issued + 1 WHERE id = ?`, session);
 		return { ok: r.ok, ...summary(r.usage, this.env) };
+	}
+
+	/** Give back the unused part of a session's reservation (it stopped, or its token failed). */
+	async speechRelease({ session } = {}) {
+		const u = releaseSpeech(await this.load(), Date.now(), SESSION_ID.test(session || '') ? session : '');
+		await this.ctx.storage.put('usage', u);
+		return summary(u, this.env);
 	}
 
 	async llm({ session } = {}) {

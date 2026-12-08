@@ -63,7 +63,10 @@ let streamStartMs = 0;
 let runStartedAt = 0; // performance.now() at Start
 let lastSpeechAt = 0;
 let sessionId = '';
-let current = null; // the sentence being spoken now: { en, tr }
+let current = null; // the sentence being spoken now: { en, tr, offset }
+// Speech that began while captions were hidden stays private even if it ends, or its correction lands, after
+// "Show on screens": Azure offset (100 ns ticks from the stream start) before which nothing is published.
+let privateBefore = 0;
 const lags = [];
 let segCount = 0;
 let corrected = 0;
@@ -159,6 +162,7 @@ async function pause() {
 	showNow();
 	await closeRecognizer();
 	showPaused();
+	report(false, '', true); // the server gives back the rest of this session's speech reservation
 }
 
 async function resume() {
@@ -347,6 +351,7 @@ function bindSettings() {
 	$('force').onclick = forceOn;
 	$('hide').onclick = () => {
 		hidden = !hidden;
+		if (!hidden && recognizer) privateBefore = (performance.now() - streamStartMs) * 10000;
 		$('hide').textContent = hidden ? 'Show on screens' : 'Hide from screens';
 		$('hide').classList.toggle('hiding', hidden);
 		sendStatus();
@@ -499,12 +504,13 @@ async function openRecognizer() {
 	const mine = recSession;
 	rec.sessionStarted = () => {
 		streamStartMs = performance.now();
+		privateBefore = 0; // offsets restart with each recognizer (while hidden, everything is private anyway)
 		setState(`Listening: ${settings.source} → ${settings.targets.map((t) => LANG_NAMES[t]).join(', ')}${settings.correct ? ', with AI correction' : ''}.`);
 	};
 	rec.recognizing = (_s, e) => {
 		if (!running || mine !== recSession) return;
 		lastSpeechAt = performance.now();
-		current = { en: e.result.text, tr: trOf(e.result) };
+		current = { en: e.result.text, tr: trOf(e.result), offset: e.result.offset };
 		showNow();
 		publishInterim(`${mine}.${e.result.offset}`);
 	};
@@ -515,9 +521,10 @@ async function openRecognizer() {
 		current = null;
 		const seg = `${mine}.${e.result.offset}`;
 		const item = queue.add(seg, e.result.text, trOf(e.result));
+		item.private = hidden || e.result.offset < privateBefore;
 		item.lagFrom = { offset: e.result.offset, duration: e.result.duration, streamStartMs };
 		// No LLM call for hidden captions or for "Mmm"-sized fragments: nothing worth correcting.
-		if (settings.correct && !hidden && worthCorrecting(item.en)) correctItem(item);
+		if (settings.correct && !item.private && worthCorrecting(item.en)) correctItem(item);
 		else queue.settle(item, null);
 		showNow();
 		if (queue.size) publishInterim(seg);
@@ -592,13 +599,15 @@ function publishFinal(item) {
 	addLog(out.en, out.tr, out.asr);
 	// Screens get caption-sized parts: the LLM's, or Azure's text split at sentence ends.
 	const parts = out.parts?.length ? out.parts : splitLong(out.en, out.tr);
-	if (!hidden) parts.forEach((p, i) => publish({ t: 'final', seg: parts.length > 1 ? `${item.seg}.${i}` : item.seg, en: p.en, tr: { ...out.tr, ...p.tr }, lagMs }));
+	if (!hidden && !item.private) parts.forEach((p, i) => publish({ t: 'final', seg: parts.length > 1 ? `${item.seg}.${i}` : item.seg, en: p.en, tr: { ...out.tr, ...p.tr }, lagMs }));
 	if (queue.size || current) publishInterim(`${item.seg}i`);
 	showNow();
 }
 
 function publishInterim(seg) {
 	if (hidden) return;
+	// A private sentence is still being spoken or corrected: say nothing until it has gone by.
+	if ((current && current.offset < privateBefore) || queue.items.some((i) => i.private)) return;
 	const c = queue.compose(current, settings.targets);
 	if (c.en) publish({ t: 'interim', seg: seg.replace(/[^\w.-]/g, '').slice(0, 64), en: c.en, tr: c.tr });
 }
@@ -673,14 +682,14 @@ function audioSec() {
 	return (now - runStartedAt - pausedMs - (paused ? now - pausedAt : 0)) / 1000;
 }
 
-function sessionReport(ended, stopReason) {
-	return JSON.stringify({ session: sessionId, room: settings.room, audioSec: audioSec(), segments: segCount, ended, stopReason });
+function sessionReport(ended, stopReason, paused = false) {
+	return JSON.stringify({ session: sessionId, room: settings.room, audioSec: audioSec(), segments: segCount, ended, stopReason, paused });
 }
 
-async function report(ended = false, stopReason = '') {
+async function report(ended = false, stopReason = '', paused = false) {
 	if (!sessionId) return null;
 	try {
-		const res = await fetch('/api/session', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: sessionReport(ended, stopReason), keepalive: true });
+		const res = await fetch('/api/session', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: sessionReport(ended, stopReason, paused), keepalive: true });
 		return res.ok ? res.json() : null;
 	} catch {
 		return null;
