@@ -77,3 +77,21 @@ export function parsePublisherMessage(raw) {
 			return null;
 	}
 }
+
+/**
+ * A Zoom meeting's caption link ("Copy the API token" in Zoom) with seq and lang added, or null if it is not one.
+ * Only Zoom's own hosts and path: the Worker must never become a relay to anywhere else.
+ */
+export function zoomCaptionUrl(url, seq, lang) {
+	let u;
+	try {
+		u = new URL(String(url || ''));
+	} catch {
+		return null;
+	}
+	if (u.protocol !== 'https:' || !/(^|\.)zoom\.us$/.test(u.hostname) || u.pathname !== '/closedcaption' || u.username || u.password || u.port) return null;
+	if (!Number.isInteger(seq) || seq < 1 || seq > 1e9) return null;
+	u.searchParams.set('seq', String(seq));
+	u.searchParams.set('lang', /^[a-z]{2}-[A-Z]{2}$/.test(lang || '') ? lang : 'en-US');
+	return u.toString();
+}

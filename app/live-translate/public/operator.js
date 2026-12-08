@@ -30,6 +30,7 @@ const DEFAULTS = {
 	idlemin: 20,
 	extra: '',
 	passage: '',
+	zoomUrl: '', // a Zoom meeting's caption API link (per meeting; it expires)
 	notes: '', // tonight's context for the AI (e.g. who is being remembered), sent with each correction
 	agc: true, // Chrome's automatic gain: a quiet desk feed otherwise reaches Azure as silence (Sydney, 2026-12-08)
 	overlay: { lines: '2', size: '54', pos: 'bottom', bg: '0', en: false },
@@ -45,7 +46,9 @@ let config = { phrases: [], rooms: [], customSpeechEndpointId: '', user: '' };
 let running = false;
 let hidden = false;
 let recognizer = null;
-let mediaStream = null;
+let mediaStream = null; // the audio that is translated
+let displayStream = null; // when the input is another app or tab: the whole capture (its video keeps it alive)
+const SHARE = 'share'; // the "another app or tab" choice in the input list
 // Automatic gain is a setting (on by default); ?agc=1 / ?agc=0 in the address overrides it.
 const AGC_PARAM = new URLSearchParams(location.search).get('agc');
 const agcOn = () => (AGC_PARAM === '1' ? true : AGC_PARAM === '0' ? false : settings.agc);
@@ -145,7 +148,8 @@ function connectPublisher() {
 }
 
 // ---------------------------------------------------------------- pause when nobody is watching
-const wantsAudio = () => force || settings.always || viewers === null || viewers > 0;
+// A Zoom caption link counts as an audience: Zoom viewers never open our pages.
+const wantsAudio = () => force || settings.always || !!settings.zoomUrl || viewers === null || viewers > 0;
 
 function onViewers() {
 	$('viewers').textContent = viewers === null ? '–' : String(viewers);
@@ -288,6 +292,7 @@ function renderSettings() {
 	$('extra').value = settings.extra;
 	$('passage').value = settings.passage;
 	$('notes').value = settings.notes;
+	$('zoom-url').value = settings.zoomUrl;
 	$('agc').checked = agcOn();
 	$('agc').disabled = AGC_PARAM !== null;
 	for (const cb of document.querySelectorAll('input[name=target]')) cb.checked = settings.targets.includes(cb.value);
@@ -317,9 +322,23 @@ function bindSettings() {
 	on('correct', (t) => (settings.correct = t.checked));
 	on('maxhours', (t) => (settings.maxhours = clamp(+t.value, 0.5, 4, 3)));
 	on('idlemin', (t) => (settings.idlemin = clamp(+t.value, 5, 60, 20)));
-	on('extra', (t) => (settings.extra = t.value));
+	$('extra').oninput = (e) => ((settings.extra = e.target.value.slice(0, 3000)), save());
 	$('passage').oninput = (e) => ((settings.passage = e.target.value.slice(0, 120)), save());
 	$('notes').oninput = (e) => ((settings.notes = e.target.value.slice(0, 500)), save());
+	$('zoom-url').onchange = (e) => {
+		settings.zoomUrl = e.target.value.trim();
+		save();
+		zoomSent = 0;
+		$('zoom-note').textContent = settings.zoomUrl ? 'Captions will be sent to Zoom while captioning (and it will not pause for lack of phones).' : '';
+		onViewers();
+	};
+	$('zoom-clear').onclick = () => {
+		settings.zoomUrl = '';
+		$('zoom-url').value = '';
+		save();
+		$('zoom-note').textContent = '';
+		onViewers();
+	};
 	on('agc', (t) => {
 		settings.agc = t.checked;
 		if (!running) openInput(); // the level bar shows the difference straight away
@@ -402,6 +421,16 @@ async function listMics() {
 		o.textContent = d.label || `Input ${d.deviceId.slice(0, 6)}`;
 		$('mic').append(o);
 	}
+	const share = document.createElement('option');
+	share.value = SHARE;
+	share.textContent = 'Another app or tab (Zoom, YouTube…): share its audio';
+	$('mic').append(share);
+	if (settings.mic === SHARE) {
+		// Chrome only shows its share picker after a click: Start (or choosing it again) asks.
+		$('mic').value = SHARE;
+		$('mic-note').textContent = 'Start will ask which window or tab to listen to (tick its audio).';
+		return;
+	}
 	// Remember the input by id, and by name too: macOS can hand out a new id after a replug or reboot.
 	const match = devices.find((d) => d.deviceId === settings.mic) || (settings.micLabel && devices.find((d) => d.label === settings.micLabel));
 	if (match) {
@@ -425,6 +454,7 @@ async function openInput() {
 	cleanupAudio();
 	const deviceId = $('mic').value;
 	if (!deviceId) return;
+	if (deviceId === SHARE) return openShare();
 	try {
 		mediaStream = await navigator.mediaDevices.getUserMedia({
 			audio: { deviceId: { exact: deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: agcOn(), channelCount: 1 },
@@ -433,6 +463,40 @@ async function openInput() {
 	} catch (e) {
 		$('mic-note').textContent = `Could not open that input: ${e.message || e}`;
 	}
+}
+
+/** Listen to another app or tab through Chrome's share picker (needs a click: the input choice or Start). */
+async function openShare() {
+	let s;
+	try {
+		s = await navigator.mediaDevices.getDisplayMedia({
+			video: true, // required by Chrome; never sent anywhere
+			audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: agcOn(), suppressLocalAudioPlayback: false },
+			systemAudio: 'include',
+			windowAudio: 'system',
+			selfBrowserSurface: 'exclude',
+			surfaceSwitching: 'include',
+		});
+	} catch (e) {
+		$('mic-note').textContent = e.name === 'NotAllowedError' ? 'Sharing was cancelled. Choose the input again, or press Start, to pick the Zoom window or tab.' : `Could not share: ${e.message || e}`;
+		return;
+	}
+	const audio = s.getAudioTracks();
+	if (!audio.length) {
+		s.getTracks().forEach((t) => t.stop());
+		$('mic-note').textContent = 'No sound was shared. Try again and turn on "Share audio" (or "Also share system audio") in Chrome\'s picker.';
+		return;
+	}
+	displayStream = s;
+	mediaStream = new MediaStream(audio);
+	const label = s.getVideoTracks()[0]?.label || audio[0].label || 'shared audio';
+	$('mic-note').textContent = `Listening to: ${label}. Chrome's "Stop sharing" bar ends it.`;
+	audio[0].addEventListener('ended', () => {
+		displayStream = null;
+		$('mic-note').textContent = 'Sharing stopped. Press Start (or choose the input again) to pick it again.';
+		if (running) stop('Sharing stopped, so captions stopped.', 'share ended');
+	});
+	startMeter(mediaStream);
 }
 
 function startMeter(stream) {
@@ -458,6 +522,8 @@ function startMeter(stream) {
 function cleanupAudio() {
 	mediaStream?.getTracks().forEach((t) => t.stop());
 	mediaStream = null;
+	displayStream?.getTracks().forEach((t) => t.stop());
+	displayStream = null;
 	audioCtx?.close();
 	audioCtx = null;
 	$('level').style.width = '0';
@@ -591,6 +657,40 @@ async function openRecognizer() {
 	}, TOKEN_REFRESH_MS);
 }
 
+// ---------------------------------------------------------------- Zoom captions
+// Zoom's third-party caption API: each caption is POSTed (through the Worker: Zoom sends no CORS headers) to the
+// meeting's caption link with an increasing seq. Sent one at a time, in order.
+const ZOOM_LANG = { vi: 'vi-VN', fa: 'fa-IR', 'zh-Hant': 'zh-TW', en: 'en-US' };
+let zoomChain = Promise.resolve();
+let zoomSent = 0;
+function zoomSend(text) {
+	const url = settings.zoomUrl;
+	if (!url || !text) return;
+	zoomChain = zoomChain.then(async () => {
+		const key = `lt.zoomSeq.${url.slice(-24)}`; // seq must keep rising for this meeting, across reloads
+		const seq = (+localStorage.getItem(key) || 0) + 1;
+		localStorage.setItem(key, String(seq));
+		try {
+			const res = await fetch('/api/zoom', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ url, seq, lang: ZOOM_LANG[settings.targets[0]] || 'en-US', text }),
+			});
+			const b = await res.json().catch(() => ({}));
+			if (!res.ok) throw new Error(b.error || `HTTP ${res.status}`);
+			zoomSent += 1;
+			$('zoom-note').textContent = `Sent ${zoomSent} caption${zoomSent === 1 ? '' : 's'} to Zoom.`;
+		} catch (e) {
+			$('zoom-note').textContent = `Zoom did not take the last caption (${e.message}). Check the link is from this meeting and captions are allowed.`;
+		}
+	});
+}
+
+/** The operator's names and words, one per line. */
+function extraNames() {
+	return settings.extra.split('\n').map((s) => s.trim()).filter(Boolean).slice(0, 60);
+}
+
 /** Short or unfinished: under 4 words, or no closing punctuation. Held for the next result. */
 function isFragment(en) {
 	const t = en.trim();
@@ -642,6 +742,7 @@ async function correctItem(item) {
 				targets: settings.targets,
 				passage: settings.passage,
 				notes: settings.notes,
+				names: extraNames(),
 			}),
 			signal: AbortSignal.timeout(CORRECT_TIMEOUT_MS + 30 * item.en.split(/\s+/).length),
 		});
@@ -688,7 +789,10 @@ function publishFinal(item) {
 	addLog(out.en, out.tr, out.asr);
 	// Screens get caption-sized parts: the LLM's, or Azure's text split at sentence ends.
 	const parts = out.parts?.length ? out.parts : splitLong(out.en, out.tr);
-	if (!hidden && !item.private) parts.forEach((p, i) => publish({ t: 'final', seg: parts.length > 1 ? `${item.seg}.${i}` : item.seg, en: p.en, tr: { ...out.tr, ...p.tr }, lagMs }));
+	if (!hidden && !item.private) {
+		parts.forEach((p, i) => publish({ t: 'final', seg: parts.length > 1 ? `${item.seg}.${i}` : item.seg, en: p.en, tr: { ...out.tr, ...p.tr }, lagMs }));
+		for (const p of parts) zoomSend({ ...out.tr, ...p.tr }[settings.targets[0]] || p.en);
+	}
 	if (queue.size || current) publishInterim(`${item.seg}i`);
 	showNow();
 }

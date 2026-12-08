@@ -5,6 +5,7 @@
 //   /api/config            vocabulary + defaults for the operator page (Access)
 //   /api/correct           LLM correction + translation of one settled sentence (Access)
 //   /api/session           operator reports a session's audio time; returns usage and cost (Access)
+//   /api/zoom              relay one caption to a Zoom meeting's caption API link (Access)
 //   /api/lines             logged lines (raw Azure, AI-corrected, translations) for review (Access)
 //   /api/usage             today's usage against the caps, and recent sessions with cost (Access)
 //   /ws/pub/<room>         operator → room WebSocket (Access)
@@ -23,7 +24,7 @@
 import { verifyAccess } from './access.mjs';
 import { budgetStub } from './budget.mjs';
 import { correctSentence, PREV_COUNT, worthCorrecting } from './correct.mjs';
-import { isRoom, LANGS, MAX_TEXT, parseRooms } from './protocol.mjs';
+import { isRoom, LANGS, MAX_TEXT, parseRooms, zoomCaptionUrl } from './protocol.mjs';
 import vocab from './vocab.json';
 import glossary from './glossary.json';
 
@@ -194,7 +195,8 @@ export default {
 					targets: Array.isArray(body.targets) ? [...new Set(body.targets.filter((t) => LANGS.includes(t)))].slice(0, 2) : ['vi'],
 					passage: str(body.passage, 120),
 					notes: str(body.notes, 500),
-					names: vocab.phrases,
+					// The operator's names for tonight first: the prompt keeps the first 120.
+					names: [...new Set([...(Array.isArray(body.names) ? body.names.filter((n) => typeof n === 'string').map((n) => n.trim().slice(0, 60)).filter(Boolean).slice(0, 60) : []), ...vocab.phrases])],
 					glossary,
 				};
 				try {
@@ -208,6 +210,16 @@ export default {
 					await log({ prev: input.prev, outcome: `error: ${String(e.message || e).slice(0, 200)}` });
 					return json({ skipped: String(e.message || e) });
 				}
+			}
+			// Relay one caption to a Zoom meeting (its third-party caption API sends no CORS headers, so the page cannot).
+			if (path === '/api/zoom' && request.method === 'POST') {
+				const b = await request.json().catch(() => null);
+				const target = zoomCaptionUrl(b?.url, b?.seq, b?.lang);
+				const text = typeof b?.text === 'string' ? b.text.trim().slice(0, 1000) : '';
+				if (!target || !text) return json({ error: 'not a Zoom caption link' }, 400);
+				const res = await fetch(target, { method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: text, signal: AbortSignal.timeout(8000) }).catch((e) => ({ ok: false, status: 0, text: async () => String(e.message || e) }));
+				if (!res.ok) return json({ error: `Zoom ${res.status}: ${(await res.text()).slice(0, 120)}` }, 502);
+				return json({ ok: true });
 			}
 			// Logged lines for accuracy review: ?room=sydney&since=<ms>&session=<id>
 			if (path === '/api/lines' && request.method === 'GET') {

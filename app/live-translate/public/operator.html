@@ -38,7 +38,7 @@
 		<aside class="side">
 			<section class="section">
 				<h2>Audio input</h2>
-				<p class="hint">The desk feed (USB interface or aux-in), or a webcam's microphone. Remembered on this computer.</p>
+				<p class="hint">The desk feed (USB interface or aux-in), a webcam's microphone, or <strong>another app or tab</strong> such as a Zoom meeting (Chrome asks which window or tab, then tick its audio). Remembered on this computer.</p>
 				<label>Input
 					<div class="copyrow"><select id="mic"></select><button id="mic-refresh" class="icon" title="Look for inputs again" aria-label="Look for inputs again">↻</button></div>
 				</label>
@@ -47,9 +47,13 @@
 				<label>Today's passage <span class="muted">(optional, helps Bible quotes)</span>
 					<input id="passage" placeholder="e.g. John 11:28-44" maxlength="120" />
 				</label>
-				<label>Notes for the AI <span class="muted">(optional: who is being remembered or prayed for, names, the occasion)</span>
-					<textarea id="notes" rows="3" maxlength="500" placeholder="e.g. Prayer night. Remembering Sarah, who passed away; her family arrives this week."></textarea>
+				<label>Context for the AI <span class="muted">(the occasion, who is being remembered or prayed for)</span>
+					<textarea id="notes" rows="3" maxlength="500" placeholder="e.g. Baptism course on Zoom. Or: prayer night, remembering Sarah, who passed away; her family arrives this week."></textarea>
 				</label>
+				<label>Names and words <span class="muted">(one per line: people, places, terms that will come up)</span>
+					<textarea id="extra" rows="4" placeholder="e.g. Sarah&#10;Kevin Shin"></textarea>
+				</label>
+				<p class="hint">Both go to the AI straight away. Names also help the speech recogniser from the next Start.</p>
 				<dl class="stats">
 					<div><dt>Delay</dt><dd id="lag50">–</dd></div>
 					<div><dt>Sentences</dt><dd id="segs">0</dd></div>
@@ -88,6 +92,15 @@
 				<div class="preview" id="preview"><iframe id="preview-frame" title="Overlay preview" tabindex="-1"></iframe></div>
 			</section>
 
+			<section class="section">
+				<h2>Zoom captions <a class="small muted" href="/guide#zoom" target="_blank" rel="noopener" style="font-weight:400">how to</a></h2>
+				<p class="hint">Show the captions inside a Zoom meeting, for everyone including phones. In Zoom: <em>Captions → Set up manual captioner → Copy the API token</em>, and paste it here.</p>
+				<label>Zoom caption link
+					<div class="copyrow"><input id="zoom-url" type="password" autocomplete="off" placeholder="https://wmcc.zoom.us/closedcaption?id=…" /><button id="zoom-clear" title="Stop sending to Zoom">Clear</button></div>
+				</label>
+				<p id="zoom-note" class="hint"></p>
+			</section>
+
 			<details class="section">
 				<summary>Settings</summary>
 				<label>Speaker's language
@@ -118,9 +131,6 @@
 				<label class="inline" style="margin-top:14px"><input id="always" type="checkbox" /> Caption even when nobody is watching (normally it pauses, and costs nothing, until a phone or the FreeShow overlay opens)</label>
 				<label>Stop by itself after (hours) <input id="maxhours" type="number" min="0.5" max="4" step="0.5" /></label>
 				<label>…or after this many minutes with no speech <input id="idlemin" type="number" min="5" max="60" step="5" /></label>
-				<label>Extra names and words (one per line)
-					<textarea id="extra" rows="4"></textarea>
-				</label>
 				<p class="hint">Settings apply the next time you press Start.</p>
 			</details>
 

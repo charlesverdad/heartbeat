@@ -17,7 +17,7 @@
 	"vars": {
 		"AZURE_SPEECH_REGION": "australiaeast",
 		// Durable room names: /o/<room> for FreeShow, /<room> for the phone QR. Add a campus here.
-		"ROOMS": "sydney,gold-coast,melbourne,test",
+		"ROOMS": "sydney,gold-coast,melbourne,online,test",
 		"ACCESS_TEAM_DOMAIN": "",
 		"ACCESS_AUD": "",
 		"CUSTOM_SPEECH_ENDPOINT_ID": "",

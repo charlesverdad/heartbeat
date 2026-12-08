@@ -47,6 +47,10 @@ desk aux / webcam mic ─► operator page (Chrome on the FreeShow Mac mini)
 - **Pauses with nobody watching**: 45 s after the last phone or FreeShow overlay disconnects, the operator page
   closes the Azure recognizer (no spend) and reopens it when one connects. "Caption anyway" overrides it.
 
+- **Zoom and online courses**: choose *Another app or tab* as the input to translate a Zoom meeting's sound, and paste
+  the meeting's caption API token under *Zoom captions* to show the translation inside Zoom (relayed by `/api/zoom`).
+  Use the `online` room. Steps in the guide (`/guide#zoom`).
+
 A guide for the FreeShow side, with screenshots, is served at `/guide`. Each room has an importable FreeShow overlay at
 `/freeshow/<room>.fsoverlay` (Import → More options → Overlay); it takes the same options as `/o/<room>`.
 
