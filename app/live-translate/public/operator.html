@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8" />
+	<meta name="viewport" content="width=device-width, initial-scale=1" />
+	<title>Live translation · Heartbeat</title>
+	<link rel="icon" href="/brand/favicon.svg" type="image/svg+xml" />
+	<link rel="apple-touch-icon" href="/brand/apple-touch-icon.png" />
+	<link rel="stylesheet" href="/app.css" />
+</head>
+<body class="operator">
+	<header class="topbar">
+		<img class="logo" src="/brand/heartbeat-lockup-black.svg" alt="Heartbeat" />
+		<span class="app">Live translation</span>
+		<span class="spacer"></span>
+		<nav><a href="/guide" target="_blank" rel="noopener">FreeShow guide</a></nav>
+		<span id="who" class="small muted"></span>
+		<span id="conn" class="pill">offline</span>
+	</header>
+
+	<section class="hero">
+		<div class="hero-text">
+			<p class="eyebrow">
+				<label class="room-pick">Room <select id="room" aria-label="Room"></select></label>
+				<span id="livepill" class="pill">Not live</span>
+			</p>
+			<h1 id="headline">Ready when you are</h1>
+			<p id="state">Choose the audio input, then press Start.</p>
+		</div>
+		<div class="hero-actions">
+			<button id="hide" disabled title="Stop showing captions without stopping translation (e.g. a private prayer time)">Hide from screens</button>
+			<button id="start" class="primary">Start captions</button>
+		</div>
+	</section>
+
+	<div class="layout">
+		<aside class="side">
+			<section class="section">
+				<h2>Audio input</h2>
+				<p class="hint">The desk feed (USB interface or aux-in), or a webcam's microphone. Remembered on this computer.</p>
+				<label>Input
+					<div class="copyrow"><select id="mic"></select><button id="mic-refresh" class="icon" title="Look for inputs again" aria-label="Look for inputs again">↻</button></div>
+				</label>
+				<div class="meter" aria-label="Input level"><div id="level"></div></div>
+				<p id="mic-note" class="hint"></p>
+				<label>Today's passage <span class="muted">(optional, helps Bible quotes)</span>
+					<input id="passage" placeholder="e.g. John 11:28-44" maxlength="120" />
+				</label>
+				<dl class="stats">
+					<div><dt>Delay</dt><dd id="lag50">–</dd></div>
+					<div><dt>Sentences</dt><dd id="segs">0</dd></div>
+					<div><dt>Corrected</dt><dd id="fixed">–</dd></div>
+				</dl>
+			</section>
+
+			<section class="section">
+				<h2>Phones</h2>
+				<p class="hint">Put this QR code on a welcome slide. The link never changes.</p>
+				<div class="qrrow">
+					<div id="qr" class="qr"></div>
+					<div>
+						<p id="shortlink" class="shortlink"></p>
+						<button data-copy="phone-url" class="link">Copy link</button>
+						<input id="phone-url" type="hidden" />
+					</div>
+				</div>
+			</section>
+
+			<section class="section">
+				<h2>FreeShow overlay <a class="small muted" href="/guide" target="_blank" rel="noopener" style="font-weight:400">how to</a></h2>
+				<p class="hint">Paste this into a Website item on a FreeShow overlay, once. The link stays the same every week.</p>
+				<div class="opts">
+					<label>Lines <select id="o-lines"><option>1</option><option selected>2</option><option>3</option></select></label>
+					<label>Text size <select id="o-size"><option value="40">Small</option><option value="54" selected>Medium</option><option value="68">Large</option><option value="84">Huge</option></select></label>
+					<label>Position <select id="o-pos"><option value="bottom">Bottom</option><option value="top">Top</option></select></label>
+					<label>Background <select id="o-bg"><option value="0">Outline</option><option value="1">Dark box</option></select></label>
+				</div>
+				<label class="inline" style="margin-top:12px"><input id="o-en" type="checkbox" /> English underneath</label>
+				<label>Link
+					<div class="copyrow"><input id="overlay-url" readonly /><button data-copy="overlay-url">Copy</button></div>
+				</label>
+				<div class="preview" id="preview"><iframe id="preview-frame" title="Overlay preview" tabindex="-1"></iframe></div>
+			</section>
+
+			<details class="section">
+				<summary>Settings</summary>
+				<label>Speaker's language
+					<select id="source">
+						<option value="en-US">English (US model)</option>
+						<option value="en-AU">English (Australia)</option>
+						<option value="en-GB">English (UK)</option>
+					</select>
+				</label>
+				<fieldset>
+					<legend>Translate into (up to 2)</legend>
+					<label class="inline"><input type="checkbox" name="target" value="vi" /> Vietnamese</label>
+					<label class="inline"><input type="checkbox" name="target" value="fa" /> Farsi</label>
+					<label class="inline"><input type="checkbox" name="target" value="zh-Hant" /> Traditional Chinese</label>
+				</fieldset>
+				<label class="inline" style="margin-top:14px"><input id="correct" type="checkbox" /> AI correction (fixes mishearings, Bible wording and "Ngài"; adds about 1 s)</label>
+				<label>Sentence breaks
+					<select id="strategy">
+						<option value="Semantic">Semantic (AI decides; recommended)</option>
+						<option value="Default">Azure default</option>
+						<option value="Time">Silence-based (use the two numbers below)</option>
+					</select>
+				</label>
+				<label>Silence that ends a sentence (ms) <input id="silence" type="number" min="100" max="5000" step="50" /></label>
+				<label>Longest sentence before a forced break (ms, 20000–70000) <input id="maxms" type="number" min="20000" max="70000" step="1000" /></label>
+				<label class="inline" style="margin-top:14px"><input id="stable" type="checkbox" /> Steadier live text (hold back the last few words until they settle)</label>
+				<label>Stop by itself after (hours) <input id="maxhours" type="number" min="0.5" max="4" step="0.5" /></label>
+				<label>…or after this many minutes with no speech <input id="idlemin" type="number" min="5" max="60" step="5" /></label>
+				<label>Extra names and words (one per line)
+					<textarea id="extra" rows="4"></textarea>
+				</label>
+				<p class="hint">Settings apply the next time you press Start.</p>
+			</details>
+
+			<section class="section">
+				<h2>Usage <button id="usage-refresh" class="link">refresh</button></h2>
+				<p id="today" class="hint"></p>
+				<div id="summary"></div>
+				<table class="usage" id="sessions"></table>
+			</section>
+		</aside>
+
+		<main class="main">
+			<section class="now" aria-live="off">
+				<p id="now-tr" lang="vi"></p>
+				<p id="now-en"></p>
+			</section>
+			<div class="log-head section" style="border-bottom:0;padding-bottom:0">
+				<h2><span class="grow">Transcript</span> <button id="download" class="link">download</button> <button id="clear" class="link">clear screens</button></h2>
+			</div>
+			<ol id="log" class="log"><li class="log-empty">Captions will appear here.</li></ol>
+		</main>
+	</div>
+
+	<script src="/vendor/speech-sdk.min.js"></script>
+	<script type="module" src="/operator.js"></script>
+</body>
+</html>

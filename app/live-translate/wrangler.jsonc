@@ -1,0 +1,32 @@
+// Heartbeat live translation: Worker + static assets + one Durable Object per caption channel.
+// The custom domain and the Cloudflare Access application belong to terraform/live-translate.
+// Secrets (set by deploy.sh from tofu output, never typed): AZURE_SPEECH_KEY, AZURE_OPENAI_KEY.
+{
+	"name": "hb-live-translate",
+	"main": "src/worker.mjs",
+	"compatibility_date": "2026-12-01",
+	"workers_dev": false,
+	"assets": { "directory": "./dist", "binding": "ASSETS", "run_worker_first": true, "html_handling": "none", "not_found_handling": "none" },
+	"durable_objects": {
+		"bindings": [
+			{ "name": "CHANNELS", "class_name": "ChannelRoom" },
+			{ "name": "BUDGET", "class_name": "Budget" }
+		]
+	},
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["ChannelRoom", "Budget"] }],
+	"vars": {
+		"AZURE_SPEECH_REGION": "australiaeast",
+		// Durable room names: /o/<room> for FreeShow, /<room> for the phone QR. Add a campus here.
+		"ROOMS": "sydney,gold-coast,melbourne,test",
+		"ACCESS_TEAM_DOMAIN": "",
+		"ACCESS_AUD": "",
+		"CUSTOM_SPEECH_ENDPOINT_ID": "",
+		// LLM correction pass (endpoint set by deploy.sh from tofu output; key is a secret).
+		"AZURE_OPENAI_ENDPOINT": "",
+		"AZURE_OPENAI_DEPLOYMENT": "gpt-4.1-mini",
+		// Spending caps per Sydney day, enforced by the Worker. 4 h covers two services plus rehearsal.
+		"SPEECH_DAILY_MINUTES": "240",
+		"LLM_DAILY_CALLS": "2000"
+	},
+	"observability": { "enabled": true }
+}

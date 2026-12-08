@@ -1,0 +1,79 @@
+// Messages between the operator page (publisher), the channel room and viewers.
+// Pure functions only, so they can be unit-tested with node --test.
+//
+// publisher → room
+//   { t: 'interim', seg, en, tr: { vi: '...' } }
+//   { t: 'final',   seg, en, tr: { vi: '...' }, lagMs? }
+//   { t: 'status',  live: bool, hidden: bool }
+//   { t: 'clear' }
+// room → viewer
+//   { t: 'snapshot', cues: [cue], interim: msg|null, status }
+//   { t: 'interim', seg, en, tr }
+//   { t: 'final', id, seg, en, tr, at }
+//   { t: 'status', live, hidden, pub }
+//   { t: 'clear' }
+
+export const MAX_TEXT = 2000; // characters per field; a 70 s Azure segment is well under this
+export const LANGS = ['vi', 'fa', 'zh-Hant', 'zh-Hans', 'ko', 'en'];
+const SLUG = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
+// Paths that can never be room names (they are routes).
+const RESERVED = new Set(['operator', 'api', 'ws', 'c', 'o', 'healthz', 'guide', 'vendor']);
+
+/** Rooms are fixed, durable names configured on the Worker (ROOMS="sydney,gold-coast,..."). */
+export function parseRooms(value) {
+	return [...new Set(String(value || '').split(',').map((s) => s.trim().toLowerCase()))].filter((s) => SLUG.test(s) && !RESERVED.has(s));
+}
+
+export function isRoom(s, rooms) {
+	return typeof s === 'string' && SLUG.test(s) && rooms.includes(s);
+}
+
+function cleanText(v) {
+	if (typeof v !== 'string') return null;
+	// Strip control characters except ordinary whitespace; captions are rendered as text, never HTML.
+	const s = v.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim();
+	return s.length > MAX_TEXT ? s.slice(0, MAX_TEXT) : s;
+}
+
+function cleanTr(tr) {
+	if (!tr || typeof tr !== 'object' || Array.isArray(tr)) return {};
+	const out = {};
+	for (const lang of LANGS) {
+		const s = cleanText(tr[lang]);
+		if (s) out[lang] = s;
+	}
+	return out;
+}
+
+function cleanSeg(v) {
+	return typeof v === 'string' && /^[\w.-]{1,64}$/.test(v) ? v : null;
+}
+
+/** Validate and normalise one publisher message. Returns null when it must be dropped. */
+export function parsePublisherMessage(raw) {
+	if (typeof raw !== 'string' || raw.length > 20000) return null;
+	let m;
+	try {
+		m = JSON.parse(raw);
+	} catch {
+		return null;
+	}
+	if (!m || typeof m !== 'object') return null;
+	switch (m.t) {
+		case 'interim':
+		case 'final': {
+			const seg = cleanSeg(m.seg);
+			const en = cleanText(m.en);
+			if (!seg || en === null) return null;
+			const msg = { t: m.t, seg, en, tr: cleanTr(m.tr) };
+			if (m.t === 'final' && Number.isFinite(m.lagMs)) msg.lagMs = Math.max(0, Math.min(600000, Math.round(m.lagMs)));
+			return msg;
+		}
+		case 'status':
+			return { t: 'status', live: m.live === true, hidden: m.hidden === true };
+		case 'clear':
+			return { t: 'clear' };
+		default:
+			return null;
+	}
+}

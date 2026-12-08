@@ -1,0 +1,88 @@
+# Live translation (app/live-translate)
+
+Live sermon captions for the room: English speech → Vietnamese (more languages later), shown on phones and
+on FreeShow outputs. Design and decisions: [youtube/live-translation/](../../youtube/live-translation/design.md).
+
+```
+desk aux / webcam mic ─► operator page (Chrome on the FreeShow Mac mini)
+                           │  Azure Speech SDK, 10-minute token from /api/token (Access, daily cap)
+                           ▼
+                     Azure Speech Translation (en → vi, interim + final, Semantic segmentation)
+                           │  each settled sentence → /api/correct (Access, daily cap)
+                           ▼
+                     Azure OpenAI gpt-4.1-mini: fix mishearings, "Ngài", Bible wording; split long parts
+                           │
+                           ▼  WebSocket /ws/pub/<room> (Access)
+                     Durable Object "ChannelRoom" (one per fixed room name, hibernating sockets)
+                           │
+          ┌────────────────┴────────────────┐
+          ▼                                 ▼
+   phones /<room> → /c/<room>        FreeShow Website item /o/<room>
+```
+
+- **No Azure key on any machine.** The Worker holds `AZURE_SPEECH_KEY` / `AZURE_OPENAI_KEY` (wrangler secrets)
+  and hands the browser 10-minute speech tokens.
+- **No long-lived Worker requests.** Audio goes browser → Azure directly. Viewers hold hibernatable WebSockets on a
+  Durable Object, which has no wall-clock limit and costs nothing while idle.
+- **Cloudflare Access** guards `/operator`, `/api/*` and `/ws/pub/*` (the reusable "Allow heartbeat domain" policy).
+  The Worker verifies the Access JWT as well, and fails closed if it is not configured.
+- **Fixed rooms** (`ROOMS` in wrangler.jsonc): the overlay link and phone QR never change. Add a campus there.
+- **Viewer pages are public**: captions are of a public sermon. "Hide from screens" stops anything being stored or
+  sent (e.g. a private prayer time).
+- **Guardrails**: the page stops itself after 3 h or 20 min of no speech; the Worker caps speech at 240 min and AI
+  corrections at 2000 per Sydney day (`SPEECH_DAILY_MINUTES`, `LLM_DAILY_CALLS`); no AI call for under 3 words; an
+  Azure monthly budget emails the subscription Owners. Every session's usage and cost is stored (Budget Durable
+  Object) and shown on the operator page.
+
+A guide for the FreeShow side, with screenshots, is served at `/guide`.
+
+## Sunday use (operator)
+
+1. On the FreeShow Mac mini, open `https://live-translate.heartbeatchurch.com.au/operator` in Chrome and sign in with a
+   heartbeatchurch.com.au email (one-time PIN).
+2. Choose the **Audio input**: the USB interface carrying the desk aux, or a webcam's microphone. The page remembers
+   it (by name, so a replug that changes the device id still finds it). The level bar should move when the pastor speaks.
+3. Press **Start captions**. Use **Hide from screens** for anything that should not be captioned.
+4. Copy the **FreeShow overlay** link into a Website item on an overlay (once; the link stays the same). Put the
+   **phone** QR on a welcome slide.
+
+Overlay options (URL query): `lang=vi`, `lines=2`, `size=48`, `align=center|left|right`, `pos=bottom|top`,
+`interim=0|1`, `en=1` (English underneath), `hold=12` (seconds before fading), `color=ffffff`, `bg=1` (dark box).
+
+## Develop
+
+```bash
+cd app/live-translate
+npm install
+npm test                       # unit tests (protocol, Access JWT, helpers)
+npm run dev                    # dev.sh: keys from `tofu output` into the process env (never on disk),
+                               # wrangler dev on :8794 with Access bypassed (DEV_NO_ACCESS=1)
+node test/smoke.mjs            # end-to-end against the dev server (pub/sub, history, hide, takeover, guards)
+```
+
+**Test with a recorded sermon instead of a microphone.** Chrome can use a WAV file as a fake microphone. On macOS
+the audio service has to run in-process to read the file:
+
+```bash
+ffmpeg -ss 3900 -t 240 -i sermon.mp4 -vn -ac 1 -ar 48000 -c:a pcm_s16le sermon.wav
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --user-data-dir=/tmp/lt-chrome \
+  --use-fake-ui-for-media-stream --use-fake-device-for-media-stream \
+  --use-file-for-fake-audio-capture=$PWD/sermon.wav \
+  --disable-features=AudioServiceOutOfProcess,AudioServiceSandbox http://localhost:8794/operator
+```
+
+FreeShow (Electron) accepts the same switches. Add `--use-file-for-fake-video-capture=sermon.mjpeg` and the sermon
+shows up as a camera under Media › Inputs. Set `FS_MOCK_STORE_PATH` to a throwaway folder, with a `config.json` whose
+`dataPath` points somewhere disposable, so the test cannot touch real shows.
+
+## Deploy
+
+Infrastructure is in [terraform/live-translate](../../terraform/live-translate): the Azure Speech resource, the Access
+application, and the custom domain (`attach_domain`, flip on after the first deploy).
+
+```bash
+app/live-translate/deploy.sh --secret   # first time: also pipes the Azure key from tofu into `wrangler secret put`
+app/live-translate/deploy.sh            # later deploys
+```
+
+Then set `attach_domain = true` in `terraform/live-translate/prod.tfvars` and apply.

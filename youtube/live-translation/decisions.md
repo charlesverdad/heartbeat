@@ -1,0 +1,67 @@
+# Live translation: decisions and assumptions
+
+Format: decision. *Decided by*, then *Acknowledged by Charles*: ☐ until he
+confirms.
+
+## Requirements as stated by Charles (2026-12-08)
+
+- Vietnamese is for an **in-room** audience and needs the lowest possible latency.
+- Farsi and Traditional Chinese are for **another service watched via YouTube**,
+  which can tolerate delay. They will run together.
+- The Mac mini (base M-series) is the **main FreeShow machine driving 3 outputs**.
+  Local transcription on it may be too heavy.
+- Azure (nonprofit) is preferred. Google is acceptable inside its free quota.
+
+## Decisions
+
+| # | Decision | By | Ack |
+|---|---|---|---|
+| D1 | Two lanes, fast (vi) and slow (fa + zh-Hant), on one shared capture, hub and cue contract | Opus 5.5 | ☐ |
+| D2 | Fast-lane default: Azure Speech Translation (one session, en→vi, interim + final), phrase list from `asr_vocab.txt` | Opus 5.5 | ☐ |
+| D3 | No local ASR or LLM on the FreeShow Mac mini. **No new machine** (Charles, 2026-12-08). If Whisper is clearly more accurate, use hosted Whisper (Groq) with a rolling window | Opus 5.5 / Charles | ☑ (no new machine) |
+| D4 | ~~No LLM correction on the fast lane's critical path.~~ Superseded by D18 after the FreeShow test showed broken pronouns and Bible readings | Opus 5.5 | ☐ |
+| D5 | Slow lane: Azure STT finals → LLM correction + translation with glossary, rolling context and the FreeShow scripture slide. zh via Simplified + OpenCC `s2tw` | Opus 5.5 | ☐ |
+| D6 | Captions reach FreeShow through a **Website item** pointing at our overlay page. No fork change, no rebase needed for this | Opus 5.5 | ☐ |
+| D7 | Hub on Cloudflare (Worker + Durable Object, SSE), reusing the Sept `live-subtitles` cue contract. Includes a LAN fallback for the FreeShow overlay | Opus 5.5 | ☐ |
+| D8 | Vietnamese goes to phones (QR code) and optionally a side screen or stage display, **not** the main congregation screens by default | Opus 5.5 | ☐ |
+| D9 | Google is out except as a bake-off reference: STT v2 has no free tier, Chirp 3 ignores phrase boosts, Media Translation is shut down | Opus 5.5 | ☐ |
+| D10 | Run the Phase 0 offline bake-off against reviewed sermons before writing production code | Opus 5.5 | ☐ |
+| D11 | caption.ninja is only a zero-code baseline trial, not production: no vocab biasing, API key in the URL, public relay | Opus 5.5 | ☐ |
+| D12 | Scope: en→vi first; add fa/zh-Hant later. Hypothesis: Azure's single-pass Speech Translation is accurate enough, to be tested in Phase 0 | Charles | ☑ |
+| D13 | Hosted on Cloudflare: Worker + Durable Object (hibernating WebSockets), no long-lived Worker requests. The browser talks to Azure directly with 10-minute tokens, so no Azure key is on any machine and no .dmg is needed | Opus 5.5 (Charles asked for Cloudflare + Access) | ☑ |
+| D14 | Access guards /operator, /api, /ws/pub with the existing reusable "Allow heartbeat domain" policy; viewer pages are public (captions of a public sermon) | Opus 5.5 | ☐ |
+| D15 | Azure profanity filter set to Raw: sermons use "hell"/"damn" theologically, and masking showed up as "***" in the FreeShow test | Opus 5.5 | ☐ |
+| D16 | Audio input is chosen on the operator page and remembered by id and by name; aux interfaces and webcam microphones are both just audio inputs to Chrome | Charles asked; Opus 5.5 implemented | ☑ |
+| D17 | Fixed, durable room names (`ROOMS` var: sydney, gold-coast, melbourne, test) instead of random channel UUIDs, so the FreeShow overlay link and phone QR never change. `/<room>` is the short phone link | Charles asked (the UUID had to be re-set weekly); Opus 5.5 | ☐ |
+| D18 | LLM correction pass on each settled sentence: Azure OpenAI **gpt-4.1-mini** (regional Standard, Australia East), with the last 2 sentences, today's passage and the church vocabulary as context. ~0.8–1 s median; the Azure text stays on screen as the live line while it waits, and is used as-is after 2.5 s + 30 ms/word. A/B vs gpt-5.4-mini: same fixes on pronouns and Bible text, 4.1-mini faster; each got one mishearing the other missed. Deployment is a var | Opus 5.5 (Charles: "an LLM might help") | ☐ |
+| D19 | Long Azure segments (up to 105 words seen) are split into caption-sized parts: by the LLM (parts of 12–25 words, each translated), or at sentence ends when correction is off. Semantic segmentation is the default | Opus 5.5 | ☐ |
+| D20 | Cost guardrails: operator stops itself after 3 h or 20 min without speech; the Worker refuses Azure tokens past 240 min per Sydney day and LLM calls past 2000 per day; no LLM call for fewer than 3 words; an Azure monthly budget of $40 on the resource group emails subscription Owners at 50%, 100% and forecast 100% | Charles asked; Opus 5.5 chose the numbers | ☐ |
+| D21 | Session usage (audio time, tokens issued, AI calls, prompt/completion tokens, cost at Azure list prices) is stored in the Budget Durable Object's SQLite and shown on the operator page; the page also reports on close (sendBeacon) | Charles asked; Opus 5.5 | ☐ |
+| D22 | Overlay flows YouTube-style: left-aligned, greedy line wrap, finished lines never reflow, new words pop in one by one (off with `pop=0` or reduced-motion) | Charles asked | ☑ |
+| D23 | Branding follows Pulse v2 (Inter Tight, black/warm neutrals, one red accent, Heartbeat lockup/mark); captions use the system font stack for full Vietnamese/Persian/Chinese coverage | Charles asked; Opus 5.5 | ☐ |
+| D24 | Local dev never writes keys to disk: `dev.sh` passes them from `tofu output` into a clean `env -i` environment for wrangler (`CLOUDFLARE_INCLUDE_PROCESS_ENV`). Production keys live only in wrangler secrets | Charles (no plaintext secrets) | ☑ |
+
+## Assumptions (to verify)
+
+- A1: A spare mixer output carrying **speech only** can reach the mini over a USB
+  audio interface.
+- A2: The audience in the room has phones and mobile data or church Wi-Fi.
+- A3: "Taiwanese" means written Traditional Chinese (zh-TW), not spoken Hokkien.
+- A4: The slow lane's speaker and service are fed from a location where we can
+  capture audio too. It may be a different campus or service from the Vietnamese
+  one.
+- A5: The nonprofit grant is attached to an MCA subscription that can create
+  Speech, Translator and Azure OpenAI resources in Australia East.
+- A6: All latency numbers in design.md are estimates until Phase 0.
+
+## Open questions for Charles
+
+1. Where do the Vietnamese listeners want to read: phones, a side screen, or the
+   main screen?
+2. Is there a spare aux or matrix output on the desk for a speech-only feed?
+3. Is the Farsi/zh service the September scenario (remote campuses watching the
+   YouTube stream), or a different one?
+4. Mac mini RAM (16 or 24 GB)? This only matters if local models come back into
+   scope.
+5. Do we know a Vietnamese reader who could do a 30-minute blind comparison of
+   translations in Phase 0?

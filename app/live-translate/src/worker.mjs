@@ -1,0 +1,177 @@
+// Heartbeat live translation: Worker entry.
+//
+//   /operator              operator console (Cloudflare Access)
+//   /api/token             short-lived Azure Speech token for the operator's browser (Access)
+//   /api/config            vocabulary + defaults for the operator page (Access)
+//   /api/correct           LLM correction + translation of one settled sentence (Access)
+//   /api/session           operator reports a session's audio time; returns usage and cost (Access)
+//   /api/usage             today's usage against the caps, and recent sessions with cost (Access)
+//   /ws/pub/<room>         operator → room WebSocket (Access)
+//   /<room>                short link for the phone QR → /c/<room>
+//   /c/<room>              phone view (public)
+//   /o/<room>              transparent overlay for a FreeShow Website item (public)
+//   /ws/sub/<room>         viewer WebSocket (public)
+//   /guide                 how to set it up with FreeShow (public)
+//
+// Rooms are fixed names from the ROOMS var (e.g. "sydney,gold-coast,melbourne,test"), so the
+// FreeShow overlay link and the phone QR never change from week to week.
+//
+// The Azure key never leaves the Worker: the browser gets a 10-minute authorization token.
+// Spending caps (budget.mjs) are enforced here, before a token is issued or the LLM is called.
+
+import { verifyAccess } from './access.mjs';
+import { budgetStub } from './budget.mjs';
+import { correctSentence, worthCorrecting } from './correct.mjs';
+import { isRoom, LANGS, MAX_TEXT, parseRooms } from './protocol.mjs';
+import vocab from './vocab.json';
+
+export { ChannelRoom } from './room.mjs';
+export { Budget } from './budget.mjs';
+
+const SECURITY_HEADERS = {
+	'X-Content-Type-Options': 'nosniff',
+	'Referrer-Policy': 'no-referrer',
+};
+
+function json(body, status = 200, extra = {}) {
+	return new Response(JSON.stringify(body), {
+		status,
+		headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...SECURITY_HEADERS, ...extra },
+	});
+}
+
+async function asset(env, request, path, { frameable = false } = {}) {
+	const url = new URL(request.url);
+	url.pathname = path;
+	const res = await env.ASSETS.fetch(new Request(url, request));
+	const out = new Response(res.body, res);
+	for (const [k, v] of Object.entries(SECURITY_HEADERS)) out.headers.set(k, v);
+	// The overlay is shown inside FreeShow's webview, so it may be framed; nothing else may.
+	if (!frameable) out.headers.set('X-Frame-Options', 'DENY');
+	out.headers.set('Cache-Control', 'no-cache');
+	return out;
+}
+
+async function issueSpeechToken(env) {
+	const region = env.AZURE_SPEECH_REGION;
+	const res = await fetch(`https://${region}.api.cognitive.microsoft.com/sts/v1.0/issueToken`, {
+		method: 'POST',
+		headers: { 'Ocp-Apim-Subscription-Key': env.AZURE_SPEECH_KEY, 'Content-Length': '0' },
+	});
+	if (!res.ok) throw new Error(`Azure token request failed: ${res.status}`);
+	return { token: await res.text(), region, expiresInSec: 600 };
+}
+
+function roomStub(env, room) {
+	return env.CHANNELS.get(env.CHANNELS.idFromName(room));
+}
+
+export default {
+	async fetch(request, env) {
+		const url = new URL(request.url);
+		const path = url.pathname;
+		const parts = path.split('/').filter(Boolean);
+		const rooms = parseRooms(env.ROOMS);
+
+		if (path === '/healthz') return json({ ok: true });
+		if (path === '/') return Response.redirect(`${url.origin}/operator`, 302);
+		if (path === '/guide' || path === '/guide/') {
+			// The guide lists each room's fixed links: hand it the room names.
+			const page = await asset(env, request, '/guide.html');
+			return new HTMLRewriter().on('head', { element: (el) => el.append(`<meta name="rooms" content="${rooms.join(',')}">`, { html: true }) }).transform(page);
+		}
+		if (parts.length === 1 && isRoom(parts[0], rooms)) return Response.redirect(`${url.origin}/c/${parts[0]}${url.search}`, 302);
+
+		// ---- public: viewers ---------------------------------------------------
+		if ((parts[0] === 'c' || parts[0] === 'o') && parts.length === 2) {
+			if (!isRoom(parts[1], rooms)) return new Response('Not found', { status: 404 });
+			return asset(env, request, parts[0] === 'c' ? '/view.html' : '/overlay.html', { frameable: parts[0] === 'o' });
+		}
+		if (parts[0] === 'ws' && parts[1] === 'sub' && parts.length === 3) {
+			if (!isRoom(parts[2], rooms)) return new Response('Not found', { status: 404 });
+			if (request.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket', { status: 426 });
+			const u = new URL(request.url);
+			u.search = '?role=sub';
+			return roomStub(env, parts[2]).fetch(new Request(u, request));
+		}
+
+		// ---- operator: Cloudflare Access ----------------------------------------
+		const needsAccess = path === '/operator' || path === '/operator/' || path.startsWith('/api/') || (parts[0] === 'ws' && parts[1] === 'pub');
+		if (needsAccess) {
+			const who = await verifyAccess(request, env);
+			if (!who) return json({ error: 'forbidden' }, 403);
+
+			if (path === '/operator' || path === '/operator/') return asset(env, request, '/operator.html');
+
+			if (path === '/api/token' && request.method === 'POST') {
+				if (!env.AZURE_SPEECH_KEY || !env.AZURE_SPEECH_REGION) return json({ error: 'Azure Speech is not configured' }, 503);
+				const tb = await request.json().catch(() => ({}));
+				const budget = await budgetStub(env).speech({ session: tb?.session, room: rooms.includes(tb?.room) ? tb.room : '', user: who.email });
+				if (!budget.ok) return json({ error: `Today's limit of ${budget.speechCapMinutes} minutes of live translation is used up. It resets at midnight (Sydney).`, budget }, 429);
+				try {
+					return json({ ...(await issueSpeechToken(env)), budget });
+				} catch (e) {
+					return json({ error: String(e.message || e) }, 502);
+				}
+			}
+			if (path === '/api/correct' && request.method === 'POST') {
+				if (!env.AZURE_OPENAI_KEY || !env.AZURE_OPENAI_ENDPOINT) return json({ skipped: 'not configured' });
+				const body = await request.json().catch(() => null);
+				const en = typeof body?.en === 'string' ? body.en.slice(0, MAX_TEXT) : '';
+				// No speech, no LLM call: silence, "Mmm" and one-word fragments are passed through as they are.
+				if (!worthCorrecting(en)) {
+					await budgetStub(env).llmDone({ session: body?.session, skipped: true });
+					return json({ skipped: 'too short' });
+				}
+				const session = typeof body?.session === 'string' ? body.session : '';
+				const budget = await budgetStub(env).llm({ session });
+				if (!budget.ok) return json({ skipped: 'daily limit', budget });
+				const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : '');
+				const input = {
+					en,
+					prev: Array.isArray(body.prev) ? body.prev.slice(-2).map((s) => str(s, 1000)) : [],
+					targets: Array.isArray(body.targets) ? body.targets.filter((t) => LANGS.includes(t)).slice(0, 2) : ['vi'],
+					passage: str(body.passage, 120),
+					names: vocab.phrases,
+				};
+				try {
+					const { result, promptTokens, completionTokens } = await correctSentence(env, input);
+					await budgetStub(env).llmDone({ session, promptTokens, completionTokens, failed: !result });
+					return json(result ? { ...result, model: env.AZURE_OPENAI_DEPLOYMENT || 'gpt-4.1-mini' } : { skipped: 'unusable answer' });
+				} catch (e) {
+					await budgetStub(env).llmDone({ session, failed: true });
+					return json({ skipped: String(e.message || e) });
+				}
+			}
+			if (path === '/api/usage' && request.method === 'GET') return json({ today: await budgetStub(env).usage(), sessions: await budgetStub(env).sessions(30) });
+			if (path === '/api/session' && request.method === 'POST') {
+				const b = await request.json().catch(() => null);
+				if (!b) return json({ error: 'bad request' }, 400);
+				const s = await budgetStub(env).report({ session: b.session, room: rooms.includes(b.room) ? b.room : '', user: who.email, audioSec: b.audioSec, segments: b.segments, ended: b.ended === true, stopReason: b.stopReason });
+				return s ? json(s) : json({ error: 'bad session' }, 400);
+			}
+			if (path === '/api/config' && request.method === 'GET') {
+				return json({
+					user: who.email,
+					phrases: vocab.phrases,
+					rooms,
+					customSpeechEndpointId: env.CUSTOM_SPEECH_ENDPOINT_ID || '',
+				});
+			}
+			if (parts[0] === 'ws' && parts[1] === 'pub' && parts.length === 3) {
+				if (!isRoom(parts[2], rooms)) return json({ error: 'unknown room' }, 400);
+				// Cross-site WebSocket hijacking guard: only our own operator page may publish.
+				if (request.headers.get('Origin') !== url.origin) return json({ error: 'bad origin' }, 403);
+				if (request.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket', { status: 426 });
+				const u = new URL(request.url);
+				u.search = '?role=pub';
+				return roomStub(env, parts[2]).fetch(new Request(u, request));
+			}
+			return json({ error: 'not found' }, 404);
+		}
+
+		// Static files (scripts, styles, the SDK bundle). HTML pages are only served through the routes above.
+		if (path.endsWith('.html')) return new Response('Not found', { status: 404 });
+		return env.ASSETS.fetch(request);
+	},
+};

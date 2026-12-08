@@ -1,0 +1,112 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { chargeLlm, chargeSpeech, sessionCost, sydneyDay, TOKEN_SPAN_MS } from '../src/budget-core.mjs';
+import { buildMessages, parseCorrection, worthCorrecting } from '../src/correct.mjs';
+import { FinalQueue, worthCorrecting as clientWorth } from '../public/pipeline.mjs';
+
+const T0 = Date.parse('2026-12-13T00:00:00Z'); // 11 am Sunday in Sydney
+const MIN = 60000;
+
+test('Sydney day boundaries', () => {
+	assert.equal(sydneyDay(T0), '2026-12-13');
+	assert.equal(sydneyDay(Date.parse('2026-12-13T13:30:00Z')), '2026-12-14'); // 00:30 Monday, Sydney
+});
+
+test('speech minutes are counted between token fetches, at most 10 minutes each', () => {
+	let u = null;
+	let r = chargeSpeech(u, T0, 240);
+	assert.ok(r.ok);
+	assert.equal(r.usage.speechMs, 0);
+	r = chargeSpeech(r.usage, T0 + 8 * MIN, 240);
+	assert.equal(r.usage.speechMs, 8 * MIN);
+	// The page was closed for an hour: only one token's worth (10 min) is counted.
+	r = chargeSpeech(r.usage, T0 + 68 * MIN, 240);
+	assert.equal(r.usage.speechMs, 8 * MIN + TOKEN_SPAN_MS);
+});
+
+test('the daily speech cap refuses new tokens; a new Sydney day starts from zero', () => {
+	let u = null;
+	let t = T0;
+	let refused = 0;
+	for (let i = 0; i < 40; i++, t += 8 * MIN) {
+		const r = chargeSpeech(u, t, 60);
+		u = r.usage;
+		if (!r.ok) refused += 1;
+	}
+	assert.ok(refused > 0, 'refused past the cap');
+	assert.ok(u.speechMs <= 60 * MIN + 8 * MIN);
+	const tomorrow = chargeSpeech(u, Date.parse('2026-12-13T14:00:00Z'), 60);
+	assert.ok(tomorrow.ok);
+	assert.equal(tomorrow.usage.day, '2026-12-14');
+	assert.equal(tomorrow.usage.speechMs, 0);
+});
+
+test('the daily LLM cap', () => {
+	let u = null;
+	for (let i = 0; i < 3; i++) u = chargeLlm(u, T0, 3).usage;
+	assert.equal(chargeLlm(u, T0, 3).ok, false);
+});
+
+test('session cost from audio time and tokens', () => {
+	const p = { speechPerHour: 2.5, llmInPerM: 0.4, llmOutPerM: 1.6 };
+	assert.deepEqual(sessionCost({ audioSec: 5400, promptTokens: 300000, completionTokens: 50000 }, p), { speechUsd: 3.75, llmUsd: 0.2, totalUsd: 3.95 });
+});
+
+test('no LLM call for silence, "Mmm" or fragments', () => {
+	for (const s of ['', 'Mmm.', 'Amen.', 'Death.', '32 15', 'And saw him?'.slice(0, 7)]) {
+		assert.equal(worthCorrecting(s), false, s);
+		assert.equal(clientWorth(s), false, s);
+	}
+	assert.ok(worthCorrecting('And saw him.'));
+	assert.ok(worthCorrecting(null) === false);
+});
+
+test('correction prompt carries context, rules and only the chosen languages', () => {
+	const { messages, langs } = buildMessages({ en: 'she won', prev: ['a', 'b', 'c'], targets: ['vi', 'xx'], passage: 'John 11', names: ['Wonki'] });
+	assert.deepEqual(langs, ['vi']);
+	assert.match(messages[0].content, /Ngài/);
+	assert.match(messages[1].content, /PREVIOUS: b c/);
+	assert.match(messages[1].content, /John 11/);
+	assert.match(messages[1].content, /Wonki/);
+});
+
+test('correction answers are parsed defensively', () => {
+	const en = 'Although he know whats gonna happen, but it hurts him.';
+	assert.deepEqual(parseCorrection('{"en":"Although He knows, it hurts Him.","vi":"Dù Ngài biết"}', ['vi'], en).parts, [{ en: 'Although He knows, it hurts Him.', tr: { vi: 'Dù Ngài biết' } }]);
+	const two = parseCorrection(JSON.stringify({ parts: [{ en: 'Although He knows what will happen,', vi: 'Dù Ngài biết,' }, { en: 'it hurts Him.', vi: 'Ngài đau lòng.' }] }), ['vi'], en);
+	assert.equal(two.parts.length, 2);
+	assert.equal(two.en, 'Although He knows what will happen, it hurts Him.');
+	assert.equal(two.tr.vi, 'Dù Ngài biết, Ngài đau lòng.');
+	assert.equal(parseCorrection(JSON.stringify({ parts: [{ en: 'Although He knows what will happen, it hurts' }] }), ['vi'], en), null, 'a part without its translation');
+	assert.equal(parseCorrection('not json', ['vi'], en), null);
+	assert.equal(parseCorrection('{"vi":"x"}', ['vi'], en), null);
+	assert.equal(parseCorrection(JSON.stringify({ en: 'x'.repeat(500), vi: 'y' }), ['vi'], en), null, 'a rewrite, not a correction');
+	assert.equal(parseCorrection('{"en":"ok"}', ['vi'], en), null, 'too short to be the same sentence');
+});
+
+test('sentences reach the screens in spoken order, whatever order corrections return', () => {
+	const out = [];
+	const q = new FinalQueue((i) => out.push(i.out.en));
+	const a = q.add('1', 'one two three', { vi: 'một' });
+	const b = q.add('2', 'four five six', { vi: 'bốn' });
+	assert.deepEqual(q.compose({ en: 'seven', tr: { vi: 'bảy' } }, ['vi']), { en: 'one two three four five six seven', tr: { vi: 'một bốn bảy' } });
+	q.settle(b, { en: 'FOUR', tr: {} });
+	assert.deepEqual(out, []);
+	q.settle(a, null);
+	assert.deepEqual(out, ['one two three', 'FOUR']);
+	assert.equal(q.size, 0);
+	assert.deepEqual(FinalQueue.context(['p1', 'p2', 'p3'], [a, b], b), ['p3', 'one two three']);
+});
+
+test('long Azure sentences are split at sentence ends only when languages line up', async () => {
+	const { splitLong } = await import('../public/pipeline.mjs');
+	const en = 'No, none of them matter. She would just be crying. I felt like saying that I just want her to walk through the door and say hi one more time. I just want to hold her. I just want to hug her.';
+	const vi = 'Không, không điều gì quan trọng. Cô ấy chỉ khóc. Tôi muốn nói rằng tôi chỉ muốn cô ấy bước qua cửa và chào thêm một lần nữa. Tôi chỉ muốn ôm cô ấy. Tôi chỉ muốn ôm chặt cô ấy.';
+	const parts = splitLong(en, { vi }, 20);
+	assert.ok(parts.length >= 2);
+	assert.equal(parts.map((p) => p.en).join(' '), en);
+	assert.equal(parts.map((p) => p.tr.vi).join(' '), vi);
+	for (const p of parts) assert.ok(p.en.split(' ').length <= 25 || !p.en.includes('. '));
+	assert.equal(splitLong(en, { vi: 'Một câu dài không có dấu chấm' }, 20).length, 1, 'mismatched counts stay whole');
+	assert.equal(splitLong('short one.', { vi: 'ngắn.' }).length, 1);
+});
