@@ -195,6 +195,7 @@ export default {
 					targets: Array.isArray(body.targets) ? [...new Set(body.targets.filter((t) => LANGS.includes(t)))].slice(0, 2) : ['vi'],
 					passage: str(body.passage, 120),
 					notes: str(body.notes, 500),
+					carry: body.carry === true,
 					// The operator's names for tonight first: the prompt keeps the first 120.
 					names: [...new Set([...(Array.isArray(body.names) ? body.names.filter((n) => typeof n === 'string').map((n) => n.trim().slice(0, 60)).filter(Boolean).slice(0, 60) : []), ...vocab.phrases])],
 					glossary,
@@ -203,7 +204,7 @@ export default {
 					const { result, promptTokens, completionTokens } = await correctSentence(env, input);
 					await budgetStub(env).llmDone({ session, promptTokens, completionTokens, failed: !result });
 					const model = env.AZURE_OPENAI_DEPLOYMENT || 'gpt-5.4-mini';
-					await log(result ? { en: result.en, tr: result.tr, parts: result.parts, prev: input.prev, outcome: result.drop ? 'dropped' : 'corrected', model } : { prev: input.prev, outcome: 'unusable answer', model });
+					await log(result ? { en: result.en, tr: result.tr, parts: result.parts, prev: input.prev, outcome: result.drop ? 'dropped' : result.rest ? (result.parts.length ? 'corrected, end carried' : 'carried') : 'corrected', model } : { prev: input.prev, outcome: 'unusable answer', model });
 					return json(result ? { ...result, model } : { skipped: 'unusable answer' });
 				} catch (e) {
 					await budgetStub(env).llmDone({ session, failed: true });

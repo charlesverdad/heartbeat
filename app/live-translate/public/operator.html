@@ -119,9 +119,9 @@
 				<label class="inline" style="margin-top:14px"><input id="correct" type="checkbox" /> AI correction (fixes mishearings, Bible wording and "Ngài"; adds about 1 s)</label>
 				<label>Sentence breaks
 					<select id="strategy">
-						<option value="Semantic">Semantic (AI decides; recommended)</option>
+						<option value="Time">Pause-based (recommended; uses the two numbers below)</option>
+						<option value="Semantic">Semantic (Azure waits for the end of a thought: long lines with a speaker who never pauses)</option>
 						<option value="Default">Azure default</option>
-						<option value="Time">Silence-based (use the two numbers below)</option>
 					</select>
 				</label>
 				<label>Silence that ends a sentence (ms) <input id="silence" type="number" min="100" max="5000" step="50" /></label>

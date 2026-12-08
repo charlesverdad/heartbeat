@@ -21,8 +21,8 @@ const DEFAULTS = {
 	source: 'en-US',
 	targets: ['vi'],
 	correct: true,
-	strategy: 'Semantic',
-	silence: 500,
+	strategy: 'Time', // pause-based: a speaker who never pauses for a full stop otherwise holds one segment for 30 s
+	silence: 300,
 	maxms: 20000,
 	stable: true,
 	always: false, // caption even with nobody watching (e.g. to keep a transcript)
@@ -37,6 +37,9 @@ const DEFAULTS = {
 };
 const stored = JSON.parse(localStorage.getItem('lt.settings') || '{}');
 delete stored.channel; // pre-rooms versions kept a random channel id
+// 2026-12-09: Semantic segmentation was the default; pause-based (300 ms) settles lines about twice as fast.
+if (!stored.segV2 && stored.strategy === 'Semantic') Object.assign(stored, { strategy: 'Time', silence: 300 });
+stored.segV2 = true;
 const settings = { ...DEFAULTS, ...stored, overlay: { ...DEFAULTS.overlay, ...(stored.overlay || {}) } };
 const save = () => localStorage.setItem('lt.settings', JSON.stringify(settings));
 
@@ -66,6 +69,7 @@ let pausedAt = 0;
 let pausedMs = 0;
 let force = false; // "Caption anyway" for this run
 let pauseTimer = null;
+const MAX_CARRY_WORDS = 45; // longer than this, the AI captions everything (no unfinished end carried)
 const FRAGMENT_HOLD_MS = 4000; // how long a fragment waits for the rest of its sentence
 const MAX_HOLDS = 3;
 const PAUSE_GRACE_MS = 45000; // a phone reloading or FreeShow switching overlays is not "nobody watching"
@@ -631,7 +635,7 @@ async function openRecognizer() {
 		if (!item.private && isFragment(item.en) && item.held < MAX_HOLDS) {
 			// Stays on screen as live text meanwhile; released alone if nothing follows soon.
 			item.held += 1;
-			item.holdTimer = setTimeout(() => releaseItem(item), FRAGMENT_HOLD_MS);
+			item.holdTimer = setTimeout(() => releaseItem(item, true), FRAGMENT_HOLD_MS);
 		} else releaseItem(item);
 		showNow();
 		if (queue.size) publishInterim(seg);
@@ -711,13 +715,14 @@ function joinTr(a, b) {
 	return out;
 }
 
-/** Send a settled item on: to the AI, or straight to the screens. */
-function releaseItem(item) {
+/** Send a settled item on: to the AI, or straight to the screens. `paused`: released because the speaker stopped. */
+function releaseItem(item, paused = false) {
 	clearTimeout(item.holdTimer);
 	item.holdTimer = null;
 	if (!queue.items.includes(item)) return; // stopped meanwhile
 	// No LLM call for hidden captions or for "Mmm"-sized fragments: nothing worth correcting.
-	if (settings.correct && !item.private && worthCorrecting(item.en)) correctItem(item);
+	// While the speaker keeps going, the AI may hand back an unfinished sentence end to join onto the next result.
+	if (settings.correct && !item.private && worthCorrecting(item.en)) correctItem(item, !paused && item.en.split(/\s+/).length <= MAX_CARRY_WORDS);
 	else {
 		queue.settle(item, null);
 		if (!item.private) logShort(item);
@@ -734,7 +739,7 @@ function logShort(item) {
 	}).catch(() => {});
 }
 
-async function correctItem(item) {
+async function correctItem(item, carry = false) {
 	const run = runId;
 	try {
 		const res = await fetch('/api/correct', {
@@ -751,6 +756,7 @@ async function correctItem(item) {
 				passage: settings.passage,
 				notes: settings.notes,
 				names: extraNames(),
+				carry,
 			}),
 			signal: AbortSignal.timeout(CORRECT_TIMEOUT_MS + 30 * item.en.split(/\s+/).length),
 		});
@@ -760,6 +766,11 @@ async function correctItem(item) {
 			changed += 1;
 			$('fixed').textContent = `${changed}/${corrected}`;
 			return queue.settle(item, { drop: true, en: '', tr: {}, asr: item.en });
+		}
+		if (body.rest && run === runId) {
+			corrected += 1;
+			$('fixed').textContent = `${changed}/${corrected}`;
+			return carryRest(item, body);
 		}
 		if (body.en) {
 			corrected += 1;
@@ -772,6 +783,39 @@ async function correctItem(item) {
 		// Too slow or failed: Azure's version goes on screen.
 	}
 	if (run === runId) queue.settle(item, null);
+}
+
+/**
+ * The AI captioned the finished sentences and handed back the unfinished end (`body.rest`, as heard). The end waits
+ * for the next result from Azure and is joined in front of it; if the speaker pauses, it goes out on its own.
+ */
+function carryRest(item, body) {
+	if (!queue.items.includes(item)) return; // stopped meanwhile
+	const next = queue.items[queue.items.indexOf(item) + 1];
+	const whole = !body.parts?.length;
+	if (!whole) queue.settle(item, { en: body.en, tr: body.tr, asr: item.en.slice(0, item.en.length - body.rest.length).trim(), parts: body.parts });
+	if (next?.holdTimer) {
+		// The next result is already here and waiting: the end goes in front of it.
+		next.en = `${body.rest} ${next.en}`;
+		if (whole) {
+			next.tr = joinTr(item.tr, next.tr);
+			next.lagFrom = item.lagFrom;
+			queue.remove(item);
+		}
+	} else if (next) {
+		// The next result is already with the AI: the end cannot join it, so it is captioned alone.
+		if (whole) return correctItem(item, false);
+		const r = queue.insertBefore({ seg: `${item.seg}r`, en: body.rest, tr: {}, out: null, done: false }, next);
+		Object.assign(r, { session: item.session, held: MAX_HOLDS, private: false, lagFrom: item.lagFrom });
+		correctItem(r, false);
+	} else {
+		// The usual case: nothing newer yet. Hold the end like a fragment.
+		const r = whole ? item : queue.insertBefore({ seg: `${item.seg}r`, en: body.rest, tr: {}, out: null, done: false }, null);
+		if (whole) r.en = body.rest;
+		Object.assign(r, { session: item.session, held: Math.max(item.held || 0, MAX_HOLDS - 1), private: false, lagFrom: item.lagFrom });
+		r.holdTimer = setTimeout(() => releaseItem(r, true), FRAGMENT_HOLD_MS);
+	}
+	showNow();
 }
 
 /** Called by the queue, in spoken order, when a sentence is ready. */
@@ -810,7 +854,17 @@ function publishInterim(seg) {
 	// A private sentence is still being spoken or corrected: say nothing until it has gone by.
 	if ((current && current.offset < privateBefore) || queue.items.some((i) => i.private)) return;
 	const c = queue.compose(current, settings.targets);
-	if (c.en) publish({ t: 'interim', seg: seg.replace(/[^\w.-]/g, '').slice(0, 64), en: c.en, tr: c.tr });
+	if (c.en) publish({ t: 'interim', seg: seg.replace(/[^\w.-]/g, '').slice(0, 64), en: tail(c.en, 'en'), tr: Object.fromEntries(Object.entries(c.tr).map(([l, t]) => [l, tail(t, l)])) });
+}
+
+// Screens show only the latest part of the live line: a speaker who never pauses can run it past 70 words, and
+// the settled captions follow within seconds anyway. Words for spaced languages, characters for Chinese.
+const LIVE_TAIL = { en: 28, vi: 38, fa: 30, 'zh-Hant': 45 };
+function tail(text, lang) {
+	const max = LIVE_TAIL[lang] || 30;
+	if (lang === 'zh-Hant') return text.length > max ? `…${text.slice(-max)}` : text;
+	const w = text.split(/\s+/);
+	return w.length > max ? `…${w.slice(-max).join(' ')}` : text;
 }
 
 function showNow() {

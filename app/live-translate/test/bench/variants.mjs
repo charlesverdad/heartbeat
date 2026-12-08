@@ -4,6 +4,7 @@
 import { buildMessages, parseCorrection } from '../../src/correct.mjs';
 import vocab from '../../src/vocab.json' with { type: 'json' };
 import glossary from '../../src/glossary.json' with { type: 'json' };
+import { twoStepAi, twoStepAzure } from './two-step.mjs';
 
 /**
  * Fragments (under 4 words, or no closing punctuation) are held and joined onto the next line, as the console does:
@@ -38,4 +39,16 @@ export const VARIANTS = [
 	{ name: 'prod-5.4-mini', model: 'gpt-5.4-mini', ...prod },
 	{ name: 'prod-4.1-mini', model: 'gpt-4.1-mini', ...prod },
 	{ name: 'prod-5.4-mini-no-notes', model: 'gpt-5.4-mini', ...prod, notes: '' },
+	{
+		name: 'prod-plus-word-rule',
+		model: 'gpt-5.4-mini',
+		...prod,
+		build: (ctx) => {
+			const m = buildMessages({ ...ctx, glossary });
+			m.messages[0].content += '\nBut an ordinary word that is used as that word (e.g. "a Christian" meaning a believer) stays the word, even when a name in the notes sounds like it.';
+			return m;
+		},
+	},
+	{ name: 'two-step-ai', model: 'gpt-5.4-mini', ...prod, run: twoStepAi({ glossary }) },
+	{ name: 'two-step-azure', model: 'gpt-5.4-mini', ...prod, run: twoStepAzure() },
 ];

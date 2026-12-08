@@ -37,6 +37,21 @@ export class FinalQueue {
 		return { en: parts.map((p) => p.en).filter(Boolean).join(' '), tr };
 	}
 
+	/** Put `item` just before `before` (or at the end). */
+	insertBefore(item, before) {
+		const i = before ? this.items.indexOf(before) : -1;
+		if (i < 0) this.items.push(item);
+		else this.items.splice(i, 0, item);
+		return item;
+	}
+
+	/** Take out an item that will never be published (its text moved into another). */
+	remove(item) {
+		const i = this.items.indexOf(item);
+		if (i >= 0) this.items.splice(i, 1);
+		while (this.items.length && this.items[0].done) this.publish(this.items.shift());
+	}
+
 	get size() {
 		return this.items.length;
 	}
