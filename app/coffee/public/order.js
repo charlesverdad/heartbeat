@@ -1,7 +1,7 @@
-import { DRINKS, LIMITS, byId, itemTitle, itemMods } from './menu.js';
+import { LIMITS, byId, itemTitle, itemMods, viewMenu, defaultMenu, drinkFor, defaults } from './menu.js';
 import { drinkIcon, esc, toast, registerServiceWorker, replay, chime } from './common.js';
 import { CUP_MARK } from './mark.js';
-import { mountOptions, defaults, tidy } from './options.js';
+import { mountOptions, tidy } from './options.js';
 
 // The phone sends its order to the server (functions/api), and the iPad picks it up within seconds.
 // Then this page follows the order: Received → Brewing → Ready, as the barista ticks drinks off.
@@ -13,6 +13,7 @@ const POLL_MS = 4000;
 const POLL_SETTLED_MS = 15000; // ready or cancelled can still be undone on the iPad
 const DEVICE_KEY = 'hbcoffee.me.device';
 const SENDING_KEY = 'hbcoffee.me.sending';
+const AT_KEY = 'hbcoffee.me.at';
 
 const newKey = () => (crypto.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`);
 // A random id for this phone, so the per-phone limit isn't shared by everyone on the church Wi-Fi.
@@ -35,6 +36,11 @@ function sendKey(payload) {
 const cart = [];
 let editing = null; // index in cart being changed, or null for a new drink
 let open = true;
+// Which coffee cart: the QR poster's ?at=, else the last one used on this phone, else whichever cart is open.
+let at = new URLSearchParams(location.search).get('at') || localStorage.getItem(AT_KEY) || '';
+let cartName = '';
+let menu = defaultMenu();
+let view = viewMenu(menu);
 $('lockup').innerHTML = `${CUP_MARK}<span><b>Hebrews</b><small>Heartbeat coffee</small></span>`;
 $('name').value = localStorage.getItem(NAME_KEY) ?? '';
 
@@ -43,9 +49,12 @@ const describe = (it) => itemMods(it).map((m) => m.label).concat(it.note ? [`“
 function renderDrinks() {
 	const counts = {};
 	for (const it of cart) counts[it.drink] = (counts[it.drink] ?? 0) + 1;
-	$('drinks').innerHTML = DRINKS.map(
-		(d, i) => `<button type="button" class="drink" style="--i:${i}" data-drink="${d.id}">${drinkIcon(d, 64)}<span>${esc(d.label)}</span>${counts[d.id] ? `<b class="count">${counts[d.id]}</b>` : ''}</button>`,
-	).join('');
+	$('drinks').innerHTML = view.drinks
+		.map(
+			(d, i) =>
+				`<button type="button" class="drink" style="--i:${i}" data-drink="${d.id}">${drinkIcon(d, 64)}<span>${esc(d.label)}</span>${counts[d.id] ? `<b class="count">${counts[d.id]}</b>` : ''}</button>`,
+		)
+		.join('');
 	const wasHidden = $('bar').hidden;
 	$('bar').hidden = cart.length === 0;
 	$('review').textContent = `Review order · ${cart.length} drink${cart.length === 1 ? '' : 's'}`;
@@ -55,24 +64,77 @@ function renderDrinks() {
 // ---------- Is the cart taking phone orders? ----------
 async function checkOpen() {
 	try {
-		const res = await fetch('/api/status', { cache: 'no-store' });
-		open = (await res.json()).open;
+		if (!at) await findCart();
+		if (at) {
+			const res = await fetch(`/api/status?at=${encodeURIComponent(at)}`, { cache: 'no-store' });
+			if (res.status === 404) {
+				// The cart was removed: forget it and look again.
+				at = '';
+				localStorage.removeItem(AT_KEY);
+				return checkOpen();
+			}
+			const data = await res.json();
+			open = data.open;
+			cartName = data.name;
+			localStorage.setItem(AT_KEY, at);
+			setMenu(data.menu);
+		} else open = false;
 	} catch {
 		open = true; // offline: let them try, and say so if it fails
 	}
 	$('closed').hidden = open;
+	$('where').textContent = cartName ? `${cartName} coffee cart` : '';
+	$('where').hidden = !cartName;
 	updateSend();
+}
+// No cart in the link: if exactly one is taking orders, that's it; if several, ask.
+async function findCart() {
+	const res = await fetch('/api/locations', { cache: 'no-store' });
+	const { locations } = await res.json();
+	const live = locations.filter((l) => l.open);
+	if (live.length === 1) at = live[0].id;
+	else if (live.length > 1) at = (await pickCart(live)) ?? '';
+}
+function pickCart(list) {
+	return new Promise((resolve) => {
+		$('places').innerHTML = list.map((l, i) => `<li style="--i:${i}"><button type="button" class="btn lg block" data-at="${l.id}">${esc(l.name)}</button></li>`).join('');
+		$('places').onclick = (e) => {
+			const b = e.target.closest('[data-at]');
+			if (!b) return;
+			$('placeSheet').close();
+			resolve(b.dataset.at);
+		};
+		$('placeSheet').addEventListener('close', () => resolve(null), { once: true });
+		$('placeSheet').showModal();
+	});
+}
+function setMenu(next) {
+	const before = JSON.stringify(view.drinks);
+	menu = next ?? defaultMenu();
+	view = viewMenu(menu);
+	if (JSON.stringify(view.drinks) !== before) renderDrinks();
 }
 
 // ---------- Choose a drink ----------
-const options = mountOptions($('options'), (d) => ($('pickSummary').textContent = [itemTitle(d), describe(d)].filter(Boolean).join(' · ')));
+const pickIcon = (item) => {
+	const look = `${item.drink}${item.iced ? ':iced' : ''}`;
+	if ($('pickIcon').dataset.look === look) return;
+	$('pickIcon').dataset.look = look;
+	$('pickIcon').innerHTML = `<span class="steamy">${drinkIcon(drinkFor(menu, item.drink), 60, { iced: !!item.iced })}</span>`;
+};
+const options = mountOptions($('options'), (d) => {
+	$('pickSummary').textContent = [itemTitle(d), describe(d)].filter(Boolean).join(' · ');
+	pickIcon(d);
+});
 function openPick(item, index) {
+	const drink = byId(view.drinks, item.drink);
+	if (!drink) return toast('Sorry, that drink is off the menu right now.');
 	editing = index;
-	const drink = byId(DRINKS, item.drink);
-	$('pickIcon').innerHTML = `<span class="steamy">${drinkIcon(drink, 60)}</span>`;
+	delete $('pickIcon').dataset.look;
+	pickIcon(item);
 	$('pickTitle').textContent = drink.label;
 	$('pickAdd').textContent = index === null ? 'Add to order' : 'Save';
-	options.show(item);
+	options.show(item, drink);
 	$('pickSummary').textContent = [itemTitle(item), describe(item)].filter(Boolean).join(' · ');
 	$('pickSheet').showModal();
 	$('options').scrollTop = 0;
@@ -81,7 +143,8 @@ $('drinks').addEventListener('click', (e) => {
 	const id = e.target.closest('[data-drink]')?.dataset.drink;
 	if (!id) return;
 	if (cart.length >= LIMITS.items) return toast(`One order can have up to ${LIMITS.items} drinks.`);
-	openPick(defaults(id), null);
+	const drink = byId(view.drinks, id);
+	if (drink) openPick(defaults(drink), null);
 });
 $('pickAdd').addEventListener('click', () => {
 	const item = tidy(options.draft());
@@ -98,7 +161,7 @@ $('pickAdd').addEventListener('click', () => {
 function renderCart() {
 	$('cart').innerHTML = cart
 		.map(
-			(it, i) => `<li>${drinkIcon(byId(DRINKS, it.drink), 46)}<div data-edit="${i}"><b>${esc(itemTitle(it))}</b><span>${esc(describe(it))}</span></div><button type="button" data-rm="${i}" aria-label="Remove ${esc(itemTitle(it))}">×</button></li>`,
+			(it, i) => `<li>${drinkIcon(drinkFor(menu, it.drink), 46, { iced: !!it.iced })}<div data-edit="${i}"><b>${esc(itemTitle(it))}</b><span>${esc(describe(it))}</span></div><button type="button" data-rm="${i}" aria-label="Remove ${esc(itemTitle(it))}">×</button></li>`,
 		)
 		.join('');
 	updateSend();
@@ -138,7 +201,7 @@ $('cartForm').addEventListener('submit', async (e) => {
 	sending = true;
 	updateSend();
 	try {
-		const payload = { name, items: cart };
+		const payload = { at, name, items: cart };
 		const res = await fetch('/api/orders', {
 			method: 'POST',
 			headers: { 'content-type': 'application/json', 'x-device': device },
@@ -150,6 +213,7 @@ $('cartForm').addEventListener('submit', async (e) => {
 				open = false;
 				$('closed').hidden = false;
 			}
+			if (res.status === 422 || res.status === 404) checkOpen(); // something ran out: fetch the menu again
 			throw new Error(data.error ?? 'That didn’t go through. Please try again.');
 		}
 		localStorage.removeItem(SENDING_KEY);
@@ -232,7 +296,7 @@ function renderTrack(order) {
 		li.classList.toggle('done', at >= 0 && i <= at);
 		li.classList.toggle('now', i === at);
 	}
-	$('trackItems').innerHTML = order.items.map((it) => `<li>${drinkIcon(byId(DRINKS, it.drink), 36)}<span><b>${esc(itemTitle(it))}</b>${describe(it) ? `<small>${esc(describe(it))}</small>` : ''}</span></li>`).join('');
+	$('trackItems').innerHTML = order.items.map((it) => `<li>${drinkIcon(drinkFor(menu, it.drink), 36, { iced: !!it.iced, mood: s === 'ready' ? 'happy' : undefined })}<span><b>${esc(itemTitle(it))}</b>${describe(it) ? `<small>${esc(describe(it))}</small>` : ''}</span></li>`).join('');
 	if (changed) {
 		$('trackArt').innerHTML = ART[s]?.() ?? CUP_MARK;
 		replay($('trackArt'), s === 'ready' ? 'cheer' : 'drop');
@@ -324,6 +388,8 @@ for (const d of document.querySelectorAll('dialog')) {
 renderDrinks();
 renderMine();
 checkOpen();
+// The barista can run out of something at any moment: look at the menu again every half minute while browsing.
+setInterval(() => !document.hidden && !following && !$('pickSheet').open && checkOpen(), 30000);
 // Came back to the page with an order on the go: pick up where they left off.
 const current = mine().filter((o) => o.status === 'new' || o.status === 'making').at(-1);
 if (current) follow(current.id);

@@ -1,24 +1,18 @@
-// The choices for one drink (size, milk, strength, sugar, extra hot, note), shared by the iPad and the phone.
-// mountOptions(el, onChange) returns { show(draft), draft() }; the draft is a plain item for menu.js.
+// The choices for one drink (tea, size, milk, strength, sugar, iced / extra hot, note), shared by the iPad and
+// the phone. Only the choices the drink offers right now are shown (menu.js viewMenu: what's run out is gone).
+// mountOptions(el, onChange) returns { show(item, drink), draft() }; drink is a drink from viewMenu().drinks.
 
-import { DRINKS, MILKS, SIZES, STRENGTHS, TEAS, SUGARS, LIMITS, byId } from './menu.js';
+import { SUGARS, LIMITS } from './menu.js';
 import { esc } from './common.js';
 
-export function defaults(drinkId) {
-	const drink = byId(DRINKS, drinkId);
-	const item = { drink: drink.id, sugar: 0 };
-	if (drink.sizes) item.size = 'regular';
-	if (drink.milk === 'required') item.milk = 'full';
-	if (drink.strength) item.strength = 'regular';
-	if (drink.tea) item.tea = TEAS[0].id;
-	return item;
-}
+export { defaults } from './menu.js';
 
-// Item as stored: no empty note, no false extraHot.
+// Item as stored: no empty note, no false flags.
 export function tidy(item) {
 	const out = { ...item, note: (item.note ?? '').trim() };
 	if (!out.note) delete out.note;
 	if (!out.extraHot) delete out.extraHot;
+	if (!out.iced) delete out.iced;
 	if (!out.milk) delete out.milk;
 	delete out.done;
 	return out;
@@ -34,20 +28,18 @@ const seg = (key, options, current, dot) =>
 
 export function mountOptions(el, onChange = () => {}) {
 	let draft = null;
+	let drink = null;
 
 	function render() {
-		const drink = byId(DRINKS, draft.drink);
 		const rows = [];
 		const row = (label, html, cls = '') => rows.push(`<div class="opt ${cls}"><span class="opt-label">${label}</span>${html}</div>`);
-		if (drink.tea) row('Tea', seg('tea', TEAS, draft.tea));
-		if (drink.sizes) row('Size', seg('size', SIZES, draft.size));
-		if (drink.milk) row('Milk', seg('milk', drink.milk === 'optional' ? [{ id: '', label: 'No milk' }, ...MILKS] : MILKS, draft.milk, true));
-		if (drink.strength) row('Strength', seg('strength', STRENGTHS, draft.strength));
-		row(
-			'Sugar',
-			`${seg('sugar', SUGARS.map((n) => ({ id: n, label: n ? String(n) : 'None' })), draft.sugar)}
-			<button type="button" class="choice hot" data-key="extraHot" aria-pressed="${!!draft.extraHot}">Extra hot</button>`,
-		);
+		if (drink.teas.length > 1) row('Tea', seg('tea', drink.teas, draft.tea));
+		if (drink.sizes.length > 1) row('Size', seg('size', drink.sizes, draft.size));
+		if (drink.milk) row('Milk', seg('milk', drink.milk === 'optional' ? [{ id: '', label: 'No milk' }, ...drink.milks] : drink.milks, draft.milk, true));
+		if (drink.strengths.length > 1) row('Strength', seg('strength', drink.strengths, draft.strength));
+		row('Sugar', seg('sugar', SUGARS.map((n) => ({ id: n, label: n ? String(n) : 'None' })), draft.sugar));
+		const serve = [{ id: 'hot', label: 'Hot' }, { id: 'extra', label: 'Extra hot' }, ...(drink.iced ? [{ id: 'iced', label: 'Iced' }] : [])];
+		row('Serve', seg('serve', serve, draft.iced ? 'iced' : draft.extraHot ? 'extra' : 'hot'));
 		row('Note', `<input class="note-input" type="text" maxlength="${LIMITS.note}" placeholder="Anything else? e.g. half a sugar, in a mug" value="${esc(draft.note ?? '')}" enterkeyhint="done">`);
 		el.innerHTML = rows.join('');
 	}
@@ -56,13 +48,11 @@ export function mountOptions(el, onChange = () => {}) {
 		const btn = e.target.closest('[data-key]');
 		if (!btn || !draft) return;
 		const key = btn.dataset.key;
-		if (key === 'extraHot') {
-			draft.extraHot = !draft.extraHot;
-			btn.setAttribute('aria-pressed', String(draft.extraHot));
-		} else {
-			draft[key] = key === 'sugar' ? Number(btn.dataset.val) : btn.dataset.val || undefined;
-			for (const b of btn.parentElement.querySelectorAll('[data-key]')) b.setAttribute('aria-checked', String(b === btn));
-		}
+		if (key === 'serve') {
+			draft.extraHot = btn.dataset.val === 'extra';
+			draft.iced = btn.dataset.val === 'iced';
+		} else draft[key] = key === 'sugar' ? Number(btn.dataset.val) : btn.dataset.val || undefined;
+		for (const b of btn.parentElement.querySelectorAll('[data-key]')) b.setAttribute('aria-checked', String(b === btn));
 		onChange(draft);
 	});
 	el.addEventListener('input', (e) => {
@@ -73,9 +63,10 @@ export function mountOptions(el, onChange = () => {}) {
 	});
 
 	return {
-		show(item) {
+		show(item, forDrink) {
 			draft = item ? { ...item } : null;
-			if (draft) render();
+			drink = forDrink ?? null;
+			if (draft && drink) render();
 			else el.innerHTML = '';
 		},
 		draft: () => draft,

@@ -1,0 +1,99 @@
+// This iPad's menu: the drinks, which are switched on, and what has run out. Saved in localStorage; every change
+// bumps v, and sync.js sends the menu to the server whenever v moves, so phones see the same menu.
+
+import { cleanMenu, cleanDrink, defaultMenu, DRINKS, byId } from './menu.js';
+
+const KEY = 'hbcoffee.menu.v1';
+
+export function createMenuStore(storage, now = () => Date.now()) {
+	let menu;
+	try {
+		const raw = JSON.parse(storage.getItem(KEY) ?? 'null');
+		menu = raw ? cleanMenu(raw) : defaultMenu();
+	} catch {
+		menu = defaultMenu();
+	}
+	const listeners = new Set();
+	function save() {
+		menu = { ...menu, v: Math.max(now(), menu.v + 1) };
+		storage.setItem(KEY, JSON.stringify(menu));
+		for (const fn of listeners) fn(menu);
+	}
+
+	return {
+		get: () => menu,
+		subscribe(fn) {
+			listeners.add(fn);
+			return () => listeners.delete(fn);
+		},
+		// Ran out / back in stock.
+		toggleOut(stockId) {
+			const out = new Set(menu.out);
+			if (out.has(stockId)) out.delete(stockId);
+			else out.add(stockId);
+			menu = { ...menu, out: [...out] };
+			save();
+		},
+		toggleOn(id) {
+			menu = { ...menu, drinks: menu.drinks.map((d) => (d.id === id ? { ...d, on: !d.on } : d)) };
+			save();
+		},
+		// Add or change a drink. Returns the saved drink, or null if it wasn't valid.
+		saveDrink(raw) {
+			const isNew = !raw.id;
+			const id = raw.id || newDrinkId(raw.label, menu.drinks);
+			const drink = cleanDrink({ ...raw, id, custom: isNew || byId(menu.drinks, id)?.custom });
+			if (!drink) return null;
+			menu = { ...menu, drinks: isNew ? [...menu.drinks, drink] : menu.drinks.map((d) => (d.id === id ? drink : d)) };
+			save();
+			return drink;
+		},
+		removeDrink(id) {
+			menu = { ...menu, drinks: menu.drinks.filter((d) => d.id !== id) };
+			save();
+		},
+		// A built-in drink back to how it came.
+		resetDrink(id) {
+			const original = byId(DRINKS, id);
+			if (!original) return;
+			menu = { ...menu, drinks: menu.drinks.map((d) => (d.id === id ? { ...original, needs: [...original.needs] } : d)) };
+			save();
+		},
+		// Built-in drinks that were deleted, so they can be put back.
+		missingDefaults: () => DRINKS.filter((d) => !byId(menu.drinks, d.id)),
+		restoreDefault(id) {
+			const original = byId(DRINKS, id);
+			if (!original || byId(menu.drinks, id)) return;
+			const order = DRINKS.map((d) => d.id);
+			const drinks = [...menu.drinks, { ...original, needs: [...original.needs] }];
+			drinks.sort((a, b) => (order.indexOf(a.id) + 1 || 999) - (order.indexOf(b.id) + 1 || 999));
+			menu = { ...menu, drinks };
+			save();
+		},
+		move(id, by) {
+			const drinks = [...menu.drinks];
+			const i = drinks.findIndex((d) => d.id === id);
+			const j = i + by;
+			if (i < 0 || j < 0 || j >= drinks.length) return;
+			[drinks[i], drinks[j]] = [drinks[j], drinks[i]];
+			menu = { ...menu, drinks };
+			save();
+		},
+		reset() {
+			menu = { ...defaultMenu(), v: menu.v };
+			save();
+		},
+		// Undo, or a cart's menu from the server when it moves to this iPad.
+		replace(next) {
+			menu = { ...cleanMenu(next), v: menu.v };
+			save();
+		},
+	};
+}
+
+function newDrinkId(label, drinks) {
+	const base = String(label ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 24) || 'drink';
+	let id = base;
+	for (let n = 2; byId(drinks, id); n++) id = `${base}-${n}`;
+	return id;
+}

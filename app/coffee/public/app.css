@@ -78,7 +78,8 @@ ul, ol { padding: 0; list-style: none; }
 }
 .choice:active { transform: scale(.92); }
 .choice[aria-checked="true"], .choice[aria-pressed="true"] { background: var(--ink); color: var(--surface); box-shadow: inset 0 0 0 1.5px var(--ink); animation: pick .32s var(--spring); }
-.choice.hot[aria-pressed="true"] { background: var(--accent); box-shadow: inset 0 0 0 1.5px var(--accent); }
+.choice[data-val="extra"][aria-checked="true"] { background: var(--accent); box-shadow: inset 0 0 0 1.5px var(--accent); }
+.choice[data-val="iced"][aria-checked="true"] { background: oklch(0.55 0.12 235); box-shadow: inset 0 0 0 1.5px oklch(0.55 0.12 235); }
 @keyframes pick { 40% { transform: scale(1.07); } }
 
 .milk-dot { display: inline-block; flex: none; width: 12px; height: 12px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px rgba(0, 0, 0, .2); }
@@ -148,6 +149,30 @@ dialog[open] { animation: rise .4s var(--out); }
 /* Checkmark that draws itself */
 .tick path { stroke-dasharray: 24; stroke-dashoffset: 24; transition: stroke-dashoffset .3s var(--out) .05s; }
 [aria-checked="true"] .tick path { stroke-dashoffset: 0; }
+
+/* ---------- Drink faces ---------- */
+/* drinkIcon() draws a face on every drink. Idle: a blink every few seconds, staggered per drink by --blink-delay.
+   Happy (^ ^, rosier cheeks, one little hop) when an ancestor is .steamy or [aria-pressed="true"], or always with mood: 'happy'. */
+.drink-icon { overflow: visible; }
+.df-eye { transform-box: fill-box; transform-origin: center; animation: df-blink var(--blink-dur, 5.2s) linear var(--blink-delay, 0s) infinite; }
+.df-shine { animation: df-shine var(--blink-dur, 5.2s) linear var(--blink-delay, 0s) infinite; }
+@keyframes df-blink { 0%, 97.6%, 100% { transform: none; } 98.4%, 98.8% { transform: scaleY(.1); } }
+@keyframes df-shine { 0%, 97.8%, 99.4%, 100% { opacity: 1; } 97.9%, 99.3% { opacity: 0; } }
+.df-blush { opacity: .5; transition: opacity .3s; }
+.df-dark .df-blush { opacity: .8; }
+.df-eyes-happy, .df-grin { display: none; }
+.steamy .df-eyes, .steamy .df-mouth, [aria-pressed="true"] .df-eyes, [aria-pressed="true"] .df-mouth, .df-happy .df-eyes, .df-happy .df-mouth { display: none; }
+.steamy .df-eyes-happy, .steamy .df-grin, [aria-pressed="true"] .df-eyes-happy, [aria-pressed="true"] .df-grin, .df-happy .df-eyes-happy, .df-happy .df-grin { display: inline; }
+.steamy .df-blush, [aria-pressed="true"] .df-blush, .df-happy .df-blush { opacity: .9; }
+.df-body { transform-box: view-box; transform-origin: 32px 56px; }
+.steamy .df-body, [aria-pressed="true"] .df-body { animation: df-hop .6s ease-in-out both; }
+@keyframes df-hop {
+	0% { transform: none; }
+	25% { transform: scale(1.06, .92); }
+	50% { transform: translateY(-4px) scale(.97, 1.04) rotate(-3deg); }
+	75% { transform: translateY(0) scale(1.02, .98) rotate(1.5deg); }
+	100% { transform: none; }
+}
 
 @media (prefers-reduced-motion: reduce) {
 	*, *::before, *::after { transition-duration: 0s !important; animation-duration: 0s !important; animation-iteration-count: 1 !important; }

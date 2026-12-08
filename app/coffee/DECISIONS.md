@@ -1,5 +1,44 @@
 # Hebrews (Heartbeat Church coffee): decisions
 
+## v4 (2026-12-08), after Charles's third round of feedback
+
+Charles asked for (acknowledged): a friendly way for the barista to edit and customise drinks, where running out
+of something (ice, oat milk...) removes the options that need it; long black without a milk option; cuter drink art
+(eyes, blinking, blush); loading-animation options (Heartbeat logo bouncing into the cup, "loading…") in a Claude
+artifact to choose from; a barista PIN created on the iPad, the account tied to that iPad, other devices serving
+other locations; work in a worktree.
+
+Decided by Opus 5.5:
+
+1. **"Other devices work as ordering for other locations" = one coffee cart per location, each on its own iPad.**
+   (Read as multi-location, not as extra ordering kiosks feeding one barista.) Any iPad can set up a cart: name +
+   6-digit PIN. The server gives that iPad a 256-bit token (stored hashed); the cart is that iPad's until it is moved.
+   QR posters link to `/order?at=<cart>`; a bare `/order` (old posters) uses the only open cart, or asks which.
+2. **The PIN is for ownership, not daily use**: moving the cart to a new iPad (the old iPad's token stops working at
+   once), changing the PIN, removing the cart. The iPad runs on its token, so wrong-PIN lockouts (8 per IP, 10 per
+   cart per 10 min) never stop the cart taking orders. PINs like 111111 / 123456 are refused. PBKDF2, 100k rounds.
+3. **No gate on creating carts** beyond 5 per IP per day and 100 in all: a cart is useless without the iPad that
+   holds its token, and anyone could already order. (If abuse shows up: require an org setup code.)
+4. **The menu is data the iPad owns and pushes.** `{ drinks, out }` lives in the iPad's localStorage, goes up with
+   the next sync when it changes, and the server validates phone orders against it (`viewMenu` + `cleanItem`, shared
+   code). Stock that runs out: each milk, each tea, ice, decaf, large cups (take that choice away), chocolate and chai
+   (hide drinks "made with" them; mocha and hot chocolate need chocolate, chai latte needs chai). A drink needing
+   milk is hidden only when every milk is out.
+5. **Menu sheet** (Barista › Menu): stock chips at the top with a plain-English "Hidden: … / Not offered: …" line,
+   then the drink list with on/off switches and up/down order. Tap a drink to edit: name, looks (5 cups), colour,
+   section, milk (with / optional / none), choices (sizes, strength & decaf, can be iced, choice of tea), made with.
+   Custom drinks can be added and deleted; built-ins can be removed and put back; Undo on every destructive change.
+6. **New: Iced**, for drinks that allow it (latte, long black, mocha, hot chocolate, chai), as a "Serve: Hot / Extra
+   hot / Iced" row. Long black now has no milk.
+7. **Order lines carry their drink's label**, so tickets and history still read right after a drink is renamed or
+   deleted (old v3 tickets fall back to the built-in names).
+8. **Drink faces** (eyes, smile, blush; staggered blinking; a happy ^ ^ hop when picked; happy on the Ready screen),
+   plus an iced-glass drawing.
+9. **Loading animation: options only, not wired in yet.** Five looping options in a Claude artifact; the app gets
+   the one Charles picks.
+10. **Migration 0003 drops the v3 single-station tables** (`meta`, `station_trusted`) and deletes the week of v3
+   phone orders (a hand-off queue, nothing to keep). The live iPad has to set up its cart once after the update.
+
 ## v3 (2026-12-06), after Charles's second round of feedback
 
 Charles asked for (acknowledged): the name **Hebrews** (He brews); the barista view as a slide-over with a quick

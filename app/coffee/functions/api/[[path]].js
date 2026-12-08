@@ -1,42 +1,61 @@
-// Hebrews API (Cloudflare Pages Functions + D1). Only phone orders touch the server.
+// Hebrews API (Cloudflare Pages Functions + D1). Only phone orders, and each coffee cart's menu, touch the server.
+//
+// A coffee cart (a "station", one per location) is created on its iPad: the barista names it and picks a 6-digit
+// PIN. The server hands that iPad a secret token, and the cart belongs to that iPad from then on. The PIN is only
+// needed to move the cart to another iPad, change the PIN, or remove the cart. Any other iPad can set up its own
+// cart for another location. Phones order from one cart: the QR poster links to /order?at=<cart id>.
 //
 // Public (the phone):
-//   GET  /api/status            { open }  phone ordering is open while the barista has it on and the iPad is running
-//   POST /api/orders            { name, items, key }  ->  { id, name, items, status }   key: idempotency; header x-device: per-phone limit
+//   GET  /api/locations         { locations: [{ id, name, open }] }
+//   GET  /api/status?at=ID      { id, name, open, menu }
+//   POST /api/orders            { at, name, items, key }  ->  { id, name, items, status }   key: idempotency; header x-device: per-phone limit
 //   GET  /api/orders/:id        { name, items, status }  the phone polls this to follow its order
-// Station (the iPad, header x-station-pin):
-//   POST /api/station/sync      { open, after, updates: [{ id, status }] }  ->  { orders: [...new since after], cursor, open }
-//   POST /api/station/check     is this PIN right?
+// Setting up (the iPad):
+//   POST /api/stations          { name, pin }  ->  { id, name, token }        a new cart, owned by this iPad
+//   POST /api/stations/claim    { id, pin }    ->  { id, name, token, menu }  move a cart to this iPad (the old iPad's token stops working)
+// The cart's iPad (header authorization: Bearer <token>):
+//   POST /api/station/sync      { open, after, updates: [{ id, status }], menu? }  ->  { orders: [...new since after], cursor, open, name }
+//   POST /api/station/update    { name?, pin?: { current, next } }
+//   POST /api/station/remove    { pin }        the cart and its phone orders are deleted
 
-import { cleanItem, LIMITS } from '../../public/menu.js';
+import { cleanItem, cleanMenu, viewMenu, LIMITS } from '../../public/menu.js';
 
 const STATION_TIMEOUT_MS = 2 * 60 * 1000; // ordering closes by itself when the iPad stops syncing
 const KEEP_MS = 7 * 24 * 3600 * 1000; // phone orders are only a hand-off: keep a week
 const FIRST_SYNC_MS = 4 * 3600 * 1000; // a fresh iPad picks up open orders from the last 4 hours
 const PER_PHONE = { count: 4, ms: 10 * 60 * 1000 }; // orders per phone (device id) per 10 minutes
 const PER_IP = { count: 30, ms: 10 * 60 * 1000 }; // orders per public IP (the church Wi-Fi is one IP) per 10 minutes
-const PER_HOUR = 200; // orders across everyone per hour
-const PIN_TRIES = { count: 8, ms: 10 * 60 * 1000 }; // per IP
-const PIN_BUDGET = 20; // wrong PINs across all IPs per 10 minutes; past it, only the paired iPad may try
-const TRUST_MS = 7 * 86400000; // an IP that used the right PIN stays trusted this long
+const PER_HOUR = 200; // orders per cart per hour
+const PIN_TRIES = { count: 8, ms: 10 * 60 * 1000 }; // wrong PINs per IP
+const PIN_PER_CART = 10; // wrong PINs per cart per 10 minutes, across all IPs (the cart's own iPad never needs its PIN to run)
+const NEW_CARTS = { perIP: 5, ms: 86400000, max: 100 }; // carts one IP may create per day; carts in all
 const STATUSES = ['new', 'making', 'ready', 'cancelled'];
 const MAX_UPDATES = 100; // sync.js sends at most this many; refusing more (not truncating) means none is silently dropped
+const PIN_RE = /^[0-9]{6}$/;
+const CART_RE = /^[a-z2-9]{6}$/;
 
 const json = (data, status = 200) =>
 	new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } });
 const fail = (error, status = 400) => json({ error }, status);
 
-async function sha(text) {
-	const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
-	return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-// Store a hash of the IP, never the IP. Salted with the PIN so the hashes mean nothing outside this app.
-const clientOf = async (request, env) => (await sha(`${request.headers.get('cf-connecting-ip') ?? 'local'}|${env.STATION_PIN ?? ''}`)).slice(0, 24);
+const enc = (s) => new TextEncoder().encode(s);
+const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+const sha = async (text) => hex(await crypto.subtle.digest('SHA-256', enc(text)));
+const salt = (env) => env.HASH_SALT ?? env.STATION_PIN ?? 'hebrews';
+// Store a hash of the IP, never the IP.
+const clientOf = async (request, env) => (await sha(`${request.headers.get('cf-connecting-ip') ?? 'local'}|${salt(env)}`)).slice(0, 24);
 
-function newId() {
-	const bytes = crypto.getRandomValues(new Uint8Array(16));
-	return [...bytes].map((b) => 'abcdefghijkmnpqrstuvwxyz23456789'[b % 32]).join('');
+async function pinHash(pin, pinSalt) {
+	const key = await crypto.subtle.importKey('raw', enc(pin), 'PBKDF2', false, ['deriveBits']);
+	return hex(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: enc(pinSalt), iterations: 100000 }, key, 256));
 }
+
+function randomText(n, alphabet = 'abcdefghijkmnpqrstuvwxyz23456789') {
+	const bytes = crypto.getRandomValues(new Uint8Array(n));
+	return [...bytes].map((b) => alphabet[b % alphabet.length]).join('');
+}
+const newId = () => randomText(16);
+const newToken = () => randomText(43, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'); // 256 bits
 
 async function readJSON(request) {
 	try {
@@ -47,28 +66,39 @@ async function readJSON(request) {
 }
 
 function safeEqual(a, b) {
-	const x = new TextEncoder().encode(String(a));
-	const y = new TextEncoder().encode(String(b));
+	const x = enc(String(a));
+	const y = enc(String(b));
 	let diff = x.length ^ y.length;
 	for (let i = 0; i < Math.max(x.length, y.length); i++) diff |= (x[i] ?? 0) ^ (y[i] ?? 0);
 	return diff === 0;
 }
 
-async function meta(env) {
-	const { results } = await env.DB.prepare('SELECT key, value FROM meta').all();
-	const m = Object.fromEntries(results.map((r) => [r.key, r.value]));
-	return { open: m.open === '1', seen: Number(m.seen ?? 0) };
+const cleanName = (s) => (typeof s === 'string' ? s.replace(/\s+/g, ' ').trim().slice(0, LIMITS.location) : '');
+// 111111, 123456, 654321: too easy to guess.
+function weakPin(pin) {
+	const d = [...pin].map(Number);
+	const steps = new Set(d.slice(1).map((x, i) => x - d[i]));
+	return steps.size === 1 && [0, 1, -1].includes([...steps][0]);
 }
-const isOpen = (m, now) => m.open && now - m.seen < STATION_TIMEOUT_MS;
+const menuOf = (station) => cleanMenu(station.menu ? JSON.parse(station.menu) : null);
+const isOpen = (station, now) => !!station.open && now - station.seen_at < STATION_TIMEOUT_MS;
 
 // ---------- Phone ----------
-async function status(env) {
-	return json({ open: isOpen(await meta(env), Date.now()) });
+async function locations(env) {
+	const now = Date.now();
+	const { results } = await env.DB.prepare('SELECT id, name, open, seen_at FROM stations ORDER BY name COLLATE NOCASE').all();
+	return json({ locations: results.map((s) => ({ id: s.id, name: s.name, open: isOpen(s, now) })) });
+}
+
+async function status(env, at) {
+	const station = CART_RE.test(at ?? '') && (await env.DB.prepare('SELECT * FROM stations WHERE id = ?').bind(at).first());
+	if (!station) return fail('We couldn’t find that coffee cart.', 404);
+	return json({ id: station.id, name: station.name, open: isOpen(station, Date.now()), menu: menuOf(station) });
 }
 
 const CLOSED = 'Phone orders are closed right now. Please order at the coffee cart.';
 const KEY_RE = /^[A-Za-z0-9-]{8,64}$/;
-const publicOrder = (row) => ({ id: row.id, name: row.name, items: JSON.parse(row.items), status: row.status });
+const publicOrder = (row) => ({ id: row.id, name: row.name, items: JSON.parse(row.items), status: row.status, at: row.station });
 
 async function placeOrder(request, env) {
 	const now = Date.now();
@@ -79,24 +109,28 @@ async function placeOrder(request, env) {
 		const prior = await env.DB.prepare('SELECT * FROM orders WHERE client_key = ?').bind(key).first();
 		if (prior) return json(publicOrder(prior), 200);
 	}
-	if (!isOpen(await meta(env), now)) return fail(CLOSED, 409);
-	const name = typeof body?.name === 'string' ? body.name.replace(/\s+/g, ' ').trim().slice(0, LIMITS.name) : '';
+	const at = typeof body?.at === 'string' && CART_RE.test(body.at) ? body.at : null;
+	const station = at && (await env.DB.prepare('SELECT * FROM stations WHERE id = ?').bind(at).first());
+	if (!station) return fail('Which coffee cart? Scan the QR code at the cart again.', 404);
+	if (!isOpen(station, now)) return fail(CLOSED, 409);
+	const name = typeof body.name === 'string' ? body.name.replace(/\s+/g, ' ').trim().slice(0, LIMITS.name) : '';
 	if (!name) return fail('Please add your name.');
 	if (!Array.isArray(body.items) || !body.items.length) return fail('Add at least one drink.');
 	if (body.items.length > LIMITS.items) return fail(`At most ${LIMITS.items} drinks per order.`);
 	let items;
 	try {
-		items = body.items.map((it) => cleanItem(it));
+		const view = viewMenu(menuOf(station));
+		items = body.items.map((it) => cleanItem(it, view));
 	} catch (message) {
-		return fail(String(message));
+		return fail(String(message), 422);
 	}
 	const client = await clientOf(request, env);
 	const rawDevice = request.headers.get('x-device') ?? '';
-	const device = KEY_RE.test(rawDevice) ? (await sha(`device|${rawDevice}|${env.STATION_PIN ?? ''}`)).slice(0, 24) : client;
+	const device = KEY_RE.test(rawDevice) ? (await sha(`device|${rawDevice}|${salt(env)}`)).slice(0, 24) : client;
 	const [mine, ip, all] = await env.DB.batch([
 		env.DB.prepare('SELECT COUNT(*) AS n FROM orders WHERE device = ? AND created_at > ?').bind(device, now - PER_PHONE.ms),
 		env.DB.prepare('SELECT COUNT(*) AS n FROM orders WHERE client = ? AND created_at > ?').bind(client, now - PER_IP.ms),
-		env.DB.prepare('SELECT COUNT(*) AS n FROM orders WHERE created_at > ?').bind(now - 3600 * 1000),
+		env.DB.prepare('SELECT COUNT(*) AS n FROM orders WHERE station = ? AND created_at > ?').bind(at, now - 3600 * 1000),
 	]);
 	if (mine.results[0].n >= PER_PHONE.count || ip.results[0].n >= PER_IP.count)
 		return fail('That’s a lot of coffee! Please wait a few minutes before ordering again.', 429);
@@ -108,11 +142,10 @@ async function placeOrder(request, env) {
 	try {
 		[inserted] = await env.DB.batch([
 			env.DB.prepare(
-				`INSERT INTO orders (id, name, items, status, client, device, client_key, created_at, updated_at)
-				 SELECT ?, ?, ?, 'new', ?, ?, ?, ?, ?
-				 WHERE (SELECT value FROM meta WHERE key = 'open') = '1'
-				   AND CAST((SELECT value FROM meta WHERE key = 'seen') AS INTEGER) > ?`,
-			).bind(id, name, JSON.stringify(items), client, device, key, now, now, now - STATION_TIMEOUT_MS),
+				`INSERT INTO orders (id, station, name, items, status, client, device, client_key, created_at, updated_at)
+				 SELECT ?, ?, ?, ?, 'new', ?, ?, ?, ?, ?
+				 WHERE EXISTS (SELECT 1 FROM stations WHERE id = ? AND open = 1 AND seen_at > ?)`,
+			).bind(id, at, name, JSON.stringify(items), client, device, key, now, now, at, now - STATION_TIMEOUT_MS),
 			env.DB.prepare('DELETE FROM orders WHERE created_at < ?').bind(now - KEEP_MS),
 		]);
 	} catch (err) {
@@ -122,75 +155,152 @@ async function placeOrder(request, env) {
 		throw err;
 	}
 	if (!inserted.meta.changes) return fail(CLOSED, 409);
-	return json({ id, name, items, status: 'new' }, 201);
+	return json({ id, name, items, status: 'new', at }, 201);
 }
 
 async function getOrder(env, id) {
-	const row = await env.DB.prepare('SELECT id, name, items, status FROM orders WHERE id = ?').bind(id).first();
+	const row = await env.DB.prepare('SELECT id, station, name, items, status FROM orders WHERE id = ?').bind(id).first();
 	if (!row) return fail('Not found', 404);
 	return json(publicOrder(row));
 }
 
-// ---------- Station ----------
+// ---------- PINs ----------
 // Every attempt is written down first, in the same transaction as the counts, so parallel guesses can't slip past
-// the limits; a right PIN deletes its own row. Past the station-wide budget only trusted IPs (the paired iPad) may try.
-async function stationAuth(request, env) {
-	if (!env.STATION_PIN) return fail('The barista PIN is not set up on the server.', 503);
+// the limits; a right PIN deletes its own row. A cart's own iPad runs on its token, so a cart whose PIN is being
+// guessed keeps working: only moving or changing it waits.
+async function checkPin(request, env, station, pin) {
 	const client = await clientOf(request, env);
 	const now = Date.now();
 	const since = now - PIN_TRIES.ms;
-	const [attempt, mine, all, trusted] = await env.DB.batch([
-		env.DB.prepare('INSERT INTO pin_failures (client, at) VALUES (?, ?)').bind(client, now),
+	const [attempt, mine, cart] = await env.DB.batch([
+		env.DB.prepare('INSERT INTO pin_failures (client, station, at) VALUES (?, ?, ?)').bind(client, station.id, now),
 		env.DB.prepare('SELECT COUNT(*) AS n FROM pin_failures WHERE client = ? AND at > ?').bind(client, since),
-		env.DB.prepare('SELECT COUNT(*) AS n FROM pin_failures WHERE at > ?').bind(since),
-		env.DB.prepare('SELECT at FROM station_trusted WHERE client = ? AND at > ?').bind(client, now - TRUST_MS),
+		env.DB.prepare('SELECT COUNT(*) AS n FROM pin_failures WHERE station = ? AND at > ?').bind(station.id, since),
 	]);
-	const row = attempt.meta.last_row_id;
-	const isTrusted = trusted.results.length > 0;
 	// Counts include this attempt, hence ">".
-	if (mine.results[0].n > PIN_TRIES.count || (all.results[0].n > PIN_BUDGET && !isTrusted))
-		return fail('Too many wrong PINs. Wait ten minutes.', 429);
-	if (safeEqual(request.headers.get('x-station-pin') ?? '', env.STATION_PIN)) {
-		await env.DB.batch([
-			env.DB.prepare('DELETE FROM pin_failures WHERE rowid = ?').bind(row),
-			env.DB.prepare('INSERT INTO station_trusted (client, at) VALUES (?, ?) ON CONFLICT (client) DO UPDATE SET at = excluded.at').bind(client, now),
-		]);
+	if (mine.results[0].n > PIN_TRIES.count || cart.results[0].n > PIN_PER_CART) return fail('Too many wrong PINs. Wait ten minutes.', 429);
+	if (PIN_RE.test(pin ?? '') && safeEqual(await pinHash(pin, station.pin_salt), station.pin_hash)) {
+		await env.DB.prepare('DELETE FROM pin_failures WHERE rowid = ?').bind(attempt.meta.last_row_id).run();
 		return null;
 	}
-	await env.DB.batch([
-		env.DB.prepare('DELETE FROM pin_failures WHERE at < ?').bind(since),
-		env.DB.prepare('DELETE FROM station_trusted WHERE at < ?').bind(now - TRUST_MS),
-	]);
+	await env.DB.prepare('DELETE FROM pin_failures WHERE at < ?').bind(since).run();
 	return fail('Wrong PIN', 401);
 }
 
-async function sync(request, env) {
+function checkNewPin(pin) {
+	if (!PIN_RE.test(pin ?? '')) return 'The PIN must be 6 digits.';
+	if (weakPin(pin)) return 'That PIN is too easy to guess. Try another.';
+	return null;
+}
+
+// ---------- Setting up a cart ----------
+async function createStation(request, env) {
+	const body = (await readJSON(request)) ?? {};
+	const name = cleanName(body.name);
+	if (!name) return fail('Give this coffee cart a name, like “Gold Coast”.');
+	const bad = checkNewPin(body.pin);
+	if (bad) return fail(bad);
+	const now = Date.now();
+	const client = await clientOf(request, env);
+	const [mine, all] = await env.DB.batch([
+		env.DB.prepare('SELECT COUNT(*) AS n FROM stations WHERE creator = ? AND created_at > ?').bind(client, now - NEW_CARTS.ms),
+		env.DB.prepare('SELECT COUNT(*) AS n FROM stations'),
+	]);
+	if (mine.results[0].n >= NEW_CARTS.perIP) return fail('Too many new coffee carts from here today. Try again tomorrow.', 429);
+	if (all.results[0].n >= NEW_CARTS.max) return fail('There are too many coffee carts. Remove an old one first.', 409);
+	const id = randomText(6);
+	const token = newToken();
+	const pinSalt = randomText(16);
+	await env.DB.prepare(
+		'INSERT INTO stations (id, name, pin_hash, pin_salt, token_hash, open, seen_at, menu, created_at, creator) VALUES (?, ?, ?, ?, ?, 0, 0, NULL, ?, ?)',
+	)
+		.bind(id, name, await pinHash(body.pin, pinSalt), pinSalt, await sha(token), now, client)
+		.run();
+	return json({ id, name, token }, 201);
+}
+
+async function claimStation(request, env) {
+	const body = (await readJSON(request)) ?? {};
+	const station = CART_RE.test(body.id ?? '') && (await env.DB.prepare('SELECT * FROM stations WHERE id = ?').bind(body.id).first());
+	if (!station) return fail('We couldn’t find that coffee cart.', 404);
+	const denied = await checkPin(request, env, station, body.pin);
+	if (denied) return denied;
+	const token = newToken();
+	// The old iPad's token stops working at once; phone orders close until this iPad opens them.
+	await env.DB.prepare('UPDATE stations SET token_hash = ?, open = 0 WHERE id = ?').bind(await sha(token), station.id).run();
+	return json({ id: station.id, name: station.name, token, menu: station.menu ? menuOf(station) : null });
+}
+
+// ---------- The cart's own iPad ----------
+async function stationOf(request, env) {
+	const token = (request.headers.get('authorization') ?? '').replace(/^Bearer\s+/i, '');
+	if (token.length < 32) return null;
+	return env.DB.prepare('SELECT * FROM stations WHERE token_hash = ?').bind(await sha(token)).first();
+}
+
+async function sync(request, env, station) {
 	const body = (await readJSON(request)) ?? {};
 	const now = Date.now();
-	const writes = [
-		env.DB.prepare("UPDATE meta SET value = ? WHERE key = 'seen'").bind(String(now)),
-		env.DB.prepare("UPDATE meta SET value = ? WHERE key = 'open'").bind(body.open ? '1' : '0'),
-	];
+	const writes = [env.DB.prepare('UPDATE stations SET seen_at = ?, open = ? WHERE id = ?').bind(now, body.open ? 1 : 0, station.id)];
+	if (body.menu && typeof body.menu === 'object') {
+		const menu = cleanMenu(body.menu);
+		if (JSON.stringify(menu).length > 32000) return fail('The menu is too big.');
+		writes.push(env.DB.prepare('UPDATE stations SET menu = ? WHERE id = ?').bind(JSON.stringify(menu), station.id));
+	}
 	const updates = Array.isArray(body.updates) ? body.updates : [];
 	if (updates.length > MAX_UPDATES) return fail(`At most ${MAX_UPDATES} updates per sync.`);
 	for (const u of updates) {
 		if (typeof u?.id === 'string' && STATUSES.includes(u.status))
-			writes.push(env.DB.prepare('UPDATE orders SET status = ?, updated_at = ? WHERE id = ?').bind(u.status, now, u.id));
+			writes.push(env.DB.prepare('UPDATE orders SET status = ?, updated_at = ? WHERE id = ? AND station = ?').bind(u.status, now, u.id, station.id));
 	}
 	const after = Number.isSafeInteger(body.after) && body.after > 0 ? body.after : 0;
 	const read = after
-		? env.DB.prepare('SELECT * FROM orders WHERE seq > ? ORDER BY seq LIMIT 100').bind(after)
-		: env.DB.prepare("SELECT * FROM orders WHERE created_at > ? AND status IN ('new', 'making') ORDER BY seq LIMIT 100").bind(now - FIRST_SYNC_MS);
-	const results = await env.DB.batch([...writes, read, env.DB.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM orders')]);
+		? env.DB.prepare('SELECT * FROM orders WHERE station = ? AND seq > ? ORDER BY seq LIMIT 100').bind(station.id, after)
+		: env.DB.prepare("SELECT * FROM orders WHERE station = ? AND created_at > ? AND status IN ('new', 'making') ORDER BY seq LIMIT 100").bind(station.id, now - FIRST_SYNC_MS);
+	const results = await env.DB.batch([...writes, read, env.DB.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM orders WHERE station = ?').bind(station.id)]);
 	const rows = results.at(-2).results;
 	const max = results.at(-1).results[0].seq;
 	// The cursor only moves past what was returned, so a page limit never skips an order.
 	const cursor = rows.length === 100 ? rows.at(-1).seq : Math.max(after, max);
 	return json({
 		open: !!body.open,
+		name: station.name,
 		cursor,
 		orders: rows.map((r) => ({ id: r.id, name: r.name, items: JSON.parse(r.items), status: r.status, createdAt: r.created_at })),
 	});
+}
+
+async function updateStation(request, env, station) {
+	const body = (await readJSON(request)) ?? {};
+	const sets = [];
+	if (body.name !== undefined) {
+		const name = cleanName(body.name);
+		if (!name) return fail('The name can’t be empty.');
+		sets.push(env.DB.prepare('UPDATE stations SET name = ? WHERE id = ?').bind(name, station.id));
+	}
+	if (body.pin) {
+		const denied = await checkPin(request, env, station, body.pin.current);
+		if (denied) return denied;
+		const bad = checkNewPin(body.pin.next);
+		if (bad) return fail(bad);
+		const pinSalt = randomText(16);
+		sets.push(env.DB.prepare('UPDATE stations SET pin_hash = ?, pin_salt = ? WHERE id = ?').bind(await pinHash(body.pin.next, pinSalt), pinSalt, station.id));
+	}
+	if (sets.length) await env.DB.batch(sets);
+	const fresh = await env.DB.prepare('SELECT id, name FROM stations WHERE id = ?').bind(station.id).first();
+	return json({ id: fresh.id, name: fresh.name });
+}
+
+async function removeStation(request, env, station) {
+	const body = (await readJSON(request)) ?? {};
+	const denied = await checkPin(request, env, station, body.pin);
+	if (denied) return denied;
+	await env.DB.batch([
+		env.DB.prepare('DELETE FROM orders WHERE station = ?').bind(station.id),
+		env.DB.prepare('DELETE FROM pin_failures WHERE station = ?').bind(station.id),
+		env.DB.prepare('DELETE FROM stations WHERE id = ?').bind(station.id),
+	]);
+	return json({ ok: true });
 }
 
 export async function onRequest({ request, env }) {
@@ -198,15 +308,19 @@ export async function onRequest({ request, env }) {
 	const path = url.pathname.replace(/\/+$/, '');
 	const method = request.method;
 	try {
-		if (path === '/api/status' && method === 'GET') return await status(env);
+		if (path === '/api/locations' && method === 'GET') return await locations(env);
+		if (path === '/api/status' && method === 'GET') return await status(env, url.searchParams.get('at'));
 		if (path === '/api/orders' && method === 'POST') return await placeOrder(request, env);
 		const one = path.match(/^\/api\/orders\/([a-z2-9]{16})$/);
 		if (one && method === 'GET') return await getOrder(env, one[1]);
+		if (path === '/api/stations' && method === 'POST') return await createStation(request, env);
+		if (path === '/api/stations/claim' && method === 'POST') return await claimStation(request, env);
 		if (path.startsWith('/api/station/') && method === 'POST') {
-			const denied = await stationAuth(request, env);
-			if (denied) return denied;
-			if (path === '/api/station/check') return json({ ok: true });
-			if (path === '/api/station/sync') return await sync(request, env);
+			const station = await stationOf(request, env);
+			if (!station) return fail('This iPad is no longer the barista for this coffee cart.', 401);
+			if (path === '/api/station/sync') return await sync(request, env, station);
+			if (path === '/api/station/update') return await updateStation(request, env, station);
+			if (path === '/api/station/remove') return await removeStation(request, env, station);
 		}
 		return fail('Not found', 404);
 	} catch (err) {

@@ -1,6 +1,6 @@
 // Hebrews on Cloudflare Pages: static site in dist/ (built by build.mjs) plus functions/ for phone orders.
 // The project, domain and both databases belong to terraform/coffee. The D1 ids are not secrets.
-// The barista PIN is a Pages secret (STATION_PIN), set by deploy.sh from the macOS keychain.
+// Secret STATION_PIN (v3's barista PIN) is now only the salt for hashed IPs. Barista PINs live per cart in D1.
 {
 	"name": "hb-coffee",
 	"pages_build_output_dir": "./dist",

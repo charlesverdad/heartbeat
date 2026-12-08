@@ -20,6 +20,7 @@
 	<div class="page" id="page">
 		<header class="hero">
 			<div class="wordmark drop" id="lockup"></div>
+			<p class="where" id="where" hidden></p>
 			<h1>What can He brew you?</h1>
 			<p>Choose your drinks and send the order. We’ll show you here when it’s ready.</p>
 			<p class="closed" id="closed" hidden>Phone orders are closed right now. You can still order at the coffee cart.</p>
@@ -57,6 +58,13 @@
 			<input id="name" class="name-input" maxlength="24" placeholder="First name" autocapitalize="words" autocomplete="given-name" spellcheck="false" enterkeyhint="go">
 			<button class="btn primary lg block" id="send" type="submit" disabled>Send order</button>
 		</form>
+	</dialog>
+
+	<dialog class="pick-sheet" id="placeSheet" aria-labelledby="placeTitle">
+		<div class="grabber" aria-hidden="true"></div>
+		<header class="cart-head"><h2 id="placeTitle">Which coffee cart?</h2></header>
+		<p class="place-note">More than one is taking orders. Pick the one you’re at.</p>
+		<ul class="places" id="places"></ul>
 	</dialog>
 
 	<section class="track" id="track" hidden aria-labelledby="trackName" aria-live="polite">
