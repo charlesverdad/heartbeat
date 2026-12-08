@@ -7,7 +7,7 @@
 //
 // Public (the phone):
 //   GET  /api/locations         { locations: [{ id, name, open }] }
-//   GET  /api/status?at=ID      { id, name, open, menu }
+//   GET  /api/status?at=ID      { id, name, open, state: open | offline | closed, menu }
 //   POST /api/orders            { at, name, items, key }  ->  { id, name, items, status }   key: idempotency; header x-device: per-phone limit
 //   GET  /api/orders/:id        { name, items, status }  the phone polls this to follow its order
 // Setting up (the iPad):
@@ -20,7 +20,7 @@
 
 import { cleanItem, cleanMenu, viewMenu, LIMITS } from '../../public/menu.js';
 
-const STATION_TIMEOUT_MS = 2 * 60 * 1000; // ordering closes by itself when the iPad stops syncing
+const STATION_TIMEOUT_MS = 45 * 1000; // the iPad syncs every 3 s: silent this long means the barista is offline
 const KEEP_MS = 7 * 24 * 3600 * 1000; // phone orders are only a hand-off: keep a week
 const FIRST_SYNC_MS = 4 * 3600 * 1000; // a fresh iPad picks up open orders from the last 4 hours
 const PER_PHONE = { count: 4, ms: 10 * 60 * 1000 }; // orders per phone (device id) per 10 minutes
@@ -82,18 +82,22 @@ function weakPin(pin) {
 }
 const menuOf = (station) => cleanMenu(station.menu ? JSON.parse(station.menu) : null);
 const isOpen = (station, now) => !!station.open && now - station.seen_at < STATION_TIMEOUT_MS;
+// open: taking phone orders. offline: switched on, but the iPad has stopped syncing (app closed, asleep, no Wi-Fi).
+// closed: the barista switched phone orders off.
+const cartState = (station, now) => (isOpen(station, now) ? 'open' : station.open ? 'offline' : 'closed');
 
 // ---------- Phone ----------
 async function locations(env) {
 	const now = Date.now();
 	const { results } = await env.DB.prepare('SELECT id, name, open, seen_at FROM stations ORDER BY name COLLATE NOCASE').all();
-	return json({ locations: results.map((s) => ({ id: s.id, name: s.name, open: isOpen(s, now) })) });
+	return json({ locations: results.map((s) => ({ id: s.id, name: s.name, open: isOpen(s, now), state: cartState(s, now) })) });
 }
 
 async function status(env, at) {
 	const station = CART_RE.test(at ?? '') && (await env.DB.prepare('SELECT * FROM stations WHERE id = ?').bind(at).first());
 	if (!station) return fail('We couldn’t find that coffee cart.', 404);
-	return json({ id: station.id, name: station.name, open: isOpen(station, Date.now()), menu: menuOf(station) });
+	const now = Date.now();
+	return json({ id: station.id, name: station.name, open: isOpen(station, now), state: cartState(station, now), menu: menuOf(station) });
 }
 
 const CLOSED = 'Phone orders are closed right now. Please order at the coffee cart.';
@@ -163,9 +167,14 @@ async function placeOrder(request, env) {
 }
 
 async function getOrder(env, id) {
-	const row = await env.DB.prepare('SELECT id, station, name, items, status FROM orders WHERE id = ?').bind(id).first();
+	const row = await env.DB.prepare(
+		'SELECT o.id, o.station, o.name, o.items, o.status, s.open, s.seen_at FROM orders o LEFT JOIN stations s ON s.id = o.station WHERE o.id = ?',
+	)
+		.bind(id)
+		.first();
 	if (!row) return fail('Not found', 404);
-	return json(publicOrder(row));
+	// cart: so a phone waiting on its drink can say when the barista's iPad has gone quiet.
+	return json({ ...publicOrder(row), cart: row.seen_at == null ? 'closed' : cartState(row, Date.now()) });
 }
 
 // ---------- PINs ----------

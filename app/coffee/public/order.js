@@ -44,6 +44,7 @@ let cartName = '';
 let menu = defaultMenu();
 let view = viewMenu(menu);
 let pickedNone = false;
+let offline = false; // the cart is switched on but its iPad has stopped syncing
 let rediscovered = false;
 $('lockup').innerHTML = `${CUP_MARK}<span><b>Hebrews</b><small>Heartbeat coffee</small></span>`;
 $('name').value = localStorage.getItem(NAME_KEY) ?? '';
@@ -88,6 +89,7 @@ async function checkOpen() {
 				at = before;
 			}
 			open = data.open;
+			offline = data.state === 'offline';
 			cartName = data.name;
 			localStorage.setItem(AT_KEY, at);
 			setMenu(data.menu);
@@ -98,13 +100,16 @@ async function checkOpen() {
 	$('closed').hidden = open;
 	$('closed').innerHTML = pickedNone && !at
 		? 'More than one coffee cart is open. <button type="button" class="link" id="choose">Choose yours</button>'
-		: 'Phone orders are closed right now. You can still order at the coffee cart.';
+		: offline
+			? 'The barista is offline, so phone orders are paused. You can still order at the coffee cart.'
+			: 'Phone orders are closed right now. You can still order at the coffee cart.';
 	$('choose')?.addEventListener('click', () => {
 		pickedNone = false;
 		checkOpen();
 	});
-	$('where').innerHTML = cartName ? `${esc(cartName)} coffee cart <span>Change</span>` : '';
+	$('where').innerHTML = cartName ? `${esc(cartName)} coffee cart${!open && offline ? ' <em>offline</em>' : ''} <span>Change</span>` : '';
 	$('where').classList.toggle('shut', !open);
+	$('where').classList.toggle('offline', !open && offline);
 	$('where').hidden = !cartName;
 	updateSend();
 }
@@ -389,6 +394,9 @@ async function poll() {
 			const data = await res.json();
 			update(id, { status: data.status });
 			if (following === id) renderTrack({ ...data, id });
+			// Waiting on a drink while the barista's iPad is offline: say so (the order is safe and arrives when it's back).
+			const quiet = data.cart === 'offline' && (data.status === 'new' || data.status === 'making');
+			if (following === id) $('trackOffline').hidden = !quiet;
 			settled = data.status === 'ready' || data.status === 'cancelled';
 		}
 	} catch {}
@@ -440,8 +448,8 @@ for (const d of document.querySelectorAll('dialog')) {
 renderDrinks();
 renderMine();
 checkOpen();
-// The barista can run out of something at any moment: look at the menu again every half minute while browsing.
-setInterval(() => !document.hidden && !following && !$('pickSheet').open && checkOpen(), 30000);
+// The barista can run out of something (or go offline) at any moment: look again every 15 s while browsing.
+setInterval(() => !document.hidden && !following && !$('pickSheet').open && checkOpen(), 15000);
 // Came back to the page with an order on the go: pick up where they left off.
 const current = mine().filter((o) => o.status === 'new' || o.status === 'making').at(-1);
 if (current) follow(current.id);

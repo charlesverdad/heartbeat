@@ -112,6 +112,9 @@
 .where { justify-self: start; width: fit-content; display: inline-flex; align-items: center; gap: 6px; padding: 6px 14px 6px 10px; border-radius: 999px; background: var(--chip); font-size: 15px; font-weight: 700; color: var(--text-2); animation: fade-up .4s var(--out) both; }
 .where::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: oklch(0.62 0.17 150); }
 .where.shut::before { background: var(--text-4); }
+.where.offline::before { background: oklch(0.7 0.15 70); }
+.where em { font-style: normal; color: oklch(0.55 0.13 60); }
+.track-offline { margin-top: 10px; padding: 10px 14px; border-radius: 14px; background: oklch(0.96 0.04 80); color: oklch(0.42 0.1 60); font-size: 15px; text-align: center; }
 .where span { color: var(--text-3); font-weight: 500; margin-left: 4px; text-decoration: underline; text-underline-offset: 3px; }
 .place-note { color: var(--text-3); padding: 0 20px 12px; }
 .places { display: grid; gap: 10px; padding: 0 20px calc(20px + env(safe-area-inset-bottom)); }
