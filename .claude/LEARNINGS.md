@@ -847,3 +847,23 @@ Decided by Opus 5.5, for Charles's request to "only correct a few" lines:
 - `test/bench/replay.mjs` replays a night's logged lines through prompt × model variants; it found gpt-4.1-mini "fixes" nonsense by inventing plausible words ("Star Wars" → "the cross"). Require sound-alike fixes.
 - A "drop" answer must be guarded in code (≤15 words): merged fragments put real speech in the same unit, and the model dropped a whole prayer once.
 - The repo is public: names of congregants (memorials, prayer requests) go in the console's notes / extra words, never in code, prompts, tests or commit messages.
+
+## Hebrews coffee app (app/coffee, 2026-12-06)
+- **Pages + Functions + D1 for a small tool:** `functions/` next to `dist/` plus a `wrangler.jsonc` with `pages_build_output_dir` gives `/api` on the same Pages project; `env.preview` in that file binds a separate D1 for branch previews. D1s and the domain live in `terraform/coffee`; `pages secret put --env production|preview` for secrets. The cloudflare v5 provider shows perpetual in-place drift on `cloudflare_d1_database` (file_size, num_tables, version): harmless.
+- **Secrets straight from the keychain:** generate into the keychain (`security add-generic-password -w "$(python3 -c ...)"`) and pipe `security find-generic-password -w` into `wrangler pages secret put`; nothing on disk or in context (`app/coffee/set-pin.sh`).
+- **Local-first + sync:** keep the iPad's localStorage as the source of truth; the server is only a hand-off queue with a monotonic `seq` cursor. A sync loop must *wait* for an in-flight request, not skip: skipping dropped the final "close" message when the barista switched phone orders off (caught by a unit test with a fake fetch).
+- **Rate limits by hashed IP bite local e2e:** every test "phone" is localhost, so the 5th test order gets a 429. Clear local D1 (`wrangler d1 execute coffee --local --command "DELETE FROM orders"`) between runs.
+- **Puppeteer with two pages:** interactions on the background tab hang or stall timers; `bringToFront()` before driving each page.
+- **A slide-over panel must not cover the view switch:** put it under the header (`top: var(--bar-h)`, measured with a ResizeObserver).
+- **Service worker precache on Pages:** cache the clean URLs (`/`, `/order`); Pages 308s `*.html`. Never cache `/api/`.
+- **Flex row in a grid cell overflowing:** an `<input>`'s intrinsic width sets the grid item's min-content; give the input `flex: 1 1 0; width: 0` and the grid `minmax(0, 1fr)`.
+- **chrome-devtools MCP may never connect;** puppeteer-core in the scratchpad driving system Chrome is a quick fallback.
+- **D1 race-free gates:** put the condition in the write (`INSERT ... SELECT ... WHERE (SELECT value FROM meta ...) = '1'`, then check `meta.changes`), and count rate-limit attempts by inserting first and counting in the same `batch` (transactional). A read-then-write check let Codex land 16 guesses past an 8-try limit.
+- **zsh doesn't word-split `$VAR`:** `curl $P` with `P='-H x: y'` sends one bogus argument. Quote headers inline.
+- **Keychain secret into a header without printing it:** `security find-generic-password -s NAME -w | sed 's/^/x-header: /' | curl -H @- URL`.
+
+### Hebrews v4 (2026-12-08)
+- D1 races: read-then-write across separate statements is racy under parallel requests. Put the guard in the write itself (`INSERT ... SELECT ... WHERE (SELECT COUNT(*) ...) < ?`, `UPDATE ... WHERE token_hash = ?`, `menu IS ?`) and check `meta.changes`.
+- A migration that drops tables the deployed code uses must be applied and deployed back to back; check `orders` for unfinished rows first.
+- chrome-devtools `evaluate_script` filePath must be inside the repo (scratchpad is refused); render SVG frames to canvas → PNG data URLs → ffmpeg for a GIF.
+- NanoGPT's API key only covers subscription models; image models are refused. Canva `generate-image` works for style references.

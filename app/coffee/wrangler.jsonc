@@ -1,0 +1,18 @@
+// Hebrews on Cloudflare Pages: static site in dist/ (built by build.mjs) plus functions/ for phone orders.
+// The project, domain and both databases belong to terraform/coffee. The D1 ids are not secrets.
+// Secret STATION_PIN (v3's barista PIN) is now only the salt for hashed IPs. Barista PINs live per cart in D1.
+{
+	"name": "hb-coffee",
+	"pages_build_output_dir": "./dist",
+	"compatibility_date": "2026-12-01",
+	"d1_databases": [
+		{ "binding": "DB", "database_name": "coffee", "database_id": "d61c0c63-7315-4b0d-8013-7fd7729d6327", "migrations_dir": "migrations" }
+	],
+	"env": {
+		"preview": {
+			"d1_databases": [
+				{ "binding": "DB", "database_name": "coffee-preview", "database_id": "005a517e-08b3-411b-8cb1-716cee7d3a7a", "migrations_dir": "migrations" }
+			]
+		}
+	}
+}

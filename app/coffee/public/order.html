@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+	<title>Hebrews · Order a coffee</title>
+	<meta name="description" content="Order your coffee from your phone. He brews; we’ll tell you when it’s ready.">
+	<meta name="theme-color" content="#ffffff">
+	<meta name="apple-mobile-web-app-capable" content="yes">
+	<meta name="apple-mobile-web-app-title" content="Hebrews">
+	<link rel="manifest" href="/order.webmanifest">
+	<link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+	<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+	<link rel="preload" href="/fonts/InterTight-700.woff2" as="font" type="font/woff2" crossorigin>
+	<link rel="stylesheet" href="/app.css">
+	<link rel="stylesheet" href="/order.css">
+	<script type="module" src="/order.js"></script>
+</head>
+<body>
+	<div class="page" id="page">
+		<header class="hero">
+			<div class="wordmark drop" id="lockup"></div>
+			<button class="where" id="where" type="button" hidden></button>
+			<h1>What can He brew you?</h1>
+			<p>Choose your drinks and send the order. We’ll show you here when it’s ready.</p>
+			<p class="closed" id="closed" hidden>Phone orders are closed right now. You can still order at the coffee cart.</p>
+			<button class="btn mine" id="mine" type="button" hidden></button>
+		</header>
+		<main class="grid" id="drinks" aria-label="Drinks"></main>
+	</div>
+
+	<div class="bar" id="bar" hidden>
+		<button class="btn primary lg block" id="review" type="button"></button>
+	</div>
+
+	<dialog class="pick-sheet" id="pickSheet" aria-labelledby="pickTitle">
+		<div class="grabber" aria-hidden="true"></div>
+		<header class="pick-head">
+			<div id="pickIcon"></div>
+			<div>
+				<h2 id="pickTitle"></h2>
+				<p id="pickSummary"></p>
+			</div>
+		</header>
+		<div class="options" id="options"></div>
+		<footer class="pick-foot">
+			<button class="btn" type="button" data-close>Cancel</button>
+			<button class="btn primary" type="button" id="pickAdd">Add</button>
+		</footer>
+	</dialog>
+
+	<dialog class="pick-sheet" id="cartSheet" aria-labelledby="cartTitle">
+		<div class="grabber" aria-hidden="true"></div>
+		<header class="cart-head"><h2 id="cartTitle">Your order</h2><button class="btn" type="button" data-close>Back</button></header>
+		<ul class="cart" id="cart"></ul>
+		<form class="cart-foot" id="cartForm" autocomplete="off">
+			<label for="name">Your name</label>
+			<input id="name" class="name-input" maxlength="24" placeholder="First name" autocapitalize="words" autocomplete="given-name" spellcheck="false" enterkeyhint="go">
+			<button class="btn primary lg block" id="send" type="submit" disabled>Send order</button>
+		</form>
+	</dialog>
+
+	<dialog class="pick-sheet" id="placeSheet" aria-labelledby="placeTitle">
+		<div class="grabber" aria-hidden="true"></div>
+		<header class="cart-head"><h2 id="placeTitle">Which coffee cart?</h2></header>
+		<p class="place-note">More than one is taking orders. Pick the one you’re at.</p>
+		<ul class="places" id="places"></ul>
+	</dialog>
+
+	<section class="track" id="track" hidden aria-labelledby="trackName" aria-live="polite">
+		<div class="track-art" id="trackArt"></div>
+		<p class="track-kicker" id="trackKicker"></p>
+		<h1 id="trackName"></h1>
+		<ol class="steps" id="steps">
+			<li data-step="new"><i></i><span>Received</span></li>
+			<li data-step="making"><i></i><span>Brewing</span></li>
+			<li data-step="ready"><i></i><span>Ready</span></li>
+		</ol>
+		<ul class="track-items" id="trackItems"></ul>
+		<p class="track-note" id="trackNote"></p>
+		<p class="track-offline" id="trackOffline" hidden>The barista’s iPad is offline right now. Your order is saved and will reach them as soon as it’s back.</p>
+		<div class="track-actions">
+			<button class="btn primary" type="button" id="newOrder">Order another</button>
+		</div>
+	</section>
+</body>
+</html>
