@@ -91,6 +91,18 @@ test('correction prompt carries context, rules and only the chosen languages', (
 	assert.match(withNotes.messages[1].content, /Notes from the operator: Memorial for Sarah/);
 });
 
+test('church rules and the target language glossary go in the prompt', () => {
+	const glossary = { vi: { church: { 'Pastor Josh': 'Mục sư Josh' }, _ambiguous: { shepherd: 'trưởng nhóm, never mục sư' } }, fa: { church: { pastor: 'کشیش' } } };
+	const { messages } = buildMessages({ en: 'x', targets: ['vi'], glossary });
+	assert.match(messages[0].content, /only Pastor Josh holds/);
+	assert.match(messages[0].content, /Pastor Josh = Mục sư Josh/);
+	assert.match(messages[0].content, /shepherd = trưởng nhóm/);
+	assert.doesNotMatch(messages[0].content, /کشیش/, 'only the chosen languages');
+	const fa = buildMessages({ en: 'x', targets: ['fa'], glossary }).messages[0].content;
+	assert.match(fa, /New Millennium Version/);
+	assert.doesNotMatch(fa, /Old Version/);
+});
+
 test('the model can decline audio it cannot make sense of', () => {
 	const d = parseCorrection('{"drop": true}', ['vi'], 'Like comforting, the closer to the Star Wars.');
 	assert.equal(d.drop, true);

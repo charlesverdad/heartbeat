@@ -33,12 +33,13 @@ for (let i = 0; i < shown.length; ) {
 	}
 }
 
+const stats = { throttled: 0, cached: 0, prompt: 0 };
 async function call(model, messages) {
 	const body = { messages, response_format: { type: 'json_object' } };
 	if (model.startsWith('gpt-5')) Object.assign(body, { reasoning_effort: 'none', max_completion_tokens: 1500 });
 	else Object.assign(body, { temperature: 0, max_tokens: 1500 });
-	const t0 = performance.now();
 	for (let attempt = 0; ; attempt++) {
+		const t0 = performance.now(); // per attempt: a rate-limit wait is not the model's latency
 		const res = await fetch(`${env.endpoint.replace(/\/$/, '')}/openai/deployments/${encodeURIComponent(model)}/chat/completions?api-version=2025-04-01-preview`, {
 			method: 'POST',
 			headers: { 'api-key': env.key, 'Content-Type': 'application/json' },
@@ -46,11 +47,14 @@ async function call(model, messages) {
 			signal: AbortSignal.timeout(20000),
 		});
 		if (res.status === 429 && attempt < 5) {
+			stats.throttled += 1;
 			await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
 			continue;
 		}
 		if (!res.ok) throw new Error(`Azure OpenAI ${res.status}: ${(await res.text()).slice(0, 200)}`);
 		const j = await res.json();
+		stats.cached += j.usage?.prompt_tokens_details?.cached_tokens || 0;
+		stats.prompt += j.usage?.prompt_tokens || 0;
 		return { content: j.choices?.[0]?.message?.content || '', ms: Math.round(performance.now() - t0) };
 	}
 }
@@ -83,7 +87,9 @@ for (const v of VARIANTS.filter((v) => !only.length || only.includes(v.name))) {
 	}
 	results[v.name] = out;
 	const ms = out.filter((o) => o.ms).map((o) => o.ms).sort((a, b) => a - b);
-	console.log(`\n${v.name}: ${out.length} units, ${out.filter((o) => o.en === null && !o.skipped).length} unusable, median ${ms[ms.length >> 1]} ms, p90 ${ms[Math.floor(ms.length * 0.9)]} ms`);
+	console.log(`\n${v.name}: throttled ${stats.throttled}×, prompt tokens ${stats.prompt} (${Math.round((100 * stats.cached) / (stats.prompt || 1))}% cached)`);
+	Object.assign(stats, { throttled: 0, cached: 0, prompt: 0 });
+	console.log(`${v.name}: ${out.length} units, ${out.filter((o) => o.en === null && !o.skipped).length} unusable, median ${ms[ms.length >> 1]} ms, p90 ${ms[Math.floor(ms.length * 0.9)]} ms`);
 }
 
 writeFileSync(join(dir, `${date}-bench.json`), JSON.stringify({ items, results }, null, 1));

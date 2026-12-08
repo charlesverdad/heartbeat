@@ -55,7 +55,7 @@ variable "openai_deployments" {
   }))
   default = {
     "gpt-4.1-mini" = { model = "gpt-4.1-mini", version = "2025-04-14", sku = "Standard", capacity = 50 }
-    "gpt-5.4-mini" = { model = "gpt-5.4-mini", version = "2026-03-17", sku = "GlobalStandard", capacity = 50 }
+    "gpt-5.4-mini" = { model = "gpt-5.4-mini", version = "2026-03-17", sku = "GlobalStandard", capacity = 250 }
   }
 }
 

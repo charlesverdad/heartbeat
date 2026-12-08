@@ -30,4 +30,16 @@ const vocabPath = join(here, 'src/vocab.json');
 const vocabJson = JSON.stringify({ phrases }, null, '\t') + '\n';
 // Only write when it changed: a rewrite makes `wrangler dev` restart the Worker and drop every socket.
 if (!existsSync(vocabPath) || readFileSync(vocabPath, 'utf8') !== vocabJson) writeFileSync(vocabPath, vocabJson);
-console.log(`built dist/ and src/vocab.json (${phrases.length} phrases)`);
+
+// Glossaries shared with the offline subtitle pipelines (youtube/zh_subs/glossary_<lang>.json): one rendering per
+// term, every week, live or offline. Bundled into the Worker for the correction prompt.
+const GLOSSARIES = { vi: 'glossary_vi.json', fa: 'glossary_fa.json', 'zh-Hant': 'glossary_zh.json' };
+const glossary = {};
+for (const [lang, file] of Object.entries(GLOSSARIES)) {
+	const f = join(here, '../../youtube/zh_subs', file);
+	if (existsSync(f)) glossary[lang] = JSON.parse(readFileSync(f, 'utf8'));
+}
+const glossaryPath = join(here, 'src/glossary.json');
+const glossaryJson = JSON.stringify(glossary, null, '\t') + '\n';
+if (!existsSync(glossaryPath) || readFileSync(glossaryPath, 'utf8') !== glossaryJson) writeFileSync(glossaryPath, glossaryJson);
+console.log(`built dist/, src/vocab.json (${phrases.length} phrases) and src/glossary.json (${Object.keys(glossary).join(', ')})`);

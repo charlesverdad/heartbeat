@@ -38,6 +38,9 @@ desk aux / webcam mic ─► operator page (Chrome on the FreeShow Mac mini)
   and may drop a line it cannot make sense of (music, crowd); dropped lines stay in the operator's transcript. Short
   fragments are held up to 4 s and joined onto the next sentence first. The operator's **Notes for the AI** (the occasion,
   who is being remembered) go with every correction.
+- **Church rules and glossaries**: the prompt carries the same rules as the offline subtitle pipelines ("Pastor" only for
+  Pastor Josh, Scripture in each language's Bible, Christian Farsi vocabulary…) and the glossaries in
+  `youtube/zh_subs/glossary_{vi,fa,zh}.json`, bundled by `build.mjs`. Change a term there and redeploy.
 - **Review log**: every corrected line (raw Azure and AI versions) is kept; `GET /api/lines?since=<ms>` (Access).
   Replay a night's lines through prompt/model variants with `test/bench/replay.mjs` (see its header).
 

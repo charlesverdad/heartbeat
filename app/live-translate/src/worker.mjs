@@ -25,6 +25,7 @@ import { budgetStub } from './budget.mjs';
 import { correctSentence, PREV_COUNT, worthCorrecting } from './correct.mjs';
 import { isRoom, LANGS, MAX_TEXT, parseRooms } from './protocol.mjs';
 import vocab from './vocab.json';
+import glossary from './glossary.json';
 
 export { ChannelRoom } from './room.mjs';
 export { Budget } from './budget.mjs';
@@ -194,6 +195,7 @@ export default {
 					passage: str(body.passage, 120),
 					notes: str(body.notes, 500),
 					names: vocab.phrases,
+					glossary,
 				};
 				try {
 					const { result, promptTokens, completionTokens } = await correctSentence(env, input);

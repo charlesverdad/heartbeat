@@ -3,6 +3,7 @@
 // The night's notes (names, the occasion) come from BENCH_NOTES so they are never committed.
 import { buildMessages, parseCorrection } from '../../src/correct.mjs';
 import vocab from '../../src/vocab.json' with { type: 'json' };
+import glossary from '../../src/glossary.json' with { type: 'json' };
 
 /** Fragments (under 4 words, or no closing punctuation) are held and joined onto the next line, as the console does. */
 export function mergeFragments(items, { minWords = 4, maxHold = 3 } = {}) {
@@ -24,7 +25,7 @@ export function mergeFragments(items, { minWords = 4, maxHold = 3 } = {}) {
 
 const NOTES = process.env.BENCH_NOTES || '';
 const names = vocab.phrases;
-const prod = { names, build: buildMessages, parse: parseCorrection, units: mergeFragments, correctShort: true, prevCount: 4, notes: NOTES };
+const prod = { names, build: (ctx) => buildMessages({ ...ctx, glossary }), parse: parseCorrection, units: mergeFragments, correctShort: true, prevCount: 4, notes: NOTES };
 
 export const VARIANTS = [
 	{ name: 'prod-5.4-mini', model: 'gpt-5.4-mini', ...prod },
