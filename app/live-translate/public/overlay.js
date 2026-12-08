@@ -32,7 +32,8 @@ const box = document.getElementById('box');
 const root = document.documentElement.style;
 root.setProperty('--size', `${sizePx}px`);
 root.setProperty('--color', color);
-root.setProperty('--max-h', `${lines * 1.25 + (showEn ? 0.55 * 1.25 : 0) + 0.6}em`);
+// The English line: 0.55em text at line-height 1.4, plus its 0.15em (of 0.55em) top margin.
+root.setProperty('--max-h', `${lines * 1.25 + (showEn ? 0.55 * (1.4 + 0.15) : 0) + 0.6}em`);
 document.body.dataset.align = ['center', 'right'].includes(p.get('align')) ? p.get('align') : 'left';
 document.body.dataset.pos = p.get('pos') === 'top' ? 'top' : 'bottom';
 document.body.classList.toggle('boxed', p.get('bg') === '1');
