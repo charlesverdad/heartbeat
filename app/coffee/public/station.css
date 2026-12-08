@@ -31,12 +31,13 @@ body.show-barista .order-view { transform: scale(.97) translateX(-12px); filter:
 .drinks-pane { min-height: 0; overflow-y: auto; }
 .drinks { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-auto-rows: minmax(118px, 1fr); gap: 10px; height: 100%; }
 .drink {
-	display: grid; justify-items: center; align-content: center; gap: 6px; padding: 8px 4px; border-radius: 22px;
+	display: grid; justify-items: center; align-content: center; gap: 6px; padding: 16px 10px 12px; border-radius: 22px;
+	container-type: size; /* the drawing scales to the tile, keeping clear of its edges */
 	background: var(--surface); box-shadow: inset 0 0 0 1.5px var(--line);
 	transition: transform .3s var(--spring), box-shadow .2s;
 	animation: fade-up .5s var(--out) both; animation-delay: calc(var(--i) * 30ms);
 }
-.drink svg { width: 108px; height: 108px; transition: transform .4s var(--spring); overflow: visible; }
+.drink svg { width: min(108px, 100cqh - 28px, 72cqw); height: min(108px, 100cqh - 28px, 72cqw); transition: transform .4s var(--spring); overflow: visible; }
 .drink span { font-size: 17px; font-weight: 700; letter-spacing: -0.015em; text-align: center; line-height: 1.1; }
 .drink:active { transform: scale(.94); }
 .drink[aria-pressed="true"] { box-shadow: inset 0 0 0 3px var(--ink); }
@@ -373,6 +374,13 @@ body.show-barista .ticket { animation: fade-up .5s var(--out) both; animation-de
 .qr-dock-text b { font-size: 19px; font-weight: 700; letter-spacing: -0.015em; }
 .qr-dock-text small { font-size: 14px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 body.qr-on .drinks-pane { padding-bottom: 146px; }
-body.qr-on .drink svg { width: 92px; height: 92px; }
 .setup-addr { margin-top: 8px; font-size: 14px; color: var(--text-3); }
 .setup-addr b { color: var(--text-2); }
+
+/* ---------- Keyboard up (station.js sets .kb and --vvh) ---------- */
+body.kb { height: var(--vvh, 100dvh); }
+body.kb .qr-dock { display: none; }
+body.kb.qr-on .drinks-pane { padding-bottom: 0; }
+body.kb .hello-mark { display: none; }
+body.kb .sheet { height: min(760px, calc(var(--vvh) - 24px)); }
+body.kb dialog[open] { margin-top: 12px; margin-bottom: auto; max-height: calc(var(--vvh) - 24px); overflow-y: auto; }
