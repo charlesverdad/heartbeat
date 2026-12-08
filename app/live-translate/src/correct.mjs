@@ -22,6 +22,8 @@ export function buildMessages({ en, prev = [], targets = ['vi'], passage = '', n
 		`2. ${langs.map((l) => `"${l}": natural ${LANG_NAMES[l]} for a church audience`).join('; ')}, translating "en".`,
 		...langs.map((l) => LANG_RULES[l]),
 		'An unfinished fragment stays a fragment, worded so it reads as the start of a sentence.',
+		'People\'s names stay names, spelled as in the list below and never translated: "Christine" is a woman\'s name, never "Christian". Respect names of people being remembered or prayed for.',
+		'Add a question mark only when the English is clearly a question. A fragment like "who" or "what" that continues in the next segment is not a question.',
 		'Captions must be short. Split the result into parts at sentence ends, about 12 to 25 words each (a short sentence can share a part with the next). Each part has its own translation, and the parts together cover everything, in order.',
 		`Reply with JSON only: {"parts": [{"en": "...", ${langs.map((l) => `"${l}": "..."`).join(', ')}}]}`,
 	].join('\n');

@@ -23,7 +23,8 @@ export function parseVocab(text) {
 		.map((l) => l.replace(/#.*/, '').trim())
 		.filter(Boolean);
 }
-const sources = [join(here, '../../youtube/zh_subs/asr_vocab.txt'), join(here, 'vocab-extra.txt')];
+// Live extras first: the AI correction only sees the first 120, and they are the names that matter most.
+const sources = [join(here, 'vocab-extra.txt'), join(here, '../../youtube/zh_subs/asr_vocab.txt')];
 const phrases = [...new Set(sources.filter(existsSync).flatMap((f) => parseVocab(readFileSync(f, 'utf8'))))].slice(0, 500);
 const vocabPath = join(here, 'src/vocab.json');
 const vocabJson = JSON.stringify({ phrases }, null, '\t') + '\n';
