@@ -568,22 +568,11 @@ menuStore.subscribe((menu) => {
 	} else if (build.selected) {
 		const keep = options.draft();
 		const drink = byId(view.drinks, build.selected);
-		options.show({ ...defaults(drink), ...keepValid(keep, drink) }, drink);
+		options.show(keep, drink);
 		renderHead(options.draft());
 	}
 	sync.nudge();
 });
-// Choices from the draft that the drink still offers.
-function keepValid(item, drink) {
-	const ok = {};
-	if (item.size && byId(drink.sizes, item.size)) ok.size = item.size;
-	if (item.milk && byId(drink.milks, item.milk)) ok.milk = item.milk;
-	if (item.strength && byId(drink.strengths, item.strength)) ok.strength = item.strength;
-	if (item.tea && byId(drink.teas, item.tea)) ok.tea = item.tea;
-	if (item.iced && drink.iced) ok.iced = true;
-	for (const k of ['sugar', 'extraHot', 'note']) if (item[k] !== undefined) ok[k] = item[k];
-	return ok;
-}
 
 // ---------------- Dialogs ----------------
 for (const d of document.querySelectorAll('dialog')) {

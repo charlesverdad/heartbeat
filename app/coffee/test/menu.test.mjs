@@ -108,3 +108,24 @@ test('old tickets without a label still read right', () => {
 	assert.equal(itemTitle({ drink: 'flat-white', size: 'large' }), 'Large Flat White');
 	assert.equal(itemTitle({ drink: 'tea', tea: 'green' }), 'Green Tea');
 });
+
+test('an item whose choice ran out is fitted to what the drink offers now (review #7)', async () => {
+	const { fitItem } = await import('../public/menu.js');
+	const view = viewMenu({ ...defaultMenu(), out: ['large-cups', 'milk:oat', 'ice'] });
+	const fitted = fitItem({ drink: 'latte', label: 'Latte', size: 'large', milk: 'oat', iced: true, sugar: 2, note: 'hi' }, drink(view, 'latte'));
+	assert.equal(fitted.size, 'regular');
+	assert.equal(fitted.milk, 'full');
+	assert.equal(fitted.iced, undefined);
+	assert.equal(fitted.sugar, 2);
+	assert.equal(fitted.note, 'hi');
+	assert.doesNotThrow(() => cleanItem(fitted, view));
+});
+
+test('the menu stops at 40 drinks instead of saving one that would be dropped (review #9)', () => {
+	const ms = createMenuStore(memory());
+	let n = 0;
+	while (ms.saveDrink({ label: `Drink ${n}` })) n++;
+	assert.equal(ms.get().drinks.length, 40);
+	assert.equal(ms.full(), true);
+	assert.equal(cleanMenu(ms.get()).drinks.length, 40, 'nothing lost on the way to the server');
+});

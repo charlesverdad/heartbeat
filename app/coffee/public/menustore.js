@@ -1,7 +1,7 @@
 // This iPad's menu: the drinks, which are switched on, and what has run out. Saved in localStorage; every change
 // bumps v, and sync.js sends the menu to the server whenever v moves, so phones see the same menu.
 
-import { cleanMenu, cleanDrink, defaultMenu, DRINKS, byId } from './menu.js';
+import { cleanMenu, cleanDrink, defaultMenu, DRINKS, LIMITS, byId } from './menu.js';
 
 const KEY = 'hbcoffee.menu.v1';
 
@@ -41,6 +41,7 @@ export function createMenuStore(storage, now = () => Date.now()) {
 		// Add or change a drink. Returns the saved drink, or null if it wasn't valid.
 		saveDrink(raw) {
 			const isNew = !raw.id;
+			if (isNew && menu.drinks.length >= LIMITS.drinks) return null;
 			const id = raw.id || newDrinkId(raw.label, menu.drinks);
 			const drink = cleanDrink({ ...raw, id, custom: isNew || byId(menu.drinks, id)?.custom });
 			if (!drink) return null;
@@ -60,10 +61,11 @@ export function createMenuStore(storage, now = () => Date.now()) {
 			save();
 		},
 		// Built-in drinks that were deleted, so they can be put back.
+		full: () => menu.drinks.length >= LIMITS.drinks,
 		missingDefaults: () => DRINKS.filter((d) => !byId(menu.drinks, d.id)),
 		restoreDefault(id) {
 			const original = byId(DRINKS, id);
-			if (!original || byId(menu.drinks, id)) return;
+			if (!original || byId(menu.drinks, id) || menu.drinks.length >= LIMITS.drinks) return;
 			const order = DRINKS.map((d) => d.id);
 			const drinks = [...menu.drinks, { ...original, needs: [...original.needs] }];
 			drinks.sort((a, b) => (order.indexOf(a.id) + 1 || 999) - (order.indexOf(b.id) + 1 || 999));
@@ -85,7 +87,8 @@ export function createMenuStore(storage, now = () => Date.now()) {
 		},
 		// Undo, or a cart's menu from the server when it moves to this iPad.
 		replace(next) {
-			menu = { ...cleanMenu(next), v: menu.v };
+			const clean = cleanMenu(next);
+			menu = { ...clean, v: Math.max(menu.v, clean.v) };
 			save();
 		},
 	};

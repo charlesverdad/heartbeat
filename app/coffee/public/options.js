@@ -2,7 +2,7 @@
 // the phone. Only the choices the drink offers right now are shown (menu.js viewMenu: what's run out is gone).
 // mountOptions(el, onChange) returns { show(item, drink), draft() }; drink is a drink from viewMenu().drinks.
 
-import { SUGARS, LIMITS } from './menu.js';
+import { SUGARS, LIMITS, fitItem } from './menu.js';
 import { esc } from './common.js';
 
 export { defaults } from './menu.js';
@@ -64,8 +64,9 @@ export function mountOptions(el, onChange = () => {}) {
 
 	return {
 		show(item, forDrink) {
-			draft = item ? { ...item } : null;
 			drink = forDrink ?? null;
+			// Something chosen earlier may have run out since (large cups, a tea): show what can be had now.
+			draft = item && drink ? fitItem(item, drink) : null;
 			if (draft && drink) render();
 			else el.innerHTML = '';
 		},

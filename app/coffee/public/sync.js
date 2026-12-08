@@ -151,7 +151,11 @@ export function createSync({ store, storage, getMenu = () => null, fetch: fetchF
 	function adopt(next) {
 		station = { id: next.id, name: next.name, token: next.token };
 		cursor = 0;
+		// Phone orders already on this iPad are from before this hand-over: another iPad may have finished them
+		// since. Treat their status as known, so only changes from now on are sent.
 		sent = {};
+		const t = now();
+		for (const o of store.all()) if (o.source === 'phone') sent[o.id] = [statusOf(o), t];
 		menuSent = -1;
 		write(KEYS.station, station);
 		write(KEYS.cursor, 0);

@@ -166,3 +166,23 @@ test('more than one batch of updates is delivered in full, 100 at a time (review
 	const ready = new Set(server.updates.filter((u) => u.status === 'ready').map((u) => u.id));
 	assert.equal(ready.size, 230);
 });
+
+test('a cart moved back to this iPad does not replay old statuses (review #4)', async () => {
+	const storage = memory();
+	const store = createStore(storage);
+	const server = fakeServer();
+	const sync = createSync({ store, storage, fetch: server.fetch });
+	server.queue.push({ id: 'dddddddddddddddd', name: 'Jo', items: [{ drink: 'latte' }], status: 'new', createdAt: Date.now() });
+	await sync.create('Gold Coast', '480715');
+	sync.start();
+	await new Promise((r) => setTimeout(r, 20));
+	await sync.stop();
+	const n = server.updates.length;
+	// The cart went to another iPad and came back: this iPad still has Jo's unfinished order.
+	await sync.create('Gold Coast', '480715');
+	await sync.flush();
+	assert.equal(server.updates.length, n, 'nothing sent for orders from before the hand-over');
+	store.toggleOrder('dddddddddddddddd');
+	await sync.flush();
+	assert.deepEqual(server.updates.at(-1), { id: 'dddddddddddddddd', status: 'ready' });
+});

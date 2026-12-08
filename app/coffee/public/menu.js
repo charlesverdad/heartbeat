@@ -190,6 +190,19 @@ export function defaults(drink) {
 	return item;
 }
 
+// An item made to fit what a drink offers now: choices that ran out fall back to the drink's defaults.
+export function fitItem(item, drink) {
+	const ok = { ...defaults(drink) };
+	if (item.size && byId(drink.sizes, item.size)) ok.size = item.size;
+	if (item.milk && byId(drink.milks, item.milk)) ok.milk = item.milk;
+	if (item.strength && byId(drink.strengths, item.strength)) ok.strength = item.strength;
+	if (item.tea && byId(drink.teas, item.tea)) ok.tea = item.tea;
+	if (item.iced && drink.iced) ok.iced = true;
+	for (const k of ['sugar', 'extraHot', 'note']) if (item[k] !== undefined) ok[k] = item[k];
+	if (ok.iced) delete ok.extraHot;
+	return ok;
+}
+
 // Validate and normalise one item from a client against a menu view. Returns the clean item or throws a message.
 export function cleanItem(raw, view) {
 	if (!raw || typeof raw !== 'object') throw 'Bad item';

@@ -1,7 +1,7 @@
 // The barista's Menu sheet: tap what has run out, switch drinks on and off, change a drink or add one.
 // Everything goes through menustore.js; station.js re-renders the drink grid when the menu changes.
 
-import { STOCK, STOCK_GROUPS, GROUPS, ICONS, TONES, NEEDABLE, byId, viewMenu } from './menu.js';
+import { STOCK, STOCK_GROUPS, GROUPS, ICONS, TONES, NEEDABLE, LIMITS, byId, viewMenu } from './menu.js';
 import { drinkIcon, esc, toast, replay } from './common.js';
 
 const $ = (id) => document.getElementById(id);
@@ -88,9 +88,11 @@ export function mountMenuEditor(menuStore) {
 	});
 	$('restoreBox').addEventListener('click', (e) => {
 		const id = e.target.closest('[data-restore]')?.dataset.restore;
-		if (id) menuStore.restoreDefault(id);
+		if (!id) return;
+		if (menuStore.full()) return toast(`The menu holds up to ${LIMITS.drinks} drinks. Remove one first.`);
+		menuStore.restoreDefault(id);
 	});
-	$('addDrink').addEventListener('click', () => openDrink(null));
+	$('addDrink').addEventListener('click', () => (menuStore.full() ? toast(`The menu holds up to ${LIMITS.drinks} drinks. Remove one first.`) : openDrink(null)));
 	$('resetMenu').addEventListener('click', () => {
 		const before = menuStore.get();
 		menuStore.reset();

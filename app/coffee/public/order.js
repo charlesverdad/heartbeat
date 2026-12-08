@@ -37,11 +37,13 @@ const cart = [];
 let editing = null; // index in cart being changed, or null for a new drink
 let open = true;
 // Which coffee cart: the QR poster's ?at=, else the last one used on this phone, else whichever cart is open.
-let at = new URLSearchParams(location.search).get('at') || localStorage.getItem(AT_KEY) || '';
+const linked = new URLSearchParams(location.search).get('at') || ''; // the QR poster's cart: never switched silently
+let at = linked || localStorage.getItem(AT_KEY) || '';
 let cartName = '';
 let menu = defaultMenu();
 let view = viewMenu(menu);
 let pickedNone = false;
+let rediscovered = false;
 $('lockup').innerHTML = `${CUP_MARK}<span><b>Hebrews</b><small>Heartbeat coffee</small></span>`;
 $('name').value = localStorage.getItem(NAME_KEY) ?? '';
 
@@ -75,6 +77,15 @@ async function checkOpen() {
 				return checkOpen();
 			}
 			const data = await res.json();
+			// A cart remembered from last time (not this QR) has closed: if another one is open, that's where they are.
+			if (!data.open && at !== linked && !rediscovered) {
+				rediscovered = true;
+				const before = at;
+				at = '';
+				await findCart();
+				if (at && at !== before) return checkOpen();
+				at = before;
+			}
 			open = data.open;
 			cartName = data.name;
 			localStorage.setItem(AT_KEY, at);
@@ -91,7 +102,8 @@ async function checkOpen() {
 		pickedNone = false;
 		checkOpen();
 	});
-	$('where').textContent = cartName ? `${cartName} coffee cart` : '';
+	$('where').innerHTML = cartName ? `${esc(cartName)} coffee cart <span>Change</span>` : '';
+	$('where').classList.toggle('shut', !open);
 	$('where').hidden = !cartName;
 	updateSend();
 }
@@ -119,6 +131,24 @@ function pickCart(list) {
 		$('placeSheet').showModal();
 	});
 }
+// Tap the cart chip to switch to another open cart.
+$('where').addEventListener('click', async () => {
+	try {
+		const { locations } = await (await fetch('/api/locations', { cache: 'no-store' })).json();
+		const others = locations.filter((l) => l.open && l.id !== at);
+		if (!others.length) return toast('No other coffee cart is taking phone orders right now.');
+		const next = await pickCart(locations.filter((l) => l.open));
+		if (next && next !== at) {
+			at = next;
+			localStorage.setItem(AT_KEY, at);
+			cart.length = 0; // a different cart may have a different menu
+			renderDrinks();
+			checkOpen();
+		}
+	} catch {
+		toast('No connection. Check your Wi-Fi and try again.');
+	}
+});
 function setMenu(next) {
 	const before = JSON.stringify(view.drinks);
 	menu = next ?? defaultMenu();

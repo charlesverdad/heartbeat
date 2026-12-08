@@ -110,20 +110,11 @@ async function placeOrder(request, env) {
 		if (prior) return json(publicOrder(prior), 200);
 	}
 	const at = typeof body?.at === 'string' && CART_RE.test(body.at) ? body.at : null;
-	const station = at && (await env.DB.prepare('SELECT * FROM stations WHERE id = ?').bind(at).first());
-	if (!station) return fail('Which coffee cart? Scan the QR code at the cart again.', 404);
-	if (!isOpen(station, now)) return fail(CLOSED, 409);
+	if (!at) return fail('Which coffee cart? Scan the QR code at the cart again.', 404);
 	const name = typeof body.name === 'string' ? body.name.replace(/\s+/g, ' ').trim().slice(0, LIMITS.name) : '';
 	if (!name) return fail('Please add your name.');
 	if (!Array.isArray(body.items) || !body.items.length) return fail('Add at least one drink.');
 	if (body.items.length > LIMITS.items) return fail(`At most ${LIMITS.items} drinks per order.`);
-	let items;
-	try {
-		const view = viewMenu(menuOf(station));
-		items = body.items.map((it) => cleanItem(it, view));
-	} catch (message) {
-		return fail(String(message), 422);
-	}
 	const client = await clientOf(request, env);
 	const rawDevice = request.headers.get('x-device') ?? '';
 	const device = KEY_RE.test(rawDevice) ? (await sha(`device|${rawDevice}|${salt(env)}`)).slice(0, 24) : client;
@@ -136,26 +127,39 @@ async function placeOrder(request, env) {
 		return fail('That’s a lot of coffee! Please wait a few minutes before ordering again.', 429);
 	if (all.results[0].n >= PER_HOUR) return fail('The cart is very busy. Please order at the counter.', 429);
 	const id = newId();
-	// Open is re-checked inside the insert itself: if the barista closed ordering a moment ago (and the iPad has
-	// stopped syncing), the insert does nothing instead of leaving an order no one will see.
-	let inserted;
-	try {
-		[inserted] = await env.DB.batch([
-			env.DB.prepare(
-				`INSERT INTO orders (id, station, name, items, status, client, device, client_key, created_at, updated_at)
-				 SELECT ?, ?, ?, ?, 'new', ?, ?, ?, ?, ?
-				 WHERE EXISTS (SELECT 1 FROM stations WHERE id = ? AND open = 1 AND seen_at > ?)`,
-			).bind(id, at, name, JSON.stringify(items), client, device, key, now, now, at, now - STATION_TIMEOUT_MS),
-			env.DB.prepare('DELETE FROM orders WHERE created_at < ?').bind(now - KEEP_MS),
-		]);
-	} catch (err) {
-		// Two retries with the same key raced: the other one won.
-		const prior = key && (await env.DB.prepare('SELECT * FROM orders WHERE client_key = ?').bind(key).first());
-		if (prior) return json(publicOrder(prior), 200);
-		throw err;
+	// The insert re-checks, in the same statement, that ordering is still open (the barista may have just closed
+	// it) and that the menu is the one the drinks were checked against (they may have just run out of oat). If the
+	// menu moved on, check the drinks again against the new one.
+	for (let attempt = 0; attempt < 3; attempt++) {
+		const station = await env.DB.prepare('SELECT * FROM stations WHERE id = ?').bind(at).first();
+		if (!station) return fail('Which coffee cart? Scan the QR code at the cart again.', 404);
+		if (!isOpen(station, now)) return fail(CLOSED, 409);
+		let items;
+		try {
+			const view = viewMenu(menuOf(station));
+			items = body.items.map((it) => cleanItem(it, view));
+		} catch (message) {
+			return fail(String(message), 422);
+		}
+		let inserted;
+		try {
+			[inserted] = await env.DB.batch([
+				env.DB.prepare(
+					`INSERT INTO orders (id, station, name, items, status, client, device, client_key, created_at, updated_at)
+					 SELECT ?, ?, ?, ?, 'new', ?, ?, ?, ?, ?
+					 WHERE EXISTS (SELECT 1 FROM stations WHERE id = ? AND open = 1 AND seen_at > ? AND menu IS ?)`,
+				).bind(id, at, name, JSON.stringify(items), client, device, key, now, now, at, now - STATION_TIMEOUT_MS, station.menu),
+				env.DB.prepare('DELETE FROM orders WHERE created_at < ?').bind(now - KEEP_MS),
+			]);
+		} catch (err) {
+			// Two retries with the same key raced: the other one won.
+			const prior = key && (await env.DB.prepare('SELECT * FROM orders WHERE client_key = ?').bind(key).first());
+			if (prior) return json(publicOrder(prior), 200);
+			throw err;
+		}
+		if (inserted.meta.changes) return json({ id, name, items, status: 'new', at }, 201);
 	}
-	if (!inserted.meta.changes) return fail(CLOSED, 409);
-	return json({ id, name, items, status: 'new', at }, 201);
+	return fail(CLOSED, 409);
 }
 
 async function getOrder(env, id) {
@@ -202,20 +206,23 @@ async function createStation(request, env) {
 	if (bad) return fail(bad);
 	const now = Date.now();
 	const client = await clientOf(request, env);
-	const [mine, all] = await env.DB.batch([
-		env.DB.prepare('SELECT COUNT(*) AS n FROM stations WHERE creator = ? AND created_at > ?').bind(client, now - NEW_CARTS.ms),
-		env.DB.prepare('SELECT COUNT(*) AS n FROM stations'),
-	]);
-	if (mine.results[0].n >= NEW_CARTS.perIP) return fail('Too many new coffee carts from here today. Try again tomorrow.', 429);
-	if (all.results[0].n >= NEW_CARTS.max) return fail('There are too many coffee carts. Remove an old one first.', 409);
 	const id = randomText(6);
 	const token = newToken();
 	const pinSalt = randomText(16);
-	await env.DB.prepare(
-		'INSERT INTO stations (id, name, pin_hash, pin_salt, token_hash, open, seen_at, menu, created_at, creator) VALUES (?, ?, ?, ?, ?, 0, 0, NULL, ?, ?)',
+	// The limits are checked inside the insert, so parallel requests can't all slip under them.
+	const made = await env.DB.prepare(
+		`INSERT INTO stations (id, name, pin_hash, pin_salt, token_hash, open, seen_at, menu, created_at, creator)
+		 SELECT ?, ?, ?, ?, ?, 0, 0, NULL, ?, ?
+		 WHERE (SELECT COUNT(*) FROM stations WHERE creator = ? AND created_at > ?) < ? AND (SELECT COUNT(*) FROM stations) < ?`,
 	)
-		.bind(id, name, await pinHash(body.pin, pinSalt), pinSalt, await sha(token), now, client)
+		.bind(id, name, await pinHash(body.pin, pinSalt), pinSalt, await sha(token), now, client, client, now - NEW_CARTS.ms, NEW_CARTS.perIP, NEW_CARTS.max)
 		.run();
+	if (!made.meta.changes) {
+		const all = await env.DB.prepare('SELECT COUNT(*) AS n FROM stations').first();
+		return all.n >= NEW_CARTS.max
+			? fail('There are too many coffee carts. Remove an old one first.', 409)
+			: fail('Too many new coffee carts from here today. Try again tomorrow.', 429);
+	}
 	return json({ id, name, token }, 201);
 }
 
@@ -227,7 +234,8 @@ async function claimStation(request, env) {
 	if (denied) return denied;
 	const token = newToken();
 	// The old iPad's token stops working at once; phone orders close until this iPad opens them.
-	await env.DB.prepare('UPDATE stations SET token_hash = ?, open = 0 WHERE id = ?').bind(await sha(token), station.id).run();
+	const moved = await env.DB.prepare('UPDATE stations SET token_hash = ?, open = 0 WHERE id = ? AND pin_hash = ?').bind(await sha(token), station.id, station.pin_hash).run();
+	if (!moved.meta.changes) return fail('The PIN just changed. Try again.', 409);
 	return json({ id: station.id, name: station.name, token, menu: station.menu ? menuOf(station) : null });
 }
 
@@ -241,23 +249,50 @@ async function stationOf(request, env) {
 async function sync(request, env, station) {
 	const body = (await readJSON(request)) ?? {};
 	const now = Date.now();
-	const writes = [env.DB.prepare('UPDATE stations SET seen_at = ?, open = ? WHERE id = ?').bind(now, body.open ? 1 : 0, station.id)];
+	// Every write is conditional on this token still owning the cart: a request that started before the cart moved
+	// to another iPad must not land after it.
+	const owner = station.token_hash;
+	const writes = [env.DB.prepare('UPDATE stations SET seen_at = ?, open = ? WHERE id = ? AND token_hash = ?').bind(now, body.open ? 1 : 0, station.id, owner)];
+	let menuV = null;
 	if (body.menu && typeof body.menu === 'object') {
 		const menu = cleanMenu(body.menu);
 		if (JSON.stringify(menu).length > 32000) return fail('The menu is too big.');
-		writes.push(env.DB.prepare('UPDATE stations SET menu = ? WHERE id = ?').bind(JSON.stringify(menu), station.id));
+		menuV = menu.v;
+		// Only a newer menu replaces the one there (a delayed upload from another tab can't undo "out of oat").
+		writes.push(
+			env.DB.prepare("UPDATE stations SET menu = ? WHERE id = ? AND token_hash = ? AND (menu IS NULL OR json_extract(menu, '$.v') < ?)").bind(
+				JSON.stringify(menu),
+				station.id,
+				owner,
+				menu.v,
+			),
+		);
 	}
 	const updates = Array.isArray(body.updates) ? body.updates : [];
 	if (updates.length > MAX_UPDATES) return fail(`At most ${MAX_UPDATES} updates per sync.`);
 	for (const u of updates) {
 		if (typeof u?.id === 'string' && STATUSES.includes(u.status))
-			writes.push(env.DB.prepare('UPDATE orders SET status = ?, updated_at = ? WHERE id = ? AND station = ?').bind(u.status, now, u.id, station.id));
+			writes.push(
+				env.DB.prepare('UPDATE orders SET status = ?, updated_at = ? WHERE id = ? AND station = ? AND EXISTS (SELECT 1 FROM stations WHERE id = ? AND token_hash = ?)').bind(
+					u.status,
+					now,
+					u.id,
+					station.id,
+					station.id,
+					owner,
+				),
+			);
 	}
 	const after = Number.isSafeInteger(body.after) && body.after > 0 ? body.after : 0;
 	const read = after
 		? env.DB.prepare('SELECT * FROM orders WHERE station = ? AND seq > ? ORDER BY seq LIMIT 100').bind(station.id, after)
 		: env.DB.prepare("SELECT * FROM orders WHERE station = ? AND created_at > ? AND status IN ('new', 'making') ORDER BY seq LIMIT 100").bind(station.id, now - FIRST_SYNC_MS);
-	const results = await env.DB.batch([...writes, read, env.DB.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM orders WHERE station = ?').bind(station.id)]);
+	const results = await env.DB.batch([
+		...writes,
+		read,
+		env.DB.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM orders WHERE station = ?').bind(station.id),
+	]);
+	if (!results[0].meta.changes) return fail('This iPad is no longer the barista for this coffee cart.', 401);
 	const rows = results.at(-2).results;
 	const max = results.at(-1).results[0].seq;
 	// The cursor only moves past what was returned, so a page limit never skips an order.
@@ -265,6 +300,7 @@ async function sync(request, env, station) {
 	return json({
 		open: !!body.open,
 		name: station.name,
+		menuV,
 		cursor,
 		orders: rows.map((r) => ({ id: r.id, name: r.name, items: JSON.parse(r.items), status: r.status, createdAt: r.created_at })),
 	});
@@ -276,7 +312,7 @@ async function updateStation(request, env, station) {
 	if (body.name !== undefined) {
 		const name = cleanName(body.name);
 		if (!name) return fail('The name can’t be empty.');
-		sets.push(env.DB.prepare('UPDATE stations SET name = ? WHERE id = ?').bind(name, station.id));
+		sets.push(env.DB.prepare('UPDATE stations SET name = ? WHERE id = ? AND token_hash = ?').bind(name, station.id, station.token_hash));
 	}
 	if (body.pin) {
 		const denied = await checkPin(request, env, station, body.pin.current);
@@ -284,9 +320,20 @@ async function updateStation(request, env, station) {
 		const bad = checkNewPin(body.pin.next);
 		if (bad) return fail(bad);
 		const pinSalt = randomText(16);
-		sets.push(env.DB.prepare('UPDATE stations SET pin_hash = ?, pin_salt = ? WHERE id = ?').bind(await pinHash(body.pin.next, pinSalt), pinSalt, station.id));
+		sets.push(
+			env.DB.prepare('UPDATE stations SET pin_hash = ?, pin_salt = ? WHERE id = ? AND token_hash = ? AND pin_hash = ?').bind(
+				await pinHash(body.pin.next, pinSalt),
+				pinSalt,
+				station.id,
+				station.token_hash,
+				station.pin_hash,
+			),
+		);
 	}
-	if (sets.length) await env.DB.batch(sets);
+	if (sets.length) {
+		const done = await env.DB.batch(sets);
+		if (done.some((r) => !r.meta.changes)) return fail('This iPad is no longer the barista for this coffee cart, or its PIN just changed.', 409);
+	}
 	const fresh = await env.DB.prepare('SELECT id, name FROM stations WHERE id = ?').bind(station.id).first();
 	return json({ id: fresh.id, name: fresh.name });
 }
@@ -295,11 +342,12 @@ async function removeStation(request, env, station) {
 	const body = (await readJSON(request)) ?? {};
 	const denied = await checkPin(request, env, station, body.pin);
 	if (denied) return denied;
-	await env.DB.batch([
-		env.DB.prepare('DELETE FROM orders WHERE station = ?').bind(station.id),
-		env.DB.prepare('DELETE FROM pin_failures WHERE station = ?').bind(station.id),
-		env.DB.prepare('DELETE FROM stations WHERE id = ?').bind(station.id),
+	const [gone] = await env.DB.batch([
+		env.DB.prepare('DELETE FROM stations WHERE id = ? AND token_hash = ? AND pin_hash = ?').bind(station.id, station.token_hash, station.pin_hash),
+		env.DB.prepare('DELETE FROM orders WHERE station = ? AND NOT EXISTS (SELECT 1 FROM stations WHERE id = ?)').bind(station.id, station.id),
+		env.DB.prepare('DELETE FROM pin_failures WHERE station = ? AND NOT EXISTS (SELECT 1 FROM stations WHERE id = ?)').bind(station.id, station.id),
 	]);
+	if (!gone.meta.changes) return fail('This iPad is no longer the barista for this coffee cart, or its PIN just changed.', 409);
 	return json({ ok: true });
 }
 
