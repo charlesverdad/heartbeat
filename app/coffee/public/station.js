@@ -500,7 +500,7 @@ $('setupMove').addEventListener('click', async () => {
 		const res = await fetch('/api/locations', { cache: 'no-store' });
 		const { locations } = await res.json();
 		$('cartList').innerHTML = locations.length
-			? locations.map((l, i) => `<li style="--i:${i}"><button type="button" data-cart="${l.id}" data-name="${esc(l.name)}"><b>${esc(l.name)}</b><span>${l.open ? 'Taking phone orders now' : 'Phone orders off'}</span></button></li>`).join('')
+			? locations.map((l, i) => `<li style="--i:${i}"><button type="button" data-cart="${esc(l.id)}" data-name="${esc(l.name)}"><b>${esc(l.name)}</b><span>${l.open ? 'Taking phone orders now' : 'Phone orders off'}</span></button></li>`).join('')
 			: '<li class="soft">No coffee carts yet. Go back and set this one up.</li>';
 	} catch {
 		$('cartList').innerHTML = '<li class="soft">Can’t reach the server. Check the Wi-Fi.</li>';

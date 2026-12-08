@@ -61,6 +61,8 @@ const newId = () => randomText(16);
 const newToken = () => randomText(43, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'); // 256 bits
 
 async function readJSON(request) {
+	// JSON only: a cross-site form or no-cors fetch can't send application/json without a preflight, which fails.
+	if (!(request.headers.get('content-type') ?? '').toLowerCase().startsWith('application/json')) return null;
 	try {
 		return await request.json();
 	} catch {
@@ -91,7 +93,10 @@ const cartState = (station, now) => (isOpen(station, now) ? 'open' : station.ope
 
 // ---------- Phone ----------
 // Old carts tidy themselves away (test carts, iPads that were reset): checked whenever the list is read.
+let lastSweep = 0; // per worker instance: the sweep runs at most every ten minutes, not on every read
 async function forgetOldCarts(env, now) {
+	if (now - lastSweep < 10 * 60 * 1000) return;
+	lastSweep = now;
 	const old = '(seen_at = 0 AND created_at < ?) OR (seen_at > 0 AND seen_at < ?)';
 	await env.DB.batch([
 		env.DB.prepare(`DELETE FROM orders WHERE station IN (SELECT id FROM stations WHERE ${old})`).bind(now - UNUSED_MS, now - IDLE_MS),
@@ -241,9 +246,11 @@ async function checkPin(
 }
 
 // Only people who know the church's setup code can make a new coffee cart (the Pages secret STATION_PIN, the old
-// v3 barista PIN; keychain heartbeat-coffee-station-pin). Wrong guesses count like wrong PINs. Unset (local dev): no code.
+// v3 barista PIN; keychain heartbeat-coffee-station-pin). Wrong guesses count like wrong PINs. Local dev: npm run dev
+// sets it to 246813.
 async function checkSetupCode(request, env, code) {
-	if (!env.STATION_PIN) return null;
+	// Fails closed: without a valid code configured, nobody can make or recover carts.
+	if (!/^[0-9]{6}$/.test(env.STATION_PIN ?? '')) return fail('Setting up coffee carts isn’t available right now. Ask the church office.', 503);
 	return checkPin(request, env, { id: '*setup' }, code, async (c) => safeEqual(await sha(`setup:${c}`), await sha(`setup:${env.STATION_PIN}`)), 'Wrong setup code', SETUP_TRIES);
 }
 
