@@ -1,6 +1,7 @@
 import { byId, itemTitle, itemMods, viewMenu, drinkFor, defaults } from './menu.js';
 import { drinkIcon, esc, toast, stayAwake, ago, clock, registerServiceWorker, chime, replay, reducedMotion } from './common.js';
 import { CUP_MARK } from './mark.js';
+import { latteLoader } from './loader.js';
 import { mountOptions, tidy } from './options.js';
 import { createStore, toCSV } from './store.js';
 import { createMenuStore } from './menustore.js';
@@ -22,11 +23,12 @@ window.addEventListener('storage', (e) => e.key?.startsWith('hbcoffee.orders') &
 const wordmark = (sub = 'Heartbeat coffee') => `${CUP_MARK}<span><b>Hebrews</b><small>${esc(sub)}</small></span>`;
 $('wordmark').innerHTML = wordmark();
 $('posterMark').innerHTML = wordmark('Heartbeat Church');
-$('helloMark').innerHTML = CUP_MARK;
+// The welcome panel plays the latte-art loader; it pauses while the panel is hidden (a drink is being built).
+const helloLoader = latteLoader($('helloMark'), 'Hebrews');
+new MutationObserver(() => ($('hello').hidden ? helloLoader.stop() : helloLoader.replay())).observe($('hello'), { attributes: true, attributeFilter: ['hidden'] });
 const dropMark = () => {
 	replay($('wordmark'), 'drop');
-	replay($('helloMark'), 'drop');
-};
+	};
 dropMark();
 
 // ---------------- Views: ordering, or the barista panel sliding over it ----------------
@@ -69,7 +71,7 @@ function renderDrinks() {
 		? view.drinks
 				.map(
 					(d, i) =>
-						`<button type="button" class="drink ${build.selected === d.id ? 'steamy' : ''}" style="--i:${i}" data-drink="${d.id}" aria-pressed="${build.selected === d.id}">${drinkIcon(d, 64)}<span>${esc(d.label)}</span></button>`,
+						`<button type="button" class="drink ${build.selected === d.id ? 'steamy' : ''}" style="--i:${i}" data-drink="${d.id}" aria-pressed="${build.selected === d.id}">${drinkIcon(d, 108)}<span>${esc(d.label)}</span></button>`,
 				)
 				.join('')
 		: `<div class="empty">${CUP_MARK}<b>Nothing on the menu</b>Open Barista › Menu to switch some drinks on.</div>`;
@@ -84,7 +86,7 @@ function renderHead(draft) {
 	const look = `${drink.id}${draft.iced ? ':iced' : ''}`;
 	if (head.dataset.drink !== look) {
 		head.dataset.drink = look;
-		head.innerHTML = `<span class="steamy">${drinkIcon(drink, 72, { iced: !!draft.iced })}</span><div><h2>${esc(drink.label)}</h2><p id="headSummary"></p></div>`;
+		head.innerHTML = `<span class="steamy">${drinkIcon(drink, 104, { iced: !!draft.iced })}</span><div><h2>${esc(drink.label)}</h2><p id="headSummary"></p></div>`;
 		replay(head, 'in');
 	}
 	$('headSummary').textContent = [itemTitle(draft), ...mods].join(' · ') + (draft.note ? ` · “${draft.note}”` : '');

@@ -64,6 +64,7 @@
 .track { position: fixed; inset: 0; z-index: 20; background: var(--surface); overflow-y: auto; overflow-x: hidden; display: grid; justify-items: center; align-content: start; text-align: center; gap: 10px; padding: calc(44px + env(safe-area-inset-top)) 22px calc(24px + env(safe-area-inset-bottom)); animation: rise .4s var(--out); }
 .track-art { position: relative; width: 150px; height: 150px; display: grid; place-items: center; margin-bottom: 6px; }
 .track-art .cupmark { width: 130px; height: auto; overflow: visible; }
+.track-art .hb-loader { width: 170px; height: 160px; color: var(--ink); }
 .track-steam { position: absolute; top: -6px; left: 36px; width: 60px; overflow: visible; }
 .track-steam .steam { animation: steam 2.4s ease-in-out infinite; stroke-dasharray: 10 10; }
 .track-steam .steam:nth-child(2) { animation-delay: .7s; }

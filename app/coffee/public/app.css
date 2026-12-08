@@ -156,8 +156,11 @@ dialog[open] { animation: rise .4s var(--out); }
 .drink-icon { overflow: visible; }
 .df-eye { transform-box: fill-box; transform-origin: center; animation: df-blink var(--blink-dur, 5.2s) linear var(--blink-delay, 0s) infinite; }
 .df-shine { animation: df-shine var(--blink-dur, 5.2s) linear var(--blink-delay, 0s) infinite; }
-@keyframes df-blink { 0%, 97.6%, 100% { transform: none; } 98.4%, 98.8% { transform: scaleY(.1); } }
-@keyframes df-shine { 0%, 97.8%, 99.4%, 100% { opacity: 1; } 97.9%, 99.3% { opacity: 0; } }
+/* A proper blink (about 0.15s, a double blink now and then) and the eyes glance left and right between blinks. */
+@keyframes df-blink { 0%, 44%, 49%, 93%, 100% { transform: none; } 46%, 46.6% { transform: scaleY(.08); } 95%, 95.4% { transform: scaleY(.08); } 96.6% { transform: none; } 97.4%, 97.8% { transform: scaleY(.08); } }
+@keyframes df-shine { 0%, 45.6%, 47.4%, 94.6%, 98.6%, 100% { opacity: 1; } 45.8%, 47.2%, 94.8%, 98.4% { opacity: 0; } }
+.df-eyes { animation: df-look calc(var(--blink-dur, 5.2s) * 1.7) ease-in-out var(--blink-delay, 0s) infinite; }
+@keyframes df-look { 0%, 12%, 40%, 62%, 88%, 100% { transform: none; } 18%, 34% { transform: translateX(calc(var(--look) * -1)); } 68%, 82% { transform: translate(var(--look), calc(var(--look) * -.4)); } }
 .df-blush { opacity: .5; transition: opacity .3s; }
 .df-dark .df-blush { opacity: .8; }
 .df-eyes-happy, .df-grin { display: none; }

@@ -1,6 +1,7 @@
 import { LIMITS, byId, itemTitle, itemMods, viewMenu, defaultMenu, drinkFor, defaults } from './menu.js';
 import { drinkIcon, esc, toast, registerServiceWorker, replay, chime } from './common.js';
 import { CUP_MARK } from './mark.js';
+import { latteLoader } from './loader.js';
 import { mountOptions, tidy } from './options.js';
 
 // The phone sends its order to the server (functions/api), and the iPad picks it up within seconds.
@@ -55,7 +56,7 @@ function renderDrinks() {
 	$('drinks').innerHTML = view.drinks
 		.map(
 			(d, i) =>
-				`<button type="button" class="drink" style="--i:${i}" data-drink="${d.id}">${drinkIcon(d, 64)}<span>${esc(d.label)}</span>${counts[d.id] ? `<b class="count">${counts[d.id]}</b>` : ''}</button>`,
+				`<button type="button" class="drink" style="--i:${i}" data-drink="${d.id}">${drinkIcon(d, 100)}<span>${esc(d.label)}</span>${counts[d.id] ? `<b class="count">${counts[d.id]}</b>` : ''}</button>`,
 		)
 		.join('');
 	const wasHidden = $('bar').hidden;
@@ -161,7 +162,7 @@ const pickIcon = (item) => {
 	const look = `${item.drink}${item.iced ? ':iced' : ''}`;
 	if ($('pickIcon').dataset.look === look) return;
 	$('pickIcon').dataset.look = look;
-	$('pickIcon').innerHTML = `<span class="steamy">${drinkIcon(drinkFor(menu, item.drink), 60, { iced: !!item.iced })}</span>`;
+	$('pickIcon').innerHTML = `<span class="steamy">${drinkIcon(drinkFor(menu, item.drink), 84, { iced: !!item.iced })}</span>`;
 };
 const options = mountOptions($('options'), (d) => {
 	$('pickSummary').textContent = [itemTitle(d), describe(d)].filter(Boolean).join(' · ');
@@ -202,7 +203,7 @@ $('pickAdd').addEventListener('click', () => {
 function renderCart() {
 	$('cart').innerHTML = cart
 		.map(
-			(it, i) => `<li>${drinkIcon(drinkFor(menu, it.drink), 46, { iced: !!it.iced })}<div data-edit="${i}"><b>${esc(itemTitle(it))}</b><span>${esc(describe(it))}</span></div><button type="button" data-rm="${i}" aria-label="Remove ${esc(itemTitle(it))}">×</button></li>`,
+			(it, i) => `<li>${drinkIcon(drinkFor(menu, it.drink), 58, { iced: !!it.iced })}<div data-edit="${i}"><b>${esc(itemTitle(it))}</b><span>${esc(describe(it))}</span></div><button type="button" data-rm="${i}" aria-label="Remove ${esc(itemTitle(it))}">×</button></li>`,
 		)
 		.join('');
 	updateSend();
@@ -322,6 +323,7 @@ const NOTE = {
 let following = null;
 let pollTimer = null;
 let shown = null;
+let trackLoader = null; // the latte-art loader while an order is on its way
 
 function renderTrack(order) {
 	const s = order.status;
@@ -337,10 +339,19 @@ function renderTrack(order) {
 		li.classList.toggle('done', at >= 0 && i <= at);
 		li.classList.toggle('now', i === at);
 	}
-	$('trackItems').innerHTML = order.items.map((it) => `<li>${drinkIcon(drinkFor(menu, it.drink), 36, { iced: !!it.iced, mood: s === 'ready' ? 'happy' : undefined })}<span><b>${esc(itemTitle(it))}</b>${describe(it) ? `<small>${esc(describe(it))}</small>` : ''}</span></li>`).join('');
+	$('trackItems').innerHTML = order.items.map((it) => `<li>${drinkIcon(drinkFor(menu, it.drink), 52, { iced: !!it.iced, mood: s === 'ready' ? 'happy' : undefined })}<span><b>${esc(itemTitle(it))}</b>${describe(it) ? `<small>${esc(describe(it))}</small>` : ''}</span></li>`).join('');
 	if (changed) {
-		$('trackArt').innerHTML = ART[s]?.() ?? CUP_MARK;
-		replay($('trackArt'), s === 'ready' ? 'cheer' : 'drop');
+		// While it's on its way (received, brewing): the latte-art loader. Ready or cancelled: the still cup.
+		const waiting = s === 'new' || s === 'making';
+		if (waiting && !trackLoader) {
+			$('trackArt').textContent = '';
+			trackLoader = latteLoader($('trackArt'), 'Your coffee is on its way');
+		} else if (!waiting) {
+			trackLoader?.stop();
+			trackLoader = null;
+			$('trackArt').innerHTML = ART[s]?.() ?? CUP_MARK;
+			replay($('trackArt'), s === 'ready' ? 'cheer' : 'drop');
+		}
 		if (s === 'ready') {
 			navigator.vibrate?.([120, 80, 120]);
 			chime();

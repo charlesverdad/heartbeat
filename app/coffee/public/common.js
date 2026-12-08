@@ -158,16 +158,16 @@ function face(x, y, bg, k = 1) {
 	const l = luminance(bg);
 	const dark = (l + 0.05) / (luminance(INK) + 0.05) < (luminance(CREAM) + 0.05) / (l + 0.05); // cream ink reads better
 	const ink = dark ? CREAM : INK;
-	const d = 5.4 * k, r = 1.8 * k, ry = 2.1 * k, n = (v) => +v.toFixed(2);
+	const d = 6.2 * k, r = 2.8 * k, ry = 3.4 * k, n = (v) => +v.toFixed(2);
 	const ex = [n(x - d), n(x + d)];
 	const eyes = ex.map((cx) => `<ellipse class="df-eye" cx="${cx}" cy="${y}" rx="${n(r)}" ry="${n(ry)}" fill="${ink}" stroke="none"/>`).join('');
-	const shine = ex.map((cx) => `<circle cx="${n(cx + 0.6 * k)}" cy="${n(y - 0.8 * k)}" r="${n(0.62 * k)}" fill="${dark ? bg : '#fff'}" stroke="none"/>`).join('');
-	const arcs = ex.map((cx) => `<path d="M${n(cx - 2.1 * k)} ${n(y + 0.9 * k)}q${n(2.1 * k)} ${n(-3.2 * k)} ${n(4.2 * k)} 0"/>`).join('');
-	const blush = ex.map((cx) => `<ellipse cx="${n(cx + (cx < x ? -2.4 : 2.4) * k)}" cy="${n(y + 3.5 * k)}" rx="${n(2.5 * k)}" ry="${n(1.45 * k)}"/>`).join('');
-	const my = n(y + 2.7 * k), mw = n(1.8 * k);
+	const shine = ex.map((cx) => `<circle cx="${n(cx + 0.85 * k)}" cy="${n(y - 1.1 * k)}" r="${n(0.95 * k)}" fill="${dark ? bg : '#fff'}" stroke="none"/>`).join('');
+	const arcs = ex.map((cx) => `<path d="M${n(cx - 2.7 * k)} ${n(y + 1.1 * k)}q${n(2.7 * k)} ${n(-4 * k)} ${n(5.4 * k)} 0"/>`).join('');
+	const blush = ex.map((cx) => `<ellipse cx="${n(cx + (cx < x ? -2.6 : 2.6) * k)}" cy="${n(y + 4.4 * k)}" rx="${n(2.5 * k)}" ry="${n(1.45 * k)}"/>`).join('');
+	const my = n(y + 3.6 * k), mw = n(1.8 * k);
 	return `<g class="df-face${dark ? ' df-dark' : ''}" stroke="${ink}" stroke-width="${n(1.6 * k)}">`
 		+ `<g class="df-blush" fill="#ff8a9b" stroke="none">${blush}</g>`
-		+ `<g class="df-eyes">${eyes}<g class="df-shine">${shine}</g></g>`
+		+ `<g class="df-eyes" style="--look:${n(1.1 * k)}px">${eyes}<g class="df-shine">${shine}</g></g>`
 		+ `<g class="df-eyes-happy">${arcs}</g>`
 		+ `<path class="df-mouth" d="M${n(x - mw)} ${my}q${mw} ${n(1.8 * k)} ${n(2 * mw)} 0"/>`
 		+ `<path class="df-grin" d="M${n(x - 2 * k)} ${n(my - 0.3 * k)}h${n(4 * k)}a${n(2 * k)} ${n(2 * k)} 0 0 1 ${n(-4 * k)} 0z" fill="${ink}" stroke-width="${n(0.8 * k)}"/>`
