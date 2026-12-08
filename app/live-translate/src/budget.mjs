@@ -21,6 +21,30 @@ export class Budget extends DurableObject {
 			audio_sec REAL DEFAULT 0, tokens_issued INTEGER DEFAULT 0, segments INTEGER DEFAULT 0,
 			llm_calls INTEGER DEFAULT 0, llm_skipped INTEGER DEFAULT 0, llm_failed INTEGER DEFAULT 0,
 			prompt_tokens INTEGER DEFAULT 0, completion_tokens INTEGER DEFAULT 0, stop_reason TEXT)`);
+		// Every settled line the operator sends for correction: Azure's raw English and translation, and what the
+		// AI made of it. For reviewing accuracy later. Hidden (private) lines are never sent, so never stored.
+		this.sql.exec(`CREATE TABLE IF NOT EXISTS lines (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, session TEXT, room TEXT, seg TEXT,
+			asr_en TEXT, asr_tr TEXT, en TEXT, tr TEXT, parts TEXT, prev TEXT, outcome TEXT, model TEXT)`);
+	}
+
+	async logLine(l) {
+		const j = (v) => (v == null ? null : JSON.stringify(v));
+		this.sql.exec(
+			`INSERT INTO lines (at, session, room, seg, asr_en, asr_tr, en, tr, parts, prev, outcome, model) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			Date.now(), l.session || '', l.room || '', l.seg || '', l.asrEn || '', j(l.asrTr), l.en ?? null, j(l.tr), j(l.parts), j(l.prev), l.outcome || '', l.model || '',
+		);
+	}
+
+	async lines({ session = '', room = '', since = 0, limit = 5000 } = {}) {
+		const rows = this.sql
+			.exec(
+				`SELECT * FROM lines WHERE at >= ? AND (? = '' OR session = ?) AND (? = '' OR room = ?) ORDER BY id LIMIT ?`,
+				since, session, session, room, room, Math.min(20000, limit),
+			)
+			.toArray();
+		const p = (v) => (v == null ? null : JSON.parse(v));
+		return rows.map((r) => ({ id: r.id, at: r.at, session: r.session, room: r.room, seg: r.seg, asrEn: r.asr_en, asrTr: p(r.asr_tr), en: r.en, tr: p(r.tr), parts: p(r.parts), prev: p(r.prev), outcome: r.outcome, model: r.model }));
 	}
 
 	async load() {

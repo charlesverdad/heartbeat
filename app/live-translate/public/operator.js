@@ -527,7 +527,10 @@ async function openRecognizer() {
 		item.lagFrom = { offset: e.result.offset, duration: e.result.duration, streamStartMs };
 		// No LLM call for hidden captions or for "Mmm"-sized fragments: nothing worth correcting.
 		if (settings.correct && !item.private && worthCorrecting(item.en)) correctItem(item);
-		else queue.settle(item, null);
+		else {
+			queue.settle(item, null);
+			if (!item.private) logShort(item);
+		}
 		showNow();
 		if (queue.size) publishInterim(seg);
 	};
@@ -558,6 +561,15 @@ async function openRecognizer() {
 	}, TOKEN_REFRESH_MS);
 }
 
+/** Lines not corrected (too short, or correction off) are still logged on the server (raw Azure), so a review sees everything shown. */
+function logShort(item) {
+	fetch('/api/correct', {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ session: sessionId, room: settings.room, seg: item.seg, en: item.en, tr: item.tr, logOnly: true }),
+	}).catch(() => {});
+}
+
 async function correctItem(item) {
 	const run = runId;
 	try {
@@ -566,7 +578,10 @@ async function correctItem(item) {
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({
 				session: sessionId,
+				room: settings.room,
+				seg: item.seg,
 				en: item.en,
+				tr: item.tr, // Azure's own translation, logged on the server for accuracy review
 				prev: FinalQueue.context(published, queue.items, item),
 				targets: settings.targets,
 				passage: settings.passage,

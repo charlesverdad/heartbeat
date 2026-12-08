@@ -5,6 +5,7 @@
 //   /api/config            vocabulary + defaults for the operator page (Access)
 //   /api/correct           LLM correction + translation of one settled sentence (Access)
 //   /api/session           operator reports a session's audio time; returns usage and cost (Access)
+//   /api/lines             logged lines (raw Azure, AI-corrected, translations) for review (Access)
 //   /api/usage             today's usage against the caps, and recent sessions with cost (Access)
 //   /ws/pub/<room>         operator → room WebSocket (Access)
 //   /<room>                short link for the phone QR → /c/<room>
@@ -166,14 +167,25 @@ export default {
 				if (!env.AZURE_OPENAI_KEY || !env.AZURE_OPENAI_ENDPOINT) return json({ skipped: 'not configured' });
 				const body = await request.json().catch(() => null);
 				const en = typeof body?.en === 'string' ? body.en.slice(0, MAX_TEXT) : '';
+				const session = typeof body?.session === 'string' ? body.session : '';
+				const asrTr = body?.tr && typeof body.tr === 'object' ? Object.fromEntries(Object.entries(body.tr).filter(([k, v]) => LANGS.includes(k) && typeof v === 'string').map(([k, v]) => [k, v.slice(0, MAX_TEXT)])) : null;
+				const line = { session, room: rooms.includes(body?.room) ? body.room : '', seg: typeof body?.seg === 'string' ? body.seg.slice(0, 64) : '', asrEn: en, asrTr };
+				const log = (extra) => budgetStub(env).logLine({ ...line, ...extra }).catch(() => {});
+				if (body?.logOnly === true) {
+					if (en.trim()) await log({ outcome: worthCorrecting(en) ? 'not corrected' : 'too short' });
+					return json({ skipped: 'logged' });
+				}
 				// No speech, no LLM call: silence, "Mmm" and one-word fragments are passed through as they are.
 				if (!worthCorrecting(en)) {
 					await budgetStub(env).llmDone({ session: body?.session, skipped: true });
+					if (en.trim()) await log({ outcome: 'too short' });
 					return json({ skipped: 'too short' });
 				}
-				const session = typeof body?.session === 'string' ? body.session : '';
 				const budget = await budgetStub(env).llm({ session });
-				if (!budget.ok) return json({ skipped: 'daily limit', budget });
+				if (!budget.ok) {
+					await log({ outcome: 'daily limit' });
+					return json({ skipped: 'daily limit', budget });
+				}
 				const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : '');
 				const input = {
 					en,
@@ -185,11 +197,19 @@ export default {
 				try {
 					const { result, promptTokens, completionTokens } = await correctSentence(env, input);
 					await budgetStub(env).llmDone({ session, promptTokens, completionTokens, failed: !result });
-					return json(result ? { ...result, model: env.AZURE_OPENAI_DEPLOYMENT || 'gpt-4.1-mini' } : { skipped: 'unusable answer' });
+					const model = env.AZURE_OPENAI_DEPLOYMENT || 'gpt-4.1-mini';
+					await log(result ? { en: result.en, tr: result.tr, parts: result.parts, prev: input.prev, outcome: 'corrected', model } : { prev: input.prev, outcome: 'unusable answer', model });
+					return json(result ? { ...result, model } : { skipped: 'unusable answer' });
 				} catch (e) {
 					await budgetStub(env).llmDone({ session, failed: true });
+					await log({ prev: input.prev, outcome: `error: ${String(e.message || e).slice(0, 200)}` });
 					return json({ skipped: String(e.message || e) });
 				}
+			}
+			// Logged lines for accuracy review: ?room=sydney&since=<ms>&session=<id>
+			if (path === '/api/lines' && request.method === 'GET') {
+				const q = url.searchParams;
+				return json({ lines: await budgetStub(env).lines({ session: q.get('session') || '', room: rooms.includes(q.get('room')) ? q.get('room') : '', since: Number(q.get('since')) || 0 }) });
 			}
 			if (path === '/api/usage' && request.method === 'GET') return json({ today: await budgetStub(env).usage(), sessions: await budgetStub(env).sessions(30) });
 			if (path === '/api/session' && request.method === 'POST') {
