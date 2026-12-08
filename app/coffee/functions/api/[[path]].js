@@ -103,13 +103,13 @@ const publicOrder = (row) => ({ id: row.id, name: row.name, items: JSON.parse(ro
 async function placeOrder(request, env) {
 	const now = Date.now();
 	const body = await readJSON(request);
+	const at = typeof body?.at === 'string' && CART_RE.test(body.at) ? body.at : null;
 	// A retry of an order that already went through (the response was lost on bad Wi-Fi): hand back the same order.
 	const key = typeof body?.key === 'string' && KEY_RE.test(body.key) ? body.key : null;
 	if (key) {
-		const prior = await env.DB.prepare('SELECT * FROM orders WHERE client_key = ?').bind(key).first();
+		const prior = await env.DB.prepare('SELECT * FROM orders WHERE client_key = ? AND station = ?').bind(key, at).first();
 		if (prior) return json(publicOrder(prior), 200);
 	}
-	const at = typeof body?.at === 'string' && CART_RE.test(body.at) ? body.at : null;
 	if (!at) return fail('Which coffee cart? Scan the QR code at the cart again.', 404);
 	const name = typeof body.name === 'string' ? body.name.replace(/\s+/g, ' ').trim().slice(0, LIMITS.name) : '';
 	if (!name) return fail('Please add your name.');
@@ -153,7 +153,7 @@ async function placeOrder(request, env) {
 			]);
 		} catch (err) {
 			// Two retries with the same key raced: the other one won.
-			const prior = key && (await env.DB.prepare('SELECT * FROM orders WHERE client_key = ?').bind(key).first());
+			const prior = key && (await env.DB.prepare('SELECT * FROM orders WHERE client_key = ? AND station = ?').bind(key, at).first());
 			if (prior) return json(publicOrder(prior), 200);
 			throw err;
 		}
