@@ -100,6 +100,11 @@ export default {
 		if (needsAccess) {
 			const who = await verifyAccess(request, env);
 			if (!who) return json({ error: 'forbidden' }, 403);
+			// The Access cookie is SameSite=None, so another site could make a signed-in operator's browser POST here
+			// (CSRF) and spend Azure money. Browsers always send Origin on POST, including sendBeacon.
+			if (request.method !== 'GET' && request.method !== 'HEAD' && request.headers.get('Origin') !== url.origin) {
+				return json({ error: 'bad origin' }, 403);
+			}
 
 			if (path === '/operator' || path === '/operator/') return asset(env, request, '/operator.html');
 

@@ -29,7 +29,7 @@ assert.ok((await fetch(`${base}/vendor/speech-sdk.min.js`)).ok);
 for (const f of ['/operator.js', '/view.js', '/overlay.js', '/viewer.mjs', '/captions.mjs', '/pipeline.mjs', '/lag.mjs', '/app.css', '/vendor/qrcode.mjs', '/brand/heartbeat-lockup-black.svg', '/fonts/InterTight-Bold.woff2']) assert.equal((await fetch(base + f)).status, 200, f);
 
 // guardrails: no LLM call for text that is not a sentence; sessions record usage and cost
-const post = (path, body) => fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+const post = (path, body) => fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', origin: base }, body: JSON.stringify(body) });
 assert.deepEqual(await (await post('/api/correct', { en: 'Mmm.' })).json(), { skipped: 'too short' });
 const session = crypto.randomUUID();
 const tok = await (await post('/api/token', { session, room: ch })).json();
