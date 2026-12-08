@@ -5,21 +5,28 @@ import { buildMessages, parseCorrection } from '../../src/correct.mjs';
 import vocab from '../../src/vocab.json' with { type: 'json' };
 import glossary from '../../src/glossary.json' with { type: 'json' };
 
-/** Fragments (under 4 words, or no closing punctuation) are held and joined onto the next line, as the console does. */
-export function mergeFragments(items, { minWords = 4, maxHold = 3 } = {}) {
+/**
+ * Fragments (under 4 words, or no closing punctuation) are held and joined onto the next line, as the console does:
+ * only if the next line arrives within holdMs of the last piece, and at most maxHolds times. Items carry `at` (ms).
+ */
+export function mergeFragments(items, { minWords = 4, maxHolds = 3, holdMs = 4000 } = {}) {
 	const units = [];
 	let held = [];
+	const flush = () => held.length && units.push({ heard: held.map((h) => h.heard).join(' '), from: held });
 	for (const it of items) {
+		if (held.length && it.at - held[held.length - 1].at > holdMs) {
+			flush(); // the hold timed out: the fragment went out on its own
+			held = [];
+		}
 		held.push(it);
-		const text = held.map((h) => h.heard).join(' ');
-		const words = text.trim().split(/\s+/).length;
-		const closed = /[.?!]["”’)]?$/.test(text.trim()) && !/\.\.\.$|…$/.test(text.trim());
-		if ((words >= minWords && closed) || held.length > maxHold) {
-			units.push({ heard: text, from: held });
+		const text = held.map((h) => h.heard).join(' ').trim();
+		const fragment = text.split(/\s+/).length < minWords || !/[.!?]["”’)]?$/.test(text) || /(\.\.\.|…)$/.test(text);
+		if (!fragment || held.length > maxHolds) {
+			flush();
 			held = [];
 		}
 	}
-	if (held.length) units.push({ heard: held.map((h) => h.heard).join(' '), from: held });
+	flush();
 	return units;
 }
 
