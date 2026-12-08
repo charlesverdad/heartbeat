@@ -19,7 +19,7 @@ let view = viewMenu(menuStore.get()); // what can be ordered right now
 navigator.storage?.persist?.().catch(() => {});
 window.addEventListener('storage', (e) => e.key?.startsWith('hbcoffee.orders') && store.reload());
 
-const wordmark = (sub = 'Heartbeat coffee') => `${CUP_MARK}<span><b>Hebrews</b><small>${sub}</small></span>`;
+const wordmark = (sub = 'Heartbeat coffee') => `${CUP_MARK}<span><b>Hebrews</b><small>${esc(sub)}</small></span>`;
 $('wordmark').innerHTML = wordmark();
 $('posterMark').innerHTML = wordmark('Heartbeat Church');
 $('helloMark').innerHTML = CUP_MARK;

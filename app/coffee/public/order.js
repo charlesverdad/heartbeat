@@ -41,6 +41,7 @@ let at = new URLSearchParams(location.search).get('at') || localStorage.getItem(
 let cartName = '';
 let menu = defaultMenu();
 let view = viewMenu(menu);
+let pickedNone = false;
 $('lockup').innerHTML = `${CUP_MARK}<span><b>Hebrews</b><small>Heartbeat coffee</small></span>`;
 $('name').value = localStorage.getItem(NAME_KEY) ?? '';
 
@@ -83,6 +84,13 @@ async function checkOpen() {
 		open = true; // offline: let them try, and say so if it fails
 	}
 	$('closed').hidden = open;
+	$('closed').innerHTML = pickedNone && !at
+		? 'More than one coffee cart is open. <button type="button" class="link" id="choose">Choose yours</button>'
+		: 'Phone orders are closed right now. You can still order at the coffee cart.';
+	$('choose')?.addEventListener('click', () => {
+		pickedNone = false;
+		checkOpen();
+	});
 	$('where').textContent = cartName ? `${cartName} coffee cart` : '';
 	$('where').hidden = !cartName;
 	updateSend();
@@ -93,7 +101,10 @@ async function findCart() {
 	const { locations } = await res.json();
 	const live = locations.filter((l) => l.open);
 	if (live.length === 1) at = live[0].id;
-	else if (live.length > 1) at = (await pickCart(live)) ?? '';
+	else if (live.length > 1 && !pickedNone) {
+		at = (await pickCart(live)) ?? '';
+		pickedNone = !at; // closed the picker: don't keep asking every half minute
+	}
 }
 function pickCart(list) {
 	return new Promise((resolve) => {
