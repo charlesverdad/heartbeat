@@ -327,9 +327,15 @@ function bindSettings() {
 	$('notes').oninput = (e) => ((settings.notes = e.target.value.slice(0, 500)), save());
 	$('zoom-url').onchange = (e) => {
 		settings.zoomUrl = e.target.value.trim();
+		e.target.value = settings.zoomUrl;
 		save();
 		zoomSent = 0;
-		$('zoom-note').textContent = settings.zoomUrl ? 'Captions will be sent to Zoom while captioning (and it will not pause for lack of phones).' : '';
+		const looksRight = /^https:\/\/[^/]*zoom(gov)?\.(us|com)\/closedcaption/.test(settings.zoomUrl);
+		$('zoom-note').textContent = !settings.zoomUrl
+			? ''
+			: looksRight
+				? 'Captions will be sent to Zoom while captioning (and it will not pause for lack of phones).'
+				: 'That is not a Zoom caption link. In Zoom: Captions → Set up manual captioner → Copy the API token, then paste it here. It starts with https://…zoom.us/closedcaption';
 		onViewers();
 	};
 	$('zoom-clear').onclick = () => {
@@ -683,6 +689,7 @@ function zoomSend(text) {
 			$('zoom-note').textContent = `Sent ${zoomSent} caption${zoomSent === 1 ? '' : 's'} to Zoom.`;
 		} catch (e) {
 			$('zoom-note').textContent = `The last caption did not reach Zoom: ${e.message}`;
+			console.warn('Zoom caption refused:', e.message, '| link starts', url.slice(0, 40), '| length', url.length);
 		}
 	});
 }
