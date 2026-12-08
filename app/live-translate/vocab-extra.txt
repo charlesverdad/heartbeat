@@ -1,0 +1,15 @@
+# Live-caption extras on top of youtube/zh_subs/asr_vocab.txt. One phrase per line.
+# Names and church words the recogniser should prefer. Max 500 phrases in total.
+Heartbeat
+Pastor Josh
+Wonki
+Jason Lim
+Kevin Shin
+EMP
+early morning prayer
+shepherd
+shepherds
+house church
+Holy Spirit
+Hallelujah
+Practicing the Way

@@ -1,0 +1,1082 @@
+// Operator console. Runs in Chrome on the FreeShow Mac mini (or any laptop on the desk).
+// Captures the speech feed, streams it to Azure Speech Translation directly from the browser with a
+// short-lived token from our Worker, optionally sends each settled sentence through the LLM
+// correction pass, and publishes captions to the room.
+import qrcode from '/vendor/qrcode.mjs';
+import { finalLagMs, percentile } from '/lag.mjs';
+import { duration, FinalQueue, splitLong, usd, worthCorrecting } from '/pipeline.mjs';
+
+const SDK = window.SpeechSDK;
+const $ = (id) => document.getElementById(id);
+const TOKEN_REFRESH_MS = 8 * 60 * 1000; // Azure tokens last 10 minutes
+const CORRECT_TIMEOUT_MS = 2500; // plus 30 ms a word; past this, Azure's own version goes on screen
+const REPORT_EVERY_MS = 5 * 60 * 1000;
+const LANG_NAMES = { vi: 'Vietnamese', fa: 'Farsi', 'zh-Hant': 'Traditional Chinese' };
+
+// ---------------------------------------------------------------- settings
+const DEFAULTS = {
+	room: '',
+	mic: '',
+	micLabel: '',
+	source: 'en-US',
+	targets: ['vi'],
+	correct: true,
+	strategy: 'Semantic',
+	silence: 500,
+	maxms: 20000,
+	stable: true,
+	always: false, // caption even with nobody watching (e.g. to keep a transcript)
+	maxhours: 3,
+	idlemin: 20,
+	extra: '',
+	passage: '',
+	zoomUrl: '', // a Zoom meeting's caption API link (per meeting; it expires)
+	notes: '', // tonight's context for the AI (e.g. who is being remembered), sent with each correction
+	agc: true, // Chrome's automatic gain: a quiet desk feed otherwise reaches Azure as silence (Sydney, 2026-12-08)
+	overlay: { lines: '2', size: '54', pos: 'bottom', bg: '0', en: false },
+};
+const stored = JSON.parse(localStorage.getItem('lt.settings') || '{}');
+delete stored.channel; // pre-rooms versions kept a random channel id
+const settings = { ...DEFAULTS, ...stored, overlay: { ...DEFAULTS.overlay, ...(stored.overlay || {}) } };
+const save = () => localStorage.setItem('lt.settings', JSON.stringify(settings));
+
+let config = { phrases: [], rooms: [], customSpeechEndpointId: '', user: '' };
+
+// ---------------------------------------------------------------- state
+let running = false;
+let hidden = false;
+let recognizer = null;
+let mediaStream = null; // the audio that is translated
+let displayStream = null; // when the input is another app or tab: the whole capture (its video keeps it alive)
+const SHARE = 'share'; // the "another app or tab" choice in the input list
+// Automatic gain is a setting (on by default); ?agc=1 / ?agc=0 in the address overrides it.
+const AGC_PARAM = new URLSearchParams(location.search).get('agc');
+const agcOn = () => (AGC_PARAM === '1' ? true : AGC_PARAM === '0' ? false : settings.agc);
+let audioCtx = null;
+let tokenTimer = null;
+let restartTimer = null;
+let guardTimer = null;
+let reportTimer = null;
+let recSession = 0;
+let runId = 0; // bumped by start() and stop(): an open that finishes after either is thrown away
+// Nobody watching (no phone, no FreeShow overlay): Azure is switched off until someone opens the captions.
+let viewers = null; // null until the room has told us
+let paused = false;
+let pausedAt = 0;
+let pausedMs = 0;
+let force = false; // "Caption anyway" for this run
+let pauseTimer = null;
+const FRAGMENT_HOLD_MS = 4000; // how long a fragment waits for the rest of its sentence
+const MAX_HOLDS = 3;
+const PAUSE_GRACE_MS = 45000; // a phone reloading or FreeShow switching overlays is not "nobody watching"
+let streamStartMs = 0;
+let runStartedAt = 0; // performance.now() at Start
+let lastSpeechAt = 0;
+let sessionId = '';
+let current = null; // the sentence being spoken now: { en, tr, offset }
+// Speech that began while captions were hidden stays private even if it ends, or its correction lands, after
+// "Show on screens": Azure offset (100 ns ticks from the stream start) before which nothing is published.
+let privateBefore = 0;
+const lags = [];
+let segCount = 0;
+let corrected = 0;
+let changed = 0;
+const transcript = [];
+const published = []; // last few published English sentences, context for the LLM
+const queue = new FinalQueue(publishFinal);
+
+// ---------------------------------------------------------------- publisher socket
+let ws = null;
+let wsBackoff = 500;
+let pingTimer = null;
+const pendingFinals = [];
+
+function setConn(text, cls) {
+	$('conn').textContent = text;
+	$('conn').className = `pill ${cls || ''}`;
+}
+
+function connectPublisher() {
+	if (!settings.room) return;
+	const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+	const sock = new WebSocket(`${proto}://${location.host}/ws/pub/${settings.room}`);
+	ws = sock;
+	setConn('connecting…');
+	sock.onopen = () => {
+		wsBackoff = 500;
+		setConn('connected', 'ok');
+		sendStatus();
+		while (pendingFinals.length && sock.readyState === 1) sock.send(pendingFinals.shift());
+		clearInterval(pingTimer);
+		pingTimer = setInterval(() => sock.readyState === 1 && sock.send('ping'), 25000);
+		alive();
+	};
+	// No pong for 60 s: the socket is half-open (e.g. the room restarted during a deploy). Reconnect.
+	let watchdog = null;
+	const alive = () => {
+		clearTimeout(watchdog);
+		watchdog = setTimeout(() => ws === sock && sock.close(), 60000);
+	};
+	sock.addEventListener('close', () => clearTimeout(watchdog));
+	sock.onclose = (ev) => {
+		clearInterval(pingTimer);
+		if (ws !== sock) return; // replaced on purpose (room change)
+		if (ev.code === 4000) {
+			setConn('another operator took over', 'bad');
+			if (running) stop('Another operator page is now captioning this room, so this one stopped.', 'replaced');
+			return; // do not fight over the room
+		}
+		setConn('reconnecting…', 'warn');
+		setTimeout(() => ws === sock && connectPublisher(), wsBackoff + Math.random() * 300);
+		wsBackoff = Math.min(wsBackoff * 2, 10000);
+	};
+	sock.onerror = () => {};
+	sock.onmessage = (ev) => {
+		alive(); // any message, including 'pong'
+		if (typeof ev.data !== 'string' || ev.data[0] !== '{') return;
+		let m;
+		try {
+			m = JSON.parse(ev.data);
+		} catch {
+			return;
+		}
+		if (m.t === 'viewers' && Number.isInteger(m.n)) {
+			viewers = m.n;
+			onViewers();
+		}
+	};
+}
+
+// ---------------------------------------------------------------- pause when nobody is watching
+// A Zoom caption link counts as an audience: Zoom viewers never open our pages.
+const wantsAudio = () => force || settings.always || !!settings.zoomUrl || viewers === null || viewers > 0;
+
+function onViewers() {
+	$('viewers').textContent = viewers === null ? '–' : String(viewers);
+	if (!running) return;
+	if (wantsAudio()) {
+		clearTimeout(pauseTimer);
+		pauseTimer = null;
+		if (paused) resume();
+	} else if (!paused && !pauseTimer) {
+		pauseTimer = setTimeout(() => {
+			pauseTimer = null;
+			if (running && !paused && !wantsAudio()) pause();
+		}, PAUSE_GRACE_MS);
+	}
+}
+
+async function pause() {
+	paused = true;
+	pausedAt = performance.now();
+	current = null;
+	showNow();
+	await closeRecognizer();
+	showPaused();
+	report(false, '', true); // the server gives back the rest of this session's speech reservation
+}
+
+async function resume() {
+	if (!paused) return;
+	paused = false;
+	pausedMs += performance.now() - pausedAt;
+	lastSpeechAt = performance.now(); // the idle guard counts from now
+	showPaused();
+	setState('Someone opened the captions: starting Azure again…');
+	try {
+		await openRecognizer();
+	} catch (e) {
+		if (e instanceof LimitError) return stop(e.message, 'daily limit');
+		setState(`Could not start Azure again (${e.message}). Retrying…`);
+		scheduleRestart();
+	}
+}
+
+function forceOn() {
+	force = true;
+	clearTimeout(pauseTimer);
+	pauseTimer = null;
+	if (paused) resume();
+	showPaused();
+}
+
+function showPaused() {
+	$('force').hidden = !(running && paused);
+	sendStatus();
+	if (running && paused) {
+		$('headline').textContent = `${roomName(settings.room)}: paused`;
+		setState('Nobody is watching (no phone or FreeShow overlay is open), so translation is paused and costs nothing. It starts again by itself when one opens.');
+	} else if (running) {
+		$('headline').textContent = `Captioning ${roomName(settings.room)}`;
+	}
+}
+
+function switchRoom(room) {
+	settings.room = room;
+	save();
+	const old = ws;
+	ws = null;
+	try {
+		old?.close();
+	} catch {}
+	pendingFinals.length = 0;
+	viewers = null; // the new room tells us its own count
+	connectPublisher();
+	renderLinks();
+}
+
+function publish(msg) {
+	const data = JSON.stringify(msg);
+	if (ws && ws.readyState === 1) ws.send(data);
+	else if (msg.t === 'final') {
+		pendingFinals.push(data);
+		if (pendingFinals.length > 50) pendingFinals.shift();
+	}
+}
+
+function sendStatus() {
+	publish({ t: 'status', live: running, hidden });
+	$('livepill').textContent = !running ? 'Not live' : paused ? 'Paused: nobody watching' : hidden ? 'Hidden from screens' : 'Live';
+	$('livepill').className = `pill ${running && !hidden && !paused ? 'live' : running ? 'warn' : ''}`;
+}
+
+// ---------------------------------------------------------------- links, overlay builder, QR
+function overlayUrl({ demo = false, preview = false } = {}) {
+	const o = settings.overlay;
+	const q = new URLSearchParams({ lang: settings.targets[0] || 'vi', lines: o.lines, size: o.size });
+	if (o.pos !== 'bottom') q.set('pos', o.pos);
+	if (o.bg === '1') q.set('bg', '1');
+	if (o.en) q.set('en', '1');
+	if (demo) q.set('demo', '1');
+	if (preview) q.set('preview', '1');
+	return `${location.origin}/o/${settings.room}?${q}`;
+}
+
+function renderLinks() {
+	if (!settings.room) return;
+	const phone = `${location.origin}/${settings.room}`;
+	$('phone-url').value = phone;
+	$('shortlink').textContent = phone.replace(/^https?:\/\//, '');
+	$('overlay-url').value = overlayUrl();
+	// The same options, as a FreeShow overlay file (Import → More options → Overlay).
+	const q = new URL(overlayUrl()).search;
+	$('fs-file').href = `/freeshow/${settings.room}.fsoverlay${q}`;
+	const qr = qrcode(0, 'M');
+	qr.addData(phone);
+	qr.make();
+	$('qr').innerHTML = qr.createSvgTag({ cellSize: 5, margin: 2, scalable: true });
+	$('now-tr').lang = settings.targets[0] || 'vi';
+	// The preview shows sample captions while nothing is live, so the look can be set up any time.
+	const src = overlayUrl({ demo: !running, preview: true });
+	if ($('preview-frame').dataset.src !== src) {
+		$('preview-frame').dataset.src = src;
+		$('preview-frame').src = src;
+	}
+}
+
+function fitPreview() {
+	const w = $('preview').clientWidth;
+	$('preview-frame').style.transform = `scale(${w / 1920})`;
+}
+
+function renderSettings() {
+	$('source').value = settings.source;
+	$('strategy').value = settings.strategy;
+	$('silence').value = settings.silence;
+	$('maxms').value = settings.maxms;
+	$('stable').checked = settings.stable;
+	$('always').checked = settings.always;
+	$('correct').checked = settings.correct;
+	$('maxhours').value = settings.maxhours;
+	$('idlemin').value = settings.idlemin;
+	$('extra').value = settings.extra;
+	$('passage').value = settings.passage;
+	$('notes').value = settings.notes;
+	$('zoom-url').value = settings.zoomUrl;
+	$('agc').checked = agcOn();
+	$('agc').disabled = AGC_PARAM !== null;
+	for (const cb of document.querySelectorAll('input[name=target]')) cb.checked = settings.targets.includes(cb.value);
+	const o = settings.overlay;
+	$('o-lines').value = o.lines;
+	$('o-size').value = o.size;
+	$('o-pos').value = o.pos;
+	$('o-bg').value = o.bg;
+	$('o-en').checked = o.en;
+}
+
+function clamp(v, lo, hi, def) {
+	return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def;
+}
+
+function bindSettings() {
+	const on = (id, fn) => ($(id).onchange = (e) => (fn(e.target), save()));
+	on('source', (t) => (settings.source = t.value));
+	on('strategy', (t) => (settings.strategy = t.value));
+	on('silence', (t) => (settings.silence = clamp(+t.value, 100, 5000, 500)));
+	on('maxms', (t) => (settings.maxms = clamp(+t.value, 20000, 70000, 20000)));
+	on('stable', (t) => (settings.stable = t.checked));
+	on('always', (t) => {
+		settings.always = t.checked;
+		onViewers();
+	});
+	on('correct', (t) => (settings.correct = t.checked));
+	on('maxhours', (t) => (settings.maxhours = clamp(+t.value, 0.5, 4, 3)));
+	on('idlemin', (t) => (settings.idlemin = clamp(+t.value, 5, 60, 20)));
+	$('extra').oninput = (e) => ((settings.extra = e.target.value.slice(0, 3000)), save());
+	$('passage').oninput = (e) => ((settings.passage = e.target.value.slice(0, 120)), save());
+	$('notes').oninput = (e) => ((settings.notes = e.target.value.slice(0, 500)), save());
+	$('zoom-url').onchange = (e) => {
+		settings.zoomUrl = e.target.value.trim();
+		save();
+		zoomSent = 0;
+		$('zoom-note').textContent = settings.zoomUrl ? 'Captions will be sent to Zoom while captioning (and it will not pause for lack of phones).' : '';
+		onViewers();
+	};
+	$('zoom-clear').onclick = () => {
+		settings.zoomUrl = '';
+		$('zoom-url').value = '';
+		save();
+		$('zoom-note').textContent = '';
+		onViewers();
+	};
+	on('agc', (t) => {
+		settings.agc = t.checked;
+		if (!running) openInput(); // the level bar shows the difference straight away
+	});
+	for (const [id, key] of [['o-lines', 'lines'], ['o-size', 'size'], ['o-pos', 'pos'], ['o-bg', 'bg']]) {
+		$(id).onchange = (e) => ((settings.overlay[key] = e.target.value), save(), renderLinks());
+	}
+	$('o-en').onchange = (e) => ((settings.overlay.en = e.target.checked), save(), renderLinks());
+	$('room').onchange = (e) => !running && switchRoom(e.target.value);
+	$('mic').onchange = async (e) => {
+		if (running) return;
+		settings.mic = e.target.value;
+		settings.micLabel = e.target.selectedOptions[0]?.textContent || '';
+		save();
+		$('mic-note').textContent = '';
+		await openInput();
+	};
+	$('mic-refresh').onclick = () => !running && listMics();
+	for (const cb of document.querySelectorAll('input[name=target]')) {
+		cb.onchange = () => {
+			let t = [...document.querySelectorAll('input[name=target]:checked')].map((c) => c.value);
+			if (t.length > 2) {
+				cb.checked = false;
+				t = t.filter((x) => x !== cb.value);
+			}
+			if (!t.length) {
+				cb.checked = true;
+				t = [cb.value];
+			}
+			settings.targets = t;
+			save();
+			renderLinks();
+		};
+	}
+	for (const b of document.querySelectorAll('[data-copy]')) {
+		b.onclick = async () => {
+			await navigator.clipboard.writeText($(b.dataset.copy).value);
+			const was = b.textContent;
+			b.textContent = 'Copied';
+			setTimeout(() => (b.textContent = was), 1500);
+		};
+	}
+	$('start').onclick = () => (running ? stop('Stopped.', 'operator') : start());
+	$('force').onclick = forceOn;
+	$('hide').onclick = () => {
+		hidden = !hidden;
+		if (!hidden && recognizer) privateBefore = (performance.now() - streamStartMs) * 10000;
+		$('hide').textContent = hidden ? 'Show on screens' : 'Hide from screens';
+		$('hide').classList.toggle('hiding', hidden);
+		sendStatus();
+	};
+	$('download').onclick = () => {
+		const text = transcript
+			.map((c) => (c.dropped ? `[${c.time}] (left out, unclear) heard: ${c.asr}\n` : `[${c.time}] ${c.en}${c.asr && c.asr !== c.en ? `\n  (heard: ${c.asr})` : ''}\n${Object.values(c.tr).join('\n')}\n`))
+			.join('\n');
+		const a = document.createElement('a');
+		a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+		a.download = `live-transcript-${settings.room}-${new Date().toISOString().slice(0, 16).replace(':', '')}.txt`;
+		a.click();
+	};
+	$('clear').onclick = () => publish({ t: 'clear' });
+	$('usage-refresh').onclick = () => loadUsage();
+}
+
+// ---------------------------------------------------------------- audio input
+async function listMics() {
+	try {
+		// Labels are only visible after permission has been granted once.
+		const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+		s.getTracks().forEach((t) => t.stop());
+	} catch {
+		$('mic-note').textContent = 'Allow microphone access in Chrome to choose an input.';
+		return;
+	}
+	const devices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput' && d.deviceId !== 'default' && d.deviceId !== 'communications');
+	$('mic').innerHTML = '';
+	for (const d of devices) {
+		const o = document.createElement('option');
+		o.value = d.deviceId;
+		o.textContent = d.label || `Input ${d.deviceId.slice(0, 6)}`;
+		$('mic').append(o);
+	}
+	const share = document.createElement('option');
+	share.value = SHARE;
+	share.textContent = 'Another app or tab (Zoom, YouTube…): share its audio';
+	$('mic').append(share);
+	if (settings.mic === SHARE) {
+		// Chrome only shows its share picker after a click: Start (or choosing it again) asks.
+		$('mic').value = SHARE;
+		$('mic-note').textContent = 'Start will ask which window or tab to listen to (tick its audio).';
+		return;
+	}
+	// Remember the input by id, and by name too: macOS can hand out a new id after a replug or reboot.
+	const match = devices.find((d) => d.deviceId === settings.mic) || (settings.micLabel && devices.find((d) => d.label === settings.micLabel));
+	if (match) {
+		$('mic').value = match.deviceId;
+		$('mic-note').textContent = '';
+	} else if (devices[0]) {
+		$('mic').value = devices[0].deviceId;
+		if (settings.micLabel) $('mic-note').textContent = `"${settings.micLabel}" is not connected. Using "${devices[0].label}" for now.`;
+	}
+	const chosen = devices.find((d) => d.deviceId === $('mic').value);
+	if (chosen && (match || !settings.micLabel)) {
+		settings.mic = chosen.deviceId;
+		settings.micLabel = chosen.label;
+		save();
+	}
+	if (!running) await openInput();
+}
+
+/** Open the chosen input with the browser's voice processing off, and show its level. */
+async function openInput() {
+	cleanupAudio();
+	const deviceId = $('mic').value;
+	if (!deviceId) return;
+	if (deviceId === SHARE) return openShare();
+	try {
+		mediaStream = await navigator.mediaDevices.getUserMedia({
+			audio: { deviceId: { exact: deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: agcOn(), channelCount: 1 },
+		});
+		startMeter(mediaStream);
+	} catch (e) {
+		$('mic-note').textContent = `Could not open that input: ${e.message || e}`;
+	}
+}
+
+/** Listen to another app or tab through Chrome's share picker (needs a click: the input choice or Start). */
+async function openShare() {
+	let s;
+	try {
+		s = await navigator.mediaDevices.getDisplayMedia({
+			video: true, // required by Chrome; never sent anywhere
+			audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: agcOn(), suppressLocalAudioPlayback: false },
+			systemAudio: 'include',
+			windowAudio: 'system',
+			selfBrowserSurface: 'exclude',
+			surfaceSwitching: 'include',
+		});
+	} catch (e) {
+		$('mic-note').textContent = e.name === 'NotAllowedError' ? 'Sharing was cancelled. Choose the input again, or press Start, to pick the Zoom window or tab.' : `Could not share: ${e.message || e}`;
+		return;
+	}
+	const audio = s.getAudioTracks();
+	if (!audio.length) {
+		s.getTracks().forEach((t) => t.stop());
+		$('mic-note').textContent = 'No sound was shared. Try again and turn on "Share audio" (or "Also share system audio") in Chrome\'s picker.';
+		return;
+	}
+	displayStream = s;
+	mediaStream = new MediaStream(audio);
+	const label = s.getVideoTracks()[0]?.label || audio[0].label || 'shared audio';
+	$('mic-note').textContent = `Listening to: ${label}. Chrome's "Stop sharing" bar ends it.`;
+	audio[0].addEventListener('ended', () => {
+		displayStream = null;
+		$('mic-note').textContent = 'Sharing stopped. Press Start (or choose the input again) to pick it again.';
+		if (running) stop('Sharing stopped, so captions stopped.', 'share ended');
+	});
+	startMeter(mediaStream);
+}
+
+function startMeter(stream) {
+	audioCtx = new AudioContext();
+	const src = audioCtx.createMediaStreamSource(stream);
+	const an = audioCtx.createAnalyser();
+	an.fftSize = 1024;
+	src.connect(an);
+	const buf = new Float32Array(an.fftSize);
+	const tick = () => {
+		if (!audioCtx) return;
+		an.getFloatTimeDomainData(buf);
+		let sum = 0;
+		for (const v of buf) sum += v * v;
+		const db = 20 * Math.log10(Math.sqrt(sum / buf.length) + 1e-9);
+		$('level').style.width = `${Math.max(0, Math.min(100, ((db + 60) / 60) * 100))}%`;
+		$('level').className = db > -3 ? 'clip' : db < -50 ? 'quiet' : '';
+		requestAnimationFrame(tick);
+	};
+	tick();
+}
+
+function cleanupAudio() {
+	mediaStream?.getTracks().forEach((t) => t.stop());
+	mediaStream = null;
+	displayStream?.getTracks().forEach((t) => t.stop());
+	displayStream = null;
+	audioCtx?.close();
+	audioCtx = null;
+	$('level').style.width = '0';
+}
+
+// ---------------------------------------------------------------- Azure Speech
+class LimitError extends Error {}
+
+async function fetchToken() {
+	const res = await fetch('/api/token', {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ session: sessionId, room: settings.room }),
+	});
+	const body = await res.json().catch(() => ({}));
+	if (res.status === 429) throw new LimitError(body.error || 'Daily limit reached.');
+	if (!res.ok) throw new Error(body.error || `token ${res.status}`);
+	return body;
+}
+
+function trOf(result) {
+	const tr = {};
+	for (const lang of settings.targets) {
+		const s = result.translations?.get(lang, '');
+		if (s) tr[lang] = s;
+	}
+	return tr;
+}
+
+async function openRecognizer() {
+	const run = runId;
+	const stale = () => !running || paused || run !== runId;
+	if (stale()) return;
+	const { token, region } = await fetchToken();
+	if (stale()) return; // stopped or paused while the token was on its way
+	await closeRecognizer(); // never two at once (this also retires the old one's events)
+	if (stale()) return;
+	const cfg = SDK.SpeechTranslationConfig.fromAuthorizationToken(token, region);
+	cfg.speechRecognitionLanguage = settings.source;
+	for (const lang of settings.targets) cfg.addTargetLanguage(lang);
+	if (config.customSpeechEndpointId) cfg.endpointId = config.customSpeechEndpointId;
+	if (settings.strategy !== 'Default') cfg.setProperty(SDK.PropertyId.Speech_SegmentationStrategy, settings.strategy);
+	if (settings.strategy === 'Time') {
+		cfg.setProperty(SDK.PropertyId.Speech_SegmentationSilenceTimeoutMs, String(settings.silence));
+		cfg.setProperty(SDK.PropertyId.Speech_SegmentationMaximumTimeMs, String(settings.maxms));
+	}
+	// Sermons say "hell" and "damn" in their theological sense: never mask words.
+	cfg.setProfanity(SDK.ProfanityOption.Raw);
+	if (settings.stable) cfg.setProperty(SDK.PropertyId.SpeechServiceResponse_TranslationRequestStablePartialResult, 'true');
+
+	// Each recognizer gets its own clone: closing one may stop its tracks, and a restart must not lose the desk feed.
+	const stream = mediaStream.clone();
+	const audio = SDK.AudioConfig.fromStreamInput(stream);
+	const rec = new SDK.TranslationRecognizer(cfg, audio);
+	const phrases = [...config.phrases, ...settings.extra.split('\n').map((s) => s.trim()).filter(Boolean)].slice(0, 500);
+	if (phrases.length) SDK.PhraseListGrammar.fromRecognizer(rec).addPhrases(phrases);
+
+	recSession += 1;
+	const mine = recSession;
+	rec.sessionStarted = () => {
+		streamStartMs = performance.now();
+		privateBefore = 0; // offsets restart with each recognizer (while hidden, everything is private anyway)
+		setState(`Listening: ${settings.source} → ${settings.targets.map((t) => LANG_NAMES[t]).join(', ')}${settings.correct ? ', with AI correction' : ''}.`);
+	};
+	rec.recognizing = (_s, e) => {
+		if (!running || mine !== recSession) return;
+		lastSpeechAt = performance.now();
+		current = { en: e.result.text, tr: trOf(e.result), offset: e.result.offset };
+		showNow();
+		publishInterim(`${mine}.${e.result.offset}`);
+	};
+	rec.recognized = (_s, e) => {
+		if (!running || mine !== recSession) return;
+		if (e.result.reason !== SDK.ResultReason.TranslatedSpeech || !e.result.text) return;
+		lastSpeechAt = performance.now();
+		current = null;
+		let seg = `${mine}.${e.result.offset}`;
+		let en = e.result.text;
+		let tr = trOf(e.result);
+		let priv = hidden || e.result.offset < privateBefore;
+		let held = 0;
+		// A fragment held back from the last result ("Who", "Yes, vodka.") goes in front of this one, so the AI
+		// sees the whole thought instead of guessing at a scrap.
+		const last = queue.items.at(-1);
+		if (last?.holdTimer && last.session === mine) {
+			clearTimeout(last.holdTimer);
+			queue.items.pop();
+			seg = last.seg;
+			en = `${last.en} ${en}`;
+			tr = joinTr(last.tr, tr);
+			priv = priv || last.private;
+			held = last.held;
+		}
+		const item = queue.add(seg, en, tr);
+		item.session = mine;
+		item.held = held;
+		item.private = priv;
+		item.lagFrom = { offset: e.result.offset, duration: e.result.duration, streamStartMs };
+		if (!item.private && isFragment(item.en) && item.held < MAX_HOLDS) {
+			// Stays on screen as live text meanwhile; released alone if nothing follows soon.
+			item.held += 1;
+			item.holdTimer = setTimeout(() => releaseItem(item), FRAGMENT_HOLD_MS);
+		} else releaseItem(item);
+		showNow();
+		if (queue.size) publishInterim(seg);
+	};
+	rec.canceled = (_s, e) => {
+		if (mine !== recSession) return;
+		if (e.reason === SDK.CancellationReason.Error) {
+			setState(`Azure error: ${e.errorDetails || e.errorCode}. Retrying…`);
+			scheduleRestart();
+		}
+	};
+	rec.sessionStopped = () => {
+		if (running && mine === recSession) scheduleRestart();
+	};
+	rec._ltStream = stream;
+	recognizer = rec;
+	await new Promise((ok, fail) => rec.startContinuousRecognitionAsync(ok, fail));
+	if (stale()) return closeRecognizer();
+
+	clearInterval(tokenTimer);
+	tokenTimer = setInterval(async () => {
+		try {
+			const t = await fetchToken();
+			if (recognizer) recognizer.authorizationToken = t.token;
+		} catch (e) {
+			if (e instanceof LimitError) stop(e.message, 'daily limit');
+			else setState(`Could not refresh the Azure token (${e.message}). Will retry.`);
+		}
+	}, TOKEN_REFRESH_MS);
+}
+
+// ---------------------------------------------------------------- Zoom captions
+// Zoom's third-party caption API: each caption is POSTed (through the Worker: Zoom sends no CORS headers) to the
+// meeting's caption link with an increasing seq. Sent one at a time, in order.
+const ZOOM_LANG = { vi: 'vi-VN', fa: 'fa-IR', 'zh-Hant': 'zh-TW', en: 'en-US' };
+let zoomChain = Promise.resolve();
+let zoomSent = 0;
+function zoomSend(text) {
+	const url = settings.zoomUrl;
+	if (!url || !text) return;
+	zoomChain = zoomChain.then(async () => {
+		const key = `lt.zoomSeq.${url.slice(-24)}`; // seq must keep rising for this meeting, across reloads
+		const seq = (+localStorage.getItem(key) || 0) + 1;
+		localStorage.setItem(key, String(seq));
+		try {
+			const res = await fetch('/api/zoom', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ url, seq, lang: ZOOM_LANG[settings.targets[0]] || 'en-US', text }),
+			});
+			const b = await res.json().catch(() => ({}));
+			if (!res.ok) throw new Error(b.error || `HTTP ${res.status}`);
+			zoomSent += 1;
+			$('zoom-note').textContent = `Sent ${zoomSent} caption${zoomSent === 1 ? '' : 's'} to Zoom.`;
+		} catch (e) {
+			$('zoom-note').textContent = `Zoom did not take the last caption (${e.message}). Check the link is from this meeting and captions are allowed.`;
+		}
+	});
+}
+
+/** The operator's names and words, one per line. */
+function extraNames() {
+	return settings.extra.split('\n').map((s) => s.trim()).filter(Boolean).slice(0, 60);
+}
+
+/** Short or unfinished: under 4 words, or no closing punctuation. Held for the next result. */
+function isFragment(en) {
+	const t = en.trim();
+	return t.split(/\s+/).length < 4 || !/[.!?]["”’)]?$/.test(t) || /(\.\.\.|…)$/.test(t);
+}
+
+function joinTr(a, b) {
+	const out = { ...a };
+	for (const [l, s] of Object.entries(b)) out[l] = out[l] ? `${out[l]} ${s}` : s;
+	return out;
+}
+
+/** Send a settled item on: to the AI, or straight to the screens. */
+function releaseItem(item) {
+	clearTimeout(item.holdTimer);
+	item.holdTimer = null;
+	if (!queue.items.includes(item)) return; // stopped meanwhile
+	// No LLM call for hidden captions or for "Mmm"-sized fragments: nothing worth correcting.
+	if (settings.correct && !item.private && worthCorrecting(item.en)) correctItem(item);
+	else {
+		queue.settle(item, null);
+		if (!item.private) logShort(item);
+	}
+	showNow();
+}
+
+/** Lines not corrected (too short, or correction off) are still logged on the server (raw Azure), so a review sees everything shown. */
+function logShort(item) {
+	fetch('/api/correct', {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ session: sessionId, room: settings.room, seg: item.seg, en: item.en, tr: item.tr, logOnly: true }),
+	}).catch(() => {});
+}
+
+async function correctItem(item) {
+	const run = runId;
+	try {
+		const res = await fetch('/api/correct', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				session: sessionId,
+				room: settings.room,
+				seg: item.seg,
+				en: item.en,
+				tr: item.tr, // Azure's own translation, logged on the server for accuracy review
+				prev: FinalQueue.context(published, queue.items, item),
+				targets: settings.targets,
+				passage: settings.passage,
+				notes: settings.notes,
+				names: extraNames(),
+			}),
+			signal: AbortSignal.timeout(CORRECT_TIMEOUT_MS + 30 * item.en.split(/\s+/).length),
+		});
+		const body = await res.json();
+		if (body.drop === true && run === runId) {
+			corrected += 1;
+			changed += 1;
+			$('fixed').textContent = `${changed}/${corrected}`;
+			return queue.settle(item, { drop: true, en: '', tr: {}, asr: item.en });
+		}
+		if (body.en) {
+			corrected += 1;
+			if (body.en !== item.en) changed += 1;
+			$('fixed').textContent = `${changed}/${corrected}`;
+			if (run !== runId) return; // stopped (maybe restarted elsewhere) while this was out
+			return queue.settle(item, { en: body.en, tr: { ...item.tr, ...body.tr }, asr: item.en, parts: body.parts });
+		}
+	} catch {
+		// Too slow or failed: Azure's version goes on screen.
+	}
+	if (run === runId) queue.settle(item, null);
+}
+
+/** Called by the queue, in spoken order, when a sentence is ready. */
+function publishFinal(item) {
+	if (!running) return;
+	const out = item.out;
+	if (out.drop) {
+		// The AI could not make sense of it (music, crowd, noise): kept in the transcript, never shown.
+		addLog('', {}, out.asr, true);
+		if (!hidden) publish({ t: 'interim', seg: `${item.seg}x`.replace(/[^\w.-]/g, '').slice(0, 64), ...queue.compose(current, settings.targets) });
+		showNow();
+		return;
+	}
+	const f = item.lagFrom;
+	const lagMs = finalLagMs(performance.now(), f.streamStartMs, f.offset, f.duration);
+	lags.push(lagMs);
+	if (lags.length > 100) lags.shift();
+	segCount += 1;
+	$('lag50').textContent = `${(percentile(lags, 50) / 1000).toFixed(1)} s`;
+	$('segs').textContent = segCount;
+	published.push(out.en);
+	if (published.length > 5) published.shift();
+	addLog(out.en, out.tr, out.asr);
+	// Screens get caption-sized parts: the LLM's, or Azure's text split at sentence ends.
+	const parts = out.parts?.length ? out.parts : splitLong(out.en, out.tr);
+	if (!hidden && !item.private) {
+		parts.forEach((p, i) => publish({ t: 'final', seg: parts.length > 1 ? `${item.seg}.${i}` : item.seg, en: p.en, tr: { ...out.tr, ...p.tr }, lagMs }));
+		for (const p of parts) zoomSend({ ...out.tr, ...p.tr }[settings.targets[0]] || p.en);
+	}
+	if (queue.size || current) publishInterim(`${item.seg}i`);
+	showNow();
+}
+
+function publishInterim(seg) {
+	if (hidden) return;
+	// A private sentence is still being spoken or corrected: say nothing until it has gone by.
+	if ((current && current.offset < privateBefore) || queue.items.some((i) => i.private)) return;
+	const c = queue.compose(current, settings.targets);
+	if (c.en) publish({ t: 'interim', seg: seg.replace(/[^\w.-]/g, '').slice(0, 64), en: c.en, tr: c.tr });
+}
+
+function showNow() {
+	const c = queue.compose(current, settings.targets);
+	$('now-en').textContent = c.en;
+	$('now-tr').textContent = Object.values(c.tr)[0] || '';
+}
+
+async function closeRecognizer() {
+	clearInterval(tokenTimer);
+	recSession += 1; // its sessionStopped/canceled events must not schedule a restart
+	const rec = recognizer;
+	recognizer = null;
+	if (!rec) return;
+	await new Promise((ok) => rec.stopContinuousRecognitionAsync(ok, ok));
+	rec.close();
+	rec._ltStream?.getTracks().forEach((t) => t.stop());
+}
+
+function scheduleRestart() {
+	if (!running || paused || restartTimer) return;
+	restartTimer = setTimeout(async () => {
+		restartTimer = null;
+		if (!running || paused) return;
+		try {
+			await closeRecognizer();
+			await openRecognizer();
+		} catch (e) {
+			if (e instanceof LimitError) return stop(e.message, 'daily limit');
+			setState(`Reconnect failed (${e.message}). Retrying…`);
+			scheduleRestart();
+		}
+	}, 2000);
+}
+
+// ---------------------------------------------------------------- transcript
+function addLog(en, tr, asr, dropped = false) {
+	const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+	transcript.push({ time, en, tr, asr, dropped });
+	$('log').querySelector('.log-empty')?.remove();
+	const li = document.createElement('li');
+	const t = document.createElement('time');
+	t.textContent = time;
+	li.append(t);
+	for (const [lang, s] of Object.entries(tr)) {
+		const p = document.createElement('p');
+		p.className = 'tr';
+		p.lang = lang;
+		p.dir = 'auto';
+		p.textContent = s;
+		li.append(p);
+	}
+	const p1 = document.createElement('p');
+	p1.className = 'en';
+	p1.textContent = dropped ? `Left out (unclear audio): ${asr}` : en;
+	if (dropped) li.className = 'dropped';
+	if (asr && asr !== en) p1.title = `Heard: ${asr}`;
+	li.append(p1);
+	$('log').prepend(li);
+	while ($('log').children.length > 300) $('log').lastChild.remove();
+}
+
+// ---------------------------------------------------------------- run / stop / guardrails
+function setState(s) {
+	$('state').textContent = s;
+}
+
+function audioSec() {
+	if (!running) return 0;
+	const now = performance.now();
+	return (now - runStartedAt - pausedMs - (paused ? now - pausedAt : 0)) / 1000;
+}
+
+function sessionReport(ended, stopReason, paused = false) {
+	return JSON.stringify({ session: sessionId, room: settings.room, audioSec: audioSec(), segments: segCount, ended, stopReason, paused });
+}
+
+async function report(ended = false, stopReason = '', paused = false) {
+	if (!sessionId) return null;
+	try {
+		const res = await fetch('/api/session', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: sessionReport(ended, stopReason, paused), keepalive: true });
+		return res.ok ? res.json() : null;
+	} catch {
+		return null;
+	}
+}
+
+/** Guardrails: stop by itself when a session runs too long or nobody has spoken for a while. */
+function checkGuards() {
+	if (!running) return;
+	const now = performance.now();
+	if (paused) return; // nothing is being spent; a viewer opening the captions wakes it
+	if (now - runStartedAt - pausedMs > settings.maxhours * 3600e3) {
+		stop(`Stopped by itself after ${settings.maxhours} hours (a microphone left on?). Press Start if the service is still going.`, 'time limit');
+	} else if (now - lastSpeechAt > settings.idlemin * 60e3) {
+		stop(`Stopped by itself: no speech for ${settings.idlemin} minutes. Press Start when someone is speaking.`, 'no speech');
+	}
+}
+
+async function start() {
+	if (!SDK) return setState('The Azure Speech SDK did not load.');
+	if (!settings.room) return setState('Choose a room first.');
+	$('start').disabled = true;
+	setState('Starting…');
+	try {
+		// The desk feed is already mixed: openInput() switches off the browser's voice-call processing.
+		if (!mediaStream || mediaStream.getAudioTracks().every((t) => t.readyState !== 'live')) await openInput();
+		if (!mediaStream) throw new Error('no audio input');
+		sessionId = crypto.randomUUID();
+		runId += 1;
+		running = true;
+		force = false;
+		paused = false;
+		pausedMs = 0;
+		runStartedAt = lastSpeechAt = performance.now();
+		segCount = corrected = changed = 0;
+		lags.length = 0;
+		$('segs').textContent = '0';
+		$('fixed').textContent = settings.correct ? '0/0' : 'off';
+		$('lag50').textContent = '–';
+		$('summary').innerHTML = '';
+		$('mic').disabled = $('room').disabled = true;
+		// Nobody watching yet: wait for the first phone or overlay instead of paying for an empty room.
+		if (wantsAudio()) await openRecognizer();
+		else {
+			paused = true;
+			pausedAt = performance.now();
+		}
+		$('start').textContent = 'Stop captions';
+		$('start').classList.replace('primary', 'stop');
+		$('hide').disabled = false;
+		$('headline').textContent = `Captioning ${roomName(settings.room)}`;
+		guardTimer = setInterval(checkGuards, 30000);
+		reportTimer = setInterval(() => report(), REPORT_EVERY_MS);
+		sendStatus();
+		renderLinks();
+		showPaused();
+	} catch (e) {
+		running = false;
+		paused = false;
+		await closeRecognizer();
+		$('mic').disabled = $('room').disabled = false;
+		setState(e instanceof LimitError ? e.message : `Could not start: ${e.message || e}`);
+	} finally {
+		$('start').disabled = false;
+	}
+}
+
+async function stop(message, reason) {
+	if (!running) return;
+	const summary = report(true, reason); // before `running` flips: audio time is measured from it
+	running = false;
+	runId += 1;
+	queue.items.length = 0; // sentences still waiting for a correction belong to this run only
+	paused = false;
+	clearTimeout(pauseTimer);
+	pauseTimer = null;
+	$('force').hidden = true;
+	clearTimeout(restartTimer);
+	clearInterval(guardTimer);
+	clearInterval(reportTimer);
+	restartTimer = null;
+	current = null;
+	await closeRecognizer();
+	cleanupAudio();
+	$('start').textContent = 'Start captions';
+	$('start').classList.replace('stop', 'primary');
+	$('hide').disabled = true;
+	hidden = false;
+	$('hide').textContent = 'Hide from screens';
+	$('hide').classList.remove('hiding');
+	$('mic').disabled = $('room').disabled = false;
+	$('headline').textContent = 'Ready when you are';
+	setState(message);
+	showNow();
+	sendStatus();
+	renderLinks();
+	await openInput(); // keep the level meter alive while stopped
+	renderSummary(await summary);
+	loadUsage();
+}
+
+// ---------------------------------------------------------------- usage
+function roomName(r) {
+	return r.replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function renderSummary(s) {
+	if (!s) return;
+	$('summary').innerHTML = '';
+	const dl = document.createElement('dl');
+	dl.className = 'stats';
+	const rows = [
+		['Captioned', duration(s.audioSec)],
+		['Cost', usd(s.totalUsd)],
+		['Sentences', String(s.segments)],
+		['AI calls', String(s.llmCalls)],
+		['AI tokens', `${((s.promptTokens + s.completionTokens) / 1000).toFixed(1)}k`],
+		['Speech / AI', `${usd(s.speechUsd)} / ${usd(s.llmUsd)}`],
+	];
+	for (const [k, v] of rows) {
+		const d = document.createElement('div');
+		const dt = document.createElement('dt');
+		const dd = document.createElement('dd');
+		dt.textContent = k;
+		dd.textContent = v;
+		d.append(dt, dd);
+		dl.append(d);
+	}
+	const h = document.createElement('p');
+	h.className = 'hint';
+	h.textContent = 'Last session';
+	$('summary').append(h, dl);
+}
+
+async function loadUsage() {
+	try {
+		const res = await fetch('/api/usage');
+		if (!res.ok) return;
+		const { today, sessions } = await res.json();
+		$('today').textContent = `Today: ${today.speechMinutes} of ${today.speechCapMinutes} min of translation, ${today.llmCalls} of ${today.llmCapCalls} AI corrections. Costs are Azure list prices in USD.`;
+		const t = $('sessions');
+		t.innerHTML = '<thead><tr><th>When</th><th>Room</th><th>Length</th><th>AI</th><th>Cost</th></tr></thead>';
+		const tb = document.createElement('tbody');
+		for (const s of sessions.slice(0, 12)) {
+			const tr = document.createElement('tr');
+			const when = new Date(s.started).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+			for (const v of [when, roomName(s.room || '–'), duration(s.audioSec), String(s.llmCalls), usd(s.totalUsd)]) {
+				const td = document.createElement('td');
+				td.textContent = v;
+				tr.append(td);
+			}
+			if (s.stopReason && s.stopReason !== 'operator') tr.title = `Stopped: ${s.stopReason}`;
+			tb.append(tr);
+		}
+		t.append(tb);
+	} catch {}
+}
+
+// ---------------------------------------------------------------- boot
+(async () => {
+	renderSettings();
+	bindSettings();
+	try {
+		const res = await fetch('/api/config');
+		if (res.ok) {
+			config = await res.json();
+			$('who').textContent = config.user;
+		}
+	} catch {}
+	const rooms = config.rooms?.length ? config.rooms : ['test'];
+	for (const r of rooms) {
+		const o = document.createElement('option');
+		o.value = r;
+		o.textContent = roomName(r);
+		$('room').append(o);
+	}
+	if (!rooms.includes(settings.room)) settings.room = rooms[0];
+	$('room').value = settings.room;
+	save();
+	renderLinks();
+	fitPreview();
+	new ResizeObserver(fitPreview).observe($('preview'));
+	connectPublisher();
+	loadUsage();
+	await listMics();
+	// Chrome may start an AudioContext suspended until the first click; the meter must not look dead.
+	document.addEventListener('pointerdown', () => audioCtx?.state === 'suspended' && audioCtx.resume());
+	navigator.mediaDevices.addEventListener?.('devicechange', () => !running && listMics());
+	window.addEventListener('beforeunload', (e) => {
+		if (running) e.preventDefault();
+	});
+	// Closing the tab mid-service still records the session's usage.
+	window.addEventListener('pagehide', () => {
+		if (running) navigator.sendBeacon('/api/session', new Blob([sessionReport(true, 'page closed')], { type: 'application/json' }));
+	});
+})();

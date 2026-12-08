@@ -1,0 +1,15 @@
+{
+	"name": "heartbeat-live-translate",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"build": "node build.mjs",
+		"dev": "./dev.sh",
+		"test": "node --test test/*.test.mjs"
+	},
+	"devDependencies": {
+		"microsoft-cognitiveservices-speech-sdk": "1.53.0",
+		"qrcode-generator": "2.0.4",
+		"wrangler": "4.171.1"
+	}
+}

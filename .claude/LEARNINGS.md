@@ -827,6 +827,27 @@ Decided by Opus 5.5, for Charles's request to "only correct a few" lines:
 - **The review link fails on a phone running Tailscale when macOS "Block all incoming connections" is on.** The public funnel still works, because Funnel traffic arrives over tailscaled's outbound tunnel. Direct tailnet (100.x) connections are refused, though, and a phone with Tailscale on resolves the ts.net name to 100.x. Fix: switch Tailscale off on the phone, or untick block-all (System Settings › Network › Firewall › Options). Test the funnel with `curl --resolve host:443:<ip from dig @1.1.1.1>`, never through the 100.x name.
 - **`nix-shell` can hang indefinitely**, e.g. when another session holds the nix daemon. Workaround: venv python plus `ffmpeg-full` straight from `/nix/store/*-ffmpeg-full-*/bin` (it has libass).
 
+## Live translation (app/live-translate), 2026-12-08
+
+- **Port 8790 is Claude's hook server.** Never run dev servers there. Kill only `lsof -sTCP:LISTEN` pids. `dev.sh` uses 8794.
+- **The rtk hook rewrites `curl`/`grep` and can report "FAILED".** Use `rtk proxy <cmd>` or a `node -e "fetch(...)"` one-liner. sed here is GNU (nix), so don't pass BSD's `sed -i ''`.
+- **`bin/tf` runs only from inside the tf dir** (`../../bin/tf -f prod plan`). Its argparse swallows `-force` (it reads it as `-f orce`). For a stale state lock from your own interrupted plan, run `tofu force-unlock -force <ID>` directly.
+- **No `.dev.vars`.** `dev.sh` puts `tofu output` values into `env -i … CLOUDFLARE_INCLUDE_PROCESS_ENV=true wrangler dev`; `env -i` because that flag exposes the whole environment. The Cloudflare token is in the keychain (`heartbeat-cloudflare-api-token`), not in the worktree's direnv.
+- **`public/` is served from `dist/`.** Run `node build.mjs` after every page edit, or the browser keeps the old page. The build only rewrites `src/vocab.json` when it changed (a rewrite restarts `wrangler dev` and drops every socket).
+- **Fake microphone:** Chrome/Electron `--use-fake-device-for-media-stream --use-file-for-fake-audio-capture=x.wav --disable-features=AudioServiceOutOfProcess,AudioServiceSandbox` (macOS). FreeShow takes the same switches, plus `FS_MOCK_STORE_PATH` for a throwaway store.
+- **FreeShow over CDP:** target indices shift; check `innerWidth` (main ≈1915, output 480). The output window can't be screenshotted. Opening FreeShow's media "All" view shows ~/Pictures; don't. `window.api.send('MAIN',{channel:'IMPORT_FILES',data:{id:'freeshow_overlay',paths:[…]}})` tests an import without the native file dialog.
+- **`.fsoverlay` is plain JSON** `{ "overlay": { id, name, color, category, items:[{type:'web', style, web:{src, noNavigation, zoom}}] } }`.
+- **Azure Speech:** Semantic and Default segmentation still produce 40 s / 100+ word segments, so split them (LLM `parts`, or at sentence ends). Use `ProfanityOption.Raw`, or "hell" is masked. `closeRecognizer()` must retire the old recognizer's events (bump the session counter) *before* the new one captures its id, or every result is ignored.
+- **A browser page parked in the back/forward cache keeps its WebSocket open.** Viewer pages close on `pagehide` so viewer counts are honest.
+- **Speech caps:** reserve a token's span per session up front and refund the unused part. Gap-between-tokens accounting undercounts short or concurrent sessions and leaks across midnight (found by both Codex and GLM).
+
+### Live translation: first live night (2026-12-08)
+- A quiet desk aux fails silently: the level bar moves, Azure returns no words and no error. Chrome AGC fixes it, so it is on by default.
+- The room DO keeps only 40 cues. To review a night, use GET /api/lines (Access) plus the console's download; start `record-room`-style capture early.
+- `test/bench/replay.mjs` replays a night's logged lines through prompt × model variants; it found gpt-4.1-mini "fixes" nonsense by inventing plausible words ("Star Wars" → "the cross"). Require sound-alike fixes.
+- A "drop" answer must be guarded in code (≤15 words): merged fragments put real speech in the same unit, and the model dropped a whole prayer once.
+- The repo is public: names of congregants (memorials, prayer requests) go in the console's notes / extra words, never in code, prompts, tests or commit messages.
+
 ## Hebrews coffee app (app/coffee, 2026-12-06)
 - **Pages + Functions + D1 for a small tool:** `functions/` next to `dist/` plus a `wrangler.jsonc` with `pages_build_output_dir` gives `/api` on the same Pages project; `env.preview` in that file binds a separate D1 for branch previews. D1s and the domain live in `terraform/coffee`; `pages secret put --env production|preview` for secrets. The cloudflare v5 provider shows perpetual in-place drift on `cloudflare_d1_database` (file_size, num_tables, version): harmless.
 - **Secrets straight from the keychain:** generate into the keychain (`security add-generic-password -w "$(python3 -c ...)"`) and pipe `security find-generic-password -w` into `wrangler pages secret put`; nothing on disk or in context (`app/coffee/set-pin.sh`).

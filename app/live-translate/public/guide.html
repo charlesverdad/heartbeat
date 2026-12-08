@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8" />
+	<meta name="viewport" content="width=device-width, initial-scale=1" />
+	<title>Live translation with FreeShow · Heartbeat</title>
+	<link rel="icon" href="/brand/favicon.svg" type="image/svg+xml" />
+	<link rel="stylesheet" href="/app.css" />
+</head>
+<body class="guide">
+	<header class="topbar">
+		<img class="logo" src="/brand/heartbeat-lockup-black.svg" alt="Heartbeat" />
+		<span class="app">Live translation</span>
+		<span class="spacer"></span>
+		<nav><a href="/operator">Operator console →</a></nav>
+	</header>
+
+	<article class="doc">
+		<h1>Captions on the screens, in Vietnamese</h1>
+		<p class="lede">The sermon is heard through the desk feed, translated by Azure within about a second, corrected by AI, and shown two ways: on the FreeShow screens, and on people's phones. Set FreeShow up once. After that, Sunday is one button.</p>
+
+		<div class="callout">
+			<p><strong>Each room has fixed links.</strong> The FreeShow overlay link and the phone QR code are the same every week. Set them up once and leave them.</p>
+			<div class="roomlinks" id="roomlinks"></div>
+		</div>
+
+		<h2>Set up FreeShow (once)</h2>
+		<ol class="steps">
+			<li>
+				<strong>Download your room's overlay file</strong>
+				Use the <em>Download FreeShow overlay</em> button for your room above, or the same button in the <a href="/operator">operator console</a>, which also lets you pick lines, text size and position first (the preview shows sample captions). The file is a ready-made overlay holding the right link.
+			</li>
+			<li>
+				<strong>Import it into FreeShow</strong>
+				In FreeShow press <span class="kbd">Ctrl</span>+<span class="kbd">I</span> (or <em>Import</em> in the Shows drawer), choose <span class="kbd">More options</span>, then <span class="kbd">Overlay</span>, and pick the downloaded <code>.fsoverlay</code> file. “Live translation (vi) · <em>your room</em>” appears under the <span class="kbd">Overlays</span> tab.
+				<figure class="shot"><img src="/guide/freeshow-import.webp" alt="FreeShow's Import window with Show, Project and More options" loading="lazy" /><figcaption>Import → <em>More options</em>…</figcaption></figure>
+				<figure class="shot"><img src="/guide/freeshow-import-overlay.webp" alt="FreeShow's Import, More options: Template, Overlay, Action, Stage layout, Theme" loading="lazy" /><figcaption>…→ <em>Overlay</em>, then pick the file.</figcaption></figure>
+			</li>
+			<li>
+				<strong>Choose which screens show it</strong>
+				Captions belong on the screens people in the room read, not the stage display or the livestream. For each output that should <em>not</em> show captions, give it a style with overlays turned off: <span class="kbd">Settings</span> → <span class="kbd">Styles</span> → <span class="kbd">Active layers</span>, untick Overlays, and set that output to <span class="kbd">Use style</span>.
+				<figure class="shot"><img src="/guide/freeshow-active-layers.webp" alt="FreeShow Settings, Styles: Active layers with Background, Slide and Overlays toggles" loading="lazy" /><figcaption>Settings → Styles → Active layers. Untick Overlays in the style used by screens that should stay clean.</figcaption></figure>
+			</li>
+			<li>
+				<strong>Keep it on</strong>
+				Click the overlay to show it, then right-click it and choose <span class="kbd">Lock to output</span>. Clearing slides will no longer clear the captions. The overlay is transparent and invisible until someone speaks, and fades after 12 seconds of quiet.
+				<figure class="shot"><img src="/guide/freeshow-overlay-menu.webp" alt="Right-click menu on the Live translation overlay with Edit and Lock to output" loading="lazy" /><figcaption>Right-click the overlay: <em>Edit</em> to change the link, <em>Lock to output</em> to keep it on.</figcaption></figure>
+			</li>
+		</ol>
+		<details class="byhand">
+			<summary>Or make the overlay by hand</summary>
+			<p>Copy the overlay link from the operator console. In FreeShow, open the <span class="kbd">Overlays</span> tab, add a <span class="kbd">New overlay</span>, edit it, choose <span class="kbd">Add items</span> → <span class="kbd">Website</span>, paste the link into the item's website address, and stretch the item over the whole slide.</p>
+			<figure class="shot"><img src="/guide/freeshow-website-url.webp" alt="FreeShow's overlay editor: the Website item's URL field holds the overlay link" loading="lazy" /><figcaption>The Website item's URL field, in FreeShow's overlay editor.</figcaption></figure>
+		</details>
+
+		<h2>Every Sunday</h2>
+		<ol class="steps">
+			<li>
+				<strong>Open the operator console</strong>
+				In Chrome on the FreeShow computer, open <a href="/operator">the operator console</a>. Sign in with your heartbeatchurch.com.au email if asked (a code arrives by email; it lasts a day).
+			</li>
+			<li>
+				<strong>Check the audio</strong>
+				The <em>Audio input</em> should already be the desk feed (it is remembered). Speak into the pulpit microphone: the level bar should move. If it does not, pick the input again or press ↻.
+			</li>
+			<li>
+				<strong>Add today's passage</strong> (optional)
+				Type the reading, e.g. “John 11:28-44”. Bible quotes then follow the Vietnamese Bible's wording.
+			</li>
+			<li>
+				<strong>Add notes for the AI</strong> (optional, worth it on a special night)
+				One or two sentences about the occasion and the names that will come up, e.g. “Prayer night. Remembering Sarah, who passed away; her family arrives this week.” The AI uses them to get names right, for example to tell a name from a word that sounds like it.
+			</li>
+			<li>
+				<strong>Press Start captions when the sermon starts</strong>
+				Captions appear on the screens and phones within about a second. Use <span class="kbd">Hide from screens</span> for anything that should not be captioned, such as a prayer time, and press it again to resume.
+			</li>
+			<li>
+				<strong>Press Stop captions at the end</strong>
+				The console shows how long it ran and what it cost. The transcript can be downloaded.
+			</li>
+		</ol>
+
+		<h2 id="zoom">Zoom meetings and online courses</h2>
+		<p>The same console captions a Zoom meeting: it listens to Zoom's sound instead of a microphone, and can put the captions inside Zoom itself, so people on the Zoom phone app see them under the speaker. Use the <strong>online</strong> room.</p>
+		<ol class="steps">
+			<li>
+				<strong>Before the day: allow captions in Zoom</strong> (once, by the Zoom account owner)
+				On zoom.us, <span class="kbd">Settings</span> → <span class="kbd">Meeting</span> → <span class="kbd">Captions</span> (Closed captioning): turn it on, and tick <em>Allow use of caption API token to integrate with 3rd-party closed captioning services</em>.
+			</li>
+			<li>
+				<strong>Join the meeting on the console computer</strong>
+				In the Zoom app, or in Chrome at zoom.us. Then open the <a href="/operator">operator console</a> and choose the room <em>online</em>.
+			</li>
+			<li>
+				<strong>Listen to Zoom</strong>
+				Under <em>Audio input</em>, choose <span class="kbd">Another app or tab (Zoom, YouTube…)</span>. Chrome asks what to share: pick the <em>Zoom Meeting</em> window (or the Chrome tab with Zoom in it) and turn on <em>Share audio</em>. The level bar moves when someone speaks in Zoom. Nothing of the screen is sent anywhere; only the sound is translated.
+			</li>
+			<li>
+				<strong>Captions inside Zoom</strong> (optional)
+				As the meeting host: <span class="kbd">Captions</span> (or <em>More</em> → <em>Captions</em>) → <em>Set up manual captioner</em> → <em>Copy the API token</em>. Paste it into <em>Zoom captions</em> on the console. Everyone in the meeting can then turn on captions (<em>Show captions</em>) and see the translation under the speaker, on computers and phones.
+			</li>
+			<li>
+				<strong>Share the phone link</strong>
+				Paste the online room's phone link into the Zoom chat. People can follow the whole course on their phone, scroll back, and make the text bigger.
+			</li>
+			<li>
+				<strong>Start captions</strong>
+				With a Zoom caption link pasted, the console never pauses for lack of phones. Without one, press <em>Caption anyway</em> if it says nobody is watching.
+			</li>
+		</ol>
+
+		<h2>Phones</h2>
+		<p>Put the room's QR code on a welcome slide (the console shows it, and the link is short enough to type). Phones show the whole sermon as it goes, can scroll back, can switch to English or show it underneath, and can make the text bigger. The page keeps the screen awake.</p>
+
+		<h2>Safety nets</h2>
+		<table>
+			<thead><tr><th>What</th><th>Why</th></tr></thead>
+			<tbody>
+				<tr><td>Stops by itself after <strong>3 hours</strong>, or after <strong>20 minutes</strong> with no speech</td><td>A microphone left on would otherwise be translated (and paid for) all afternoon.</td></tr>
+				<tr><td>At most <strong>4 hours a day</strong> of translation, enforced by the server</td><td>Even if a computer misbehaves, the bill cannot run away.</td></tr>
+				<tr><td>Pauses by itself while <strong>nobody is watching</strong> (no phone or FreeShow overlay open), and starts again when one opens. <em>Caption anyway</em> overrides it</td><td>A room with no one reading the captions costs nothing.</td></tr>
+				<tr><td>AI correction only for real sentences (3 words or more)</td><td>Silence and “mmm” cost nothing.</td></tr>
+				<tr><td>A monthly Azure budget with email alerts</td><td>The church's Azure owners hear about it early if spending climbs.</td></tr>
+				<tr><td>Only one operator page per room</td><td>Opening the console somewhere else takes over and stops the first one, so two never fight.</td></tr>
+			</tbody>
+		</table>
+
+		<h2>If something goes wrong</h2>
+		<table>
+			<thead><tr><th>You see</th><th>Do this</th></tr></thead>
+			<tbody>
+				<tr><td>The level bar moves but no captions appear</td><td>The feed is too quiet for Azure. Tick <em>Settings → Boost a quiet input</em>, press Stop then Start, and turn up the aux send to the computer.</td></tr>
+					<tr><td>The level bar does not move</td><td>Choose the right audio input; check the desk sends the aux feed; press ↻ after plugging in.</td></tr>
+				<tr><td>Nothing on the FreeShow screen</td><td>Is the overlay on and locked? Is the room the same in the console and in the overlay link? The pill at the top of the console should say <em>connected</em>.</td></tr>
+				<tr><td>“Another operator took over”</td><td>The console is open on another computer or tab. Close the one you do not need.</td></tr>
+				<tr><td>“Today's limit … is used up”</td><td>The daily cap was reached. It resets at midnight. Ask the tech lead if a longer day is planned.</td></tr>
+				<tr><td>Captions run but are wrong for a name</td><td>Add the name under <em>Settings → Extra names and words</em> before the next Start.</td></tr>
+			</tbody>
+		</table>
+
+		<h2>Overlay link options</h2>
+		<p>The console builds the link for you. For reference:</p>
+		<table>
+			<thead><tr><th>Option</th><th>Meaning</th></tr></thead>
+			<tbody>
+				<tr><td><code>lang=vi</code></td><td>Language shown (<code>vi</code>, <code>fa</code>, <code>zh-Hant</code>, <code>en</code>)</td></tr>
+				<tr><td><code>lines=2</code></td><td>How many lines at once (1–6)</td></tr>
+				<tr><td><code>size=54</code></td><td>Text size in pixels on a 1080p output</td></tr>
+				<tr><td><code>pos=top</code></td><td>Top of the screen instead of the bottom</td></tr>
+				<tr><td><code>bg=1</code></td><td>Dark box behind the text instead of an outline</td></tr>
+				<tr><td><code>en=1</code></td><td>English underneath, smaller</td></tr>
+				<tr><td><code>hold=12</code></td><td>Seconds of quiet before the text fades (0 = never)</td></tr>
+				<tr><td><code>pop=0</code></td><td>No word-by-word animation</td></tr>
+				<tr><td><code>demo=1</code></td><td>Sample captions, for setting up</td></tr>
+			</tbody>
+		</table>
+	</article>
+	<script type="module">
+		// Room links from the live config are behind Access; the guide derives them from known rooms instead.
+		const rooms = (document.querySelector('meta[name=rooms]')?.content || '').split(',').filter(Boolean);
+		const box = document.getElementById('roomlinks');
+		for (const r of rooms) {
+			const d = document.createElement('div');
+			const s = document.createElement('strong');
+			s.textContent = r.replace(/-/g, ' ');
+			const c1 = document.createElement('code');
+			c1.textContent = `Phones: ${location.host}/${r}`;
+			const c2 = document.createElement('code');
+			c2.textContent = `FreeShow: ${location.host}/o/${r}`;
+			const dl = document.createElement('a');
+			dl.className = 'button';
+			dl.href = `/freeshow/${r}.fsoverlay`;
+			dl.download = '';
+			dl.textContent = 'Download FreeShow overlay';
+			d.append(s, c1, c2, dl);
+			box.append(d);
+		}
+		if (!rooms.length) box.remove();
+	</script>
+</body>
+</html>

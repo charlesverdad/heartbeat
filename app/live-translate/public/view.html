@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="vi">
+<head>
+	<meta charset="utf-8" />
+	<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+	<meta name="theme-color" content="#000000" />
+	<title>Heartbeat · Phụ đề trực tiếp · Live captions</title>
+	<link rel="icon" href="/brand/favicon.svg" type="image/svg+xml" />
+	<link rel="apple-touch-icon" href="/brand/apple-touch-icon.png" />
+	<link rel="stylesheet" href="/app.css" />
+</head>
+<body class="phone">
+	<header class="phonebar">
+		<img class="mark" src="/brand/heartbeat-mark-white.svg" alt="Heartbeat" />
+		<select id="lang" aria-label="Language"></select>
+		<span id="status" class="pill">…</span>
+		<span class="spacer"></span>
+		<button id="smaller" aria-label="Smaller text">A−</button>
+		<button id="bigger" aria-label="Bigger text">A+</button>
+		<label class="inline"><input id="show-en" type="checkbox" /> EN</label>
+	</header>
+	<main id="feed" class="feed" aria-live="polite"></main>
+	<button id="latest" class="latest" hidden aria-label="Jump to the latest">↓</button>
+	<script type="module" src="/view.js"></script>
+</body>
+</html>
