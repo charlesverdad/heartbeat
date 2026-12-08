@@ -840,3 +840,9 @@ Decided by Opus 5.5, for Charles's request to "only correct a few" lines:
 - **D1 race-free gates:** put the condition in the write (`INSERT ... SELECT ... WHERE (SELECT value FROM meta ...) = '1'`, then check `meta.changes`), and count rate-limit attempts by inserting first and counting in the same `batch` (transactional). A read-then-write check let Codex land 16 guesses past an 8-try limit.
 - **zsh doesn't word-split `$VAR`:** `curl $P` with `P='-H x: y'` sends one bogus argument. Quote headers inline.
 - **Keychain secret into a header without printing it:** `security find-generic-password -s NAME -w | sed 's/^/x-header: /' | curl -H @- URL`.
+
+### Hebrews v4 (2026-12-08)
+- D1 races: read-then-write across separate statements is racy under parallel requests. Put the guard in the write itself (`INSERT ... SELECT ... WHERE (SELECT COUNT(*) ...) < ?`, `UPDATE ... WHERE token_hash = ?`, `menu IS ?`) and check `meta.changes`.
+- A migration that drops tables the deployed code uses must be applied and deployed back to back; check `orders` for unfinished rows first.
+- chrome-devtools `evaluate_script` filePath must be inside the repo (scratchpad is refused); render SVG frames to canvas → PNG data URLs → ffmpeg for a GIF.
+- NanoGPT's API key only covers subscription models; image models are refused. Canva `generate-image` works for style references.
