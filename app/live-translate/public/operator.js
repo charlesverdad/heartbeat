@@ -44,6 +44,8 @@ let running = false;
 let hidden = false;
 let recognizer = null;
 let mediaStream = null;
+// ?agc=1 turns on Chrome's automatic gain, for a desk feed too quiet for Azure to hear words in.
+const AGC = new URLSearchParams(location.search).get('agc') === '1';
 let audioCtx = null;
 let tokenTimer = null;
 let restartTimer = null;
@@ -412,7 +414,7 @@ async function openInput() {
 	if (!deviceId) return;
 	try {
 		mediaStream = await navigator.mediaDevices.getUserMedia({
-			audio: { deviceId: { exact: deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 },
+			audio: { deviceId: { exact: deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: AGC, channelCount: 1 },
 		});
 		startMeter(mediaStream);
 	} catch (e) {
