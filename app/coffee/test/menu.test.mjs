@@ -168,3 +168,12 @@ test('a menu saved before matcha and cold brew existed gets them once, in place,
 	const on = { ...caught, drinks: caught.drinks.map((d) => (d.id === 'macchiato' ? { ...d, on: true } : d)) };
 	assert.equal(byId(catchUp(on).drinks, 'macchiato').on, true);
 });
+
+test('a coffee cart’s address comes from its name', async () => {
+	const { slugOf, CART_RE } = await import('../public/menu.js');
+	assert.equal(slugOf('Gold Coast'), 'gold-coast');
+	assert.equal(slugOf('  Café  Sydney!! '), 'cafe-sydney');
+	assert.equal(slugOf('合'), '');
+	assert.ok(CART_RE.test(slugOf('St. John’s Hall 2')));
+	assert.ok(!CART_RE.test(slugOf('---')));
+});

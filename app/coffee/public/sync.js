@@ -117,8 +117,8 @@ export function createSync({ store, storage, getMenu = () => null, fetch: fetchF
 			}
 			for (const [id, [, at]] of Object.entries(sent)) if (t - at > FORGET_MS && !store.has(id)) delete sent[id];
 			cursor = data.cursor;
-			if (data.name && data.name !== station.name) {
-				station = { ...station, name: data.name };
+			if ((data.name && data.name !== station.name) || (data.id && data.id !== station.id)) {
+				station = { ...station, name: data.name ?? station.name, id: data.id ?? station.id };
 				write(KEYS.station, station);
 			}
 			write(KEYS.cursor, cursor);
@@ -148,8 +148,9 @@ export function createSync({ store, storage, getMenu = () => null, fetch: fetchF
 		clearTimeout(timer);
 	}
 	// A new cart on this iPad starts afresh: its own cursor, nothing sent, the menu not yet on the server.
-	function adopt(next) {
-		station = { id: next.id, name: next.name, token: next.token };
+	function adopt(next, pin) {
+		// The PIN is kept on this iPad too, so the barista can look it up in the cart's settings if they forget it.
+		station = { id: next.id, name: next.name, token: next.token, pin };
 		cursor = 0;
 		// Phone orders already on this iPad are from before this hand-over: another iPad may have finished them
 		// since. Treat their status as known, so only changes from now on are sent.
@@ -174,13 +175,13 @@ export function createSync({ store, storage, getMenu = () => null, fetch: fetchF
 		// The church's setup code: checked before choosing a PIN, and sent again with create.
 		checkCode: (code) => call('/api/stations/code', { code }, false),
 		async create(name, pin, code) {
-			adopt(await call('/api/stations', { name, pin, code }, false));
+			adopt(await call('/api/stations', { name, pin, code }, false), pin);
 			return publicStation();
 		},
 		// Move an existing cart to this iPad (needs its PIN). Returns the cart's menu on the server, if it has one.
 		async claim(id, pin) {
 			const data = await call('/api/stations/claim', { id, pin }, false);
-			adopt(data);
+			adopt(data, pin);
 			return { station: publicStation(), menu: data.menu };
 		},
 		async rename(name) {
@@ -189,7 +190,18 @@ export function createSync({ store, storage, getMenu = () => null, fetch: fetchF
 			write(KEYS.station, station);
 			setState({});
 		},
-		changePin: (current, next) => call('/api/station/update', { pin: { current, next } }),
+		pin: () => station?.pin ?? null,
+		// Lost the PIN: the church's setup code moves the cart here with a new PIN.
+		async recover(id, code, pin) {
+			const data = await call('/api/stations/claim', { id, code, pin }, false);
+			adopt(data, pin);
+			return { station: publicStation(), menu: data.menu };
+		},
+		async changePin(current, next) {
+			await call('/api/station/update', { pin: { current, next } });
+			station = { ...station, pin: next };
+			write(KEYS.station, station);
+		},
 		async remove(pin) {
 			await call('/api/station/remove', { pin });
 			lose(null);

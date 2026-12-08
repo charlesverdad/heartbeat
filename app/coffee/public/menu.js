@@ -88,6 +88,20 @@ export const ADDED_LATER = ['cold-brew', 'matcha'];
 // Built-in drinks switched off by default after menus already existed: switched off once in existing menus too.
 export const OFF_LATER = ['macchiato', 'babyccino'];
 
+// A coffee cart's id is its name as a web address, fixed for good so printed QR posters keep working:
+// "Gold Coast" -> coffee.heartbeatchurch.com.au/gold-coast. First come, first served (functions/api).
+export const CART_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
+export const RESERVED_CARTS = new Set(['api', 'order', 'index', 'sw', 'icons', 'fonts', 'vendor', 'manifest', 'barista', 'admin', 'app', 'new']);
+export const slugOf = (name) =>
+	String(name ?? '')
+		.normalize('NFKD')
+		.replace(/[\u0300-\u036f]/g, '')
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, '-')
+		.replace(/^-+|-+$/g, '')
+		.slice(0, 32)
+		.replace(/-+$/g, '');
+
 export const LIMITS = { name: 24, note: 80, items: 8, drinks: 40, drinkName: 24, location: 32 };
 
 export const byId = (list, id) => list?.find((x) => x.id === id);

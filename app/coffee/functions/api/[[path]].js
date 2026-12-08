@@ -18,7 +18,7 @@
 //   POST /api/station/update    { name?, pin?: { current, next } }
 //   POST /api/station/remove    { pin }        the cart and its phone orders are deleted
 
-import { cleanItem, cleanMenu, viewMenu, LIMITS } from '../../public/menu.js';
+import { cleanItem, cleanMenu, viewMenu, LIMITS, slugOf, CART_RE, RESERVED_CARTS as RESERVED } from '../../public/menu.js';
 
 const STATION_TIMEOUT_MS = 45 * 1000; // the iPad syncs every 3 s: silent this long means the barista is offline
 const UNUSED_MS = 24 * 3600 * 1000; // a cart that never took phone orders goes after a day
@@ -34,8 +34,6 @@ const NEW_CARTS = { perIP: 5, ms: 86400000, max: 100 }; // carts one IP may crea
 const STATUSES = ['new', 'making', 'ready', 'cancelled'];
 const MAX_UPDATES = 100; // sync.js sends at most this many; refusing more (not truncating) means none is silently dropped
 const PIN_RE = /^[0-9]{6}$/;
-const CART_RE = /^[a-z2-9]{6}$/;
-
 const json = (data, status = 200) =>
 	new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } });
 const fail = (error, status = 400) => json({ error }, status);
@@ -227,27 +225,37 @@ function checkNewPin(pin) {
 }
 
 // ---------- Setting up a cart ----------
+const taken = (name) => fail(`“${name}” is already taken. If it’s yours, choose “Move it here”; otherwise pick another name.`, 409);
+
 async function createStation(request, env) {
 	const body = (await readJSON(request)) ?? {};
 	const name = cleanName(body.name);
 	if (!name) return fail('Give this coffee cart a name, like “Gold Coast”.');
+	const id = slugOf(name);
+	if (!CART_RE.test(id) || RESERVED.has(id)) return fail('Try another name, with some letters in it.');
 	const denied = await checkSetupCode(request, env, body.code);
 	if (denied) return denied;
 	const bad = checkNewPin(body.pin);
 	if (bad) return fail(bad);
 	const now = Date.now();
 	const client = await clientOf(request, env);
-	const id = randomText(6);
+	if (await env.DB.prepare('SELECT 1 FROM stations WHERE id = ?').bind(id).first()) return taken(name);
 	const token = newToken();
 	const pinSalt = randomText(16);
 	// The limits are checked inside the insert, so parallel requests can't all slip under them.
-	const made = await env.DB.prepare(
-		`INSERT INTO stations (id, name, pin_hash, pin_salt, token_hash, open, seen_at, menu, created_at, creator)
-		 SELECT ?, ?, ?, ?, ?, 0, 0, NULL, ?, ?
-		 WHERE (SELECT COUNT(*) FROM stations WHERE creator = ? AND created_at > ?) < ? AND (SELECT COUNT(*) FROM stations) < ?`,
-	)
-		.bind(id, name, await pinHash(body.pin, pinSalt), pinSalt, await sha(token), now, client, client, now - NEW_CARTS.ms, NEW_CARTS.perIP, NEW_CARTS.max)
-		.run();
+	let made;
+	try {
+		made = await env.DB.prepare(
+			`INSERT INTO stations (id, name, pin_hash, pin_salt, token_hash, open, seen_at, menu, created_at, creator)
+			 SELECT ?, ?, ?, ?, ?, 0, 0, NULL, ?, ?
+			 WHERE (SELECT COUNT(*) FROM stations WHERE creator = ? AND created_at > ?) < ? AND (SELECT COUNT(*) FROM stations) < ?`,
+		)
+			.bind(id, name, await pinHash(body.pin, pinSalt), pinSalt, await sha(token), now, client, client, now - NEW_CARTS.ms, NEW_CARTS.perIP, NEW_CARTS.max)
+			.run();
+	} catch (err) {
+		if (String(err).includes('UNIQUE')) return taken(name); // someone took the name a moment ago
+		throw err;
+	}
 	if (!made.meta.changes) {
 		const all = await env.DB.prepare('SELECT COUNT(*) AS n FROM stations').first();
 		return all.n >= NEW_CARTS.max
@@ -261,11 +269,24 @@ async function claimStation(request, env) {
 	const body = (await readJSON(request)) ?? {};
 	const station = CART_RE.test(body.id ?? '') && (await env.DB.prepare('SELECT * FROM stations WHERE id = ?').bind(body.id).first());
 	if (!station) return fail('We couldn’t find that coffee cart.', 404);
-	const denied = await checkPin(request, env, station, body.pin);
-	if (denied) return denied;
 	const token = newToken();
-	// The old iPad's token stops working at once; phone orders close until this iPad opens them.
-	const moved = await env.DB.prepare('UPDATE stations SET token_hash = ?, open = 0 WHERE id = ? AND pin_hash = ?').bind(await sha(token), station.id, station.pin_hash).run();
+	let moved;
+	if (body.code !== undefined) {
+		// Lost the PIN: the church's setup code takes the cart over, with a new PIN.
+		const denied = await checkSetupCode(request, env, body.code);
+		if (denied) return denied;
+		const bad = checkNewPin(body.pin);
+		if (bad) return fail(bad);
+		const pinSalt = randomText(16);
+		moved = await env.DB.prepare('UPDATE stations SET token_hash = ?, open = 0, pin_hash = ?, pin_salt = ? WHERE id = ?')
+			.bind(await sha(token), await pinHash(body.pin, pinSalt), pinSalt, station.id)
+			.run();
+	} else {
+		const denied = await checkPin(request, env, station, body.pin);
+		if (denied) return denied;
+		// The old iPad's token stops working at once; phone orders close until this iPad opens them.
+		moved = await env.DB.prepare('UPDATE stations SET token_hash = ?, open = 0 WHERE id = ? AND pin_hash = ?').bind(await sha(token), station.id, station.pin_hash).run();
+	}
 	if (!moved.meta.changes) return fail('The PIN just changed. Try again.', 409);
 	return json({ id: station.id, name: station.name, token, menu: station.menu ? menuOf(station) : null });
 }
@@ -330,6 +351,7 @@ async function sync(request, env, station) {
 	const cursor = rows.length === 100 ? rows.at(-1).seq : Math.max(after, max);
 	return json({
 		open: !!body.open,
+		id: station.id,
 		name: station.name,
 		menuV,
 		cursor,

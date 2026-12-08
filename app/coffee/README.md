@@ -7,7 +7,7 @@ orders to the iPad and tells the phone when its coffee is ready.
 | Page | Who | What |
 | --- | --- | --- |
 | `/` | The iPad at the cart | **Order** view fills the screen: tap a drink, pick options, type a name, **Add to list** (“+ Another” for rounds). The **Barista** switch (top right) slides the to-do list over it: tick each drink as it's made; a finished order drops into **Done today** (with Undo). **Phone orders** on/off lives in that panel, with **Menu** (what's run out, drinks on/off, edit or add drinks) and **History** (by day, CSV export). Also **Order by phone** (the QR poster, printable). |
-| `/order?at=<cart>` | Anyone's phone | Reached from a cart's QR poster (plain `/order` picks the cart that's open, or asks). Choose drinks and a name, **Send order**. The page then follows it: Received → Brewing (first drink ticked) → Ready (all ticked). |
+| `/<cart>` (e.g. `/sydney`; also `/order?at=<cart>`) | Anyone's phone | Reached from a cart's QR poster (plain `/order` picks the cart that's open, or asks). Choose drinks and a name, **Send order**. The page then follows it: Received → Brewing (first drink ticked) → Ready (all ticked). |
 
 Production: https://coffee.heartbeatchurch.com.au · Pages: https://hb-coffee.pages.dev
 

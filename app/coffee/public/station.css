@@ -374,3 +374,5 @@ body.show-barista .ticket { animation: fade-up .5s var(--out) both; animation-de
 .qr-dock-text small { font-size: 14px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 body.qr-on .drinks-pane { padding-bottom: 146px; }
 body.qr-on .drink svg { width: 92px; height: 92px; }
+.setup-addr { margin-top: 8px; font-size: 14px; color: var(--text-3); }
+.setup-addr b { color: var(--text-2); }

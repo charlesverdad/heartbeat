@@ -1,4 +1,4 @@
-import { byId, itemTitle, itemMods, viewMenu, drinkFor, defaults } from './menu.js';
+import { byId, itemTitle, itemMods, viewMenu, drinkFor, defaults, slugOf, CART_RE, RESERVED_CARTS } from './menu.js';
 import { drinkIcon, esc, toast, stayAwake, ago, clock, registerServiceWorker, chime, replay, reducedMotion } from './common.js';
 import { CUP_MARK } from './mark.js';
 import { latteLoader } from './loader.js';
@@ -430,13 +430,30 @@ function openSetup() {
 	$('setupDialog').showModal();
 	setTimeout(() => $('cartName').focus(), 80);
 }
+// The cart's web address comes from its name and never changes, so printed QR posters keep working.
+const addrOf = (name) => `${location.host}/${slugOf(name)}`;
+$('cartName').addEventListener('input', () => {
+	const slug = slugOf($('cartName').value);
+	$('cartAddr').hidden = !slug;
+	$('cartAddr').innerHTML = `Its QR poster will link to <b>${esc(addrOf($('cartName').value))}</b>`;
+});
 $('setupForm').addEventListener('submit', async (e) => {
 	e.preventDefault();
 	const name = $('cartName').value.replace(/\s+/g, ' ').trim();
-	if (!name) {
+	const slug = slugOf(name);
+	if (!name || !CART_RE.test(slug) || RESERVED_CARTS.has(slug)) {
 		replay($('cartName'), 'shake');
+		if (name) toast('Try another name, with some letters in it.');
 		return $('cartName').focus();
 	}
+	// First come, first served: a name that's taken belongs to that cart.
+	try {
+		const { locations } = await (await fetch('/api/locations', { cache: 'no-store' })).json();
+		if (locations.some((l) => l.id === slug)) {
+			replay($('cartName'), 'shake');
+			return toast(`“${name}” is already taken. If it’s yours, choose “Move it here”; otherwise pick another name.`, { ms: 6000 });
+		}
+	} catch {}
 	$('setupDialog').close();
 	// Only the church can make new coffee carts: ask for its setup code first.
 	const code = await askPin({
@@ -466,7 +483,16 @@ $('setupForm').addEventListener('submit', async (e) => {
 		toast(offline(err), { ms: 5000 });
 	}
 });
+let lost = false; // "Lost the PIN?": moving a cart here with the church setup code instead
+$('setupLost').addEventListener('click', () => {
+	lost = !lost;
+	$('setupLost').setAttribute('aria-pressed', String(lost));
+	$('setupLost').innerHTML = lost ? 'Using the church setup code. <b>Pick the cart.</b>' : 'Lost the PIN? <b>Use the church setup code</b>';
+});
 $('setupMove').addEventListener('click', async () => {
+	lost = false;
+	$('setupLost').setAttribute('aria-pressed', 'false');
+	$('setupLost').innerHTML = 'Lost the PIN? <b>Use the church setup code</b>';
 	$('setupForm').hidden = true;
 	$('setupPick').hidden = false;
 	$('cartList').innerHTML = '<li class="soft">Looking for coffee carts…</li>';
@@ -489,6 +515,7 @@ $('cartList').addEventListener('click', async (e) => {
 	if (!b) return;
 	const { cart, name } = b.dataset;
 	$('setupDialog').close();
+	if (lost) return recoverCart(cart, name);
 	let moved;
 	const pin = await askPin({
 		title: `Move ${name} here`,
@@ -510,6 +537,35 @@ $('cartList').addEventListener('click', async (e) => {
 	toast(`${name} now takes phone orders on this iPad`);
 });
 
+async function recoverCart(cart, name) {
+	const code = await askPin({
+		title: 'Church setup code',
+		text: `Moves ${name} to this iPad with a new barista PIN.`,
+		check: async (c) => {
+			try {
+				await sync.checkCode(c);
+				return true;
+			} catch (err) {
+				return offline(err);
+			}
+		},
+	});
+	if (!code) return;
+	const pin = await chooseNewPin(`New barista PIN for ${name}`);
+	if (!pin) return;
+	try {
+		const moved = await sync.recover(cart, code, pin);
+		closePin();
+		if (moved.menu) menuStore.replace(moved.menu);
+		setView('barista');
+		sync.start();
+		toast(`${name} now takes phone orders on this iPad`);
+	} catch (err) {
+		closePin();
+		toast(offline(err), { ms: 5000 });
+	}
+}
+
 // ---------- The cart's settings ----------
 function openCart() {
 	const s = sync.station();
@@ -517,6 +573,9 @@ function openCart() {
 	$('cartTitle').textContent = s.name;
 	$('renameInput').value = s.name;
 	$('cartLink').textContent = orderURL().replace(/^https?:\/\//, '');
+	$('pinShown').textContent = '••••••';
+	$('showPin').hidden = !sync.pin();
+	$('showPin').textContent = 'Show';
 	$('cartDialog').showModal();
 }
 $('cartBtn').addEventListener('click', openCart);
@@ -537,9 +596,14 @@ $('renameForm').addEventListener('submit', async (e) => {
 		toast(offline(err));
 	}
 });
+$('showPin').addEventListener('click', () => {
+	const shown = $('showPin').textContent === 'Hide';
+	$('pinShown').textContent = shown ? '••••••' : sync.pin();
+	$('showPin').textContent = shown ? 'Show' : 'Hide';
+});
 $('changePin').addEventListener('click', async () => {
 	$('cartDialog').close();
-	const current = await askPin({ title: 'Current PIN', text: `Type ${sync.station().name}’s barista PIN.` });
+	const current = sync.pin() ?? (await askPin({ title: 'Current PIN', text: `Type ${sync.station().name}’s barista PIN.` }));
 	if (!current) return;
 	const next = await chooseNewPin('New barista PIN');
 	if (!next) return;
@@ -600,7 +664,7 @@ for (const d of document.querySelectorAll('dialog')) {
 
 const orderURL = () => {
 	const s = sync.station();
-	return s ? `${location.origin}/order?at=${s.id}` : `${location.origin}/order`;
+	return s ? `${location.origin}/${s.id}` : `${location.origin}/order`;
 };
 function openPoster() {
 	const s = sync.station();

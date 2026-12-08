@@ -144,6 +144,7 @@
 			<p>Make this iPad the coffee cart for your location. People scan its QR poster, and their orders land here.</p>
 			<label for="cartName">Where is this coffee cart?</label>
 			<input id="cartName" class="name-input" maxlength="32" placeholder="e.g. Gold Coast" autocapitalize="words" spellcheck="false" enterkeyhint="next">
+			<p class="setup-addr" id="cartAddr" hidden></p>
 			<p class="setup-small">Next you’ll choose a 6-digit barista PIN. This iPad stays signed in: the PIN is only for moving the cart to another iPad or changing its settings.</p>
 			<div class="setup-actions">
 				<button class="btn" type="button" data-close>Cancel</button>
@@ -155,6 +156,7 @@
 			<h2>Move a coffee cart here</h2>
 			<p>The other iPad stops taking phone orders for it. You’ll need the cart’s barista PIN.</p>
 			<ul class="cart-list" id="cartList"></ul>
+			<button class="setup-move" type="button" id="setupLost" aria-pressed="false">Lost the PIN? <b>Use the church setup code</b></button>
 			<div class="setup-actions"><button class="btn" type="button" id="setupBack">Back</button></div>
 		</div>
 	</dialog>
@@ -220,7 +222,7 @@
 				<button class="btn" type="submit">Rename</button>
 			</form>
 			<div class="cart-row"><span>Phone link</span><b class="num" id="cartLink"></b><button class="btn" type="button" id="cartPoster">Show QR</button></div>
-			<div class="cart-row"><span>Barista PIN</span><b>••••••</b><button class="btn" type="button" id="changePin">Change PIN</button></div>
+			<div class="cart-row"><span>Barista PIN</span><b class="num" id="pinShown">••••••</b><button class="btn" type="button" id="showPin">Show</button><button class="btn" type="button" id="changePin">Change PIN</button></div>
 			<div class="cart-row"><span>New iPad?</span><b class="soft">Open Hebrews on it, tap Phone orders, then “Move it here”.</b></div>
 			<div class="cart-row"><span>Remove</span><b class="soft">Deletes this cart and its phone orders from the server. Orders on this iPad stay.</b><button class="btn danger" type="button" id="removeCart">Remove cart</button></div>
 		</div>

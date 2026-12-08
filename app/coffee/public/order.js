@@ -38,7 +38,9 @@ const cart = [];
 let editing = null; // index in cart being changed, or null for a new drink
 let open = true;
 // Which coffee cart: the QR poster's ?at=, else the last one used on this phone, else whichever cart is open.
-const linked = new URLSearchParams(location.search).get('at') || ''; // the QR poster's cart: never switched silently
+// The QR poster's cart, from its address (/sydney) or an older link (/order?at=...): never switched silently.
+const fromPath = location.pathname.replace(/^\/|\/$/g, '');
+const linked = new URLSearchParams(location.search).get('at') || (fromPath && fromPath !== 'order' && !fromPath.includes('/') ? fromPath : '');
 let at = linked || localStorage.getItem(AT_KEY) || '';
 let cartName = '';
 let menu = defaultMenu();
