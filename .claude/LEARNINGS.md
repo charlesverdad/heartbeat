@@ -840,3 +840,10 @@ Decided by Opus 5.5, for Charles's request to "only correct a few" lines:
 - **Azure Speech:** Semantic and Default segmentation still produce 40 s / 100+ word segments, so split them (LLM `parts`, or at sentence ends). Use `ProfanityOption.Raw`, or "hell" is masked. `closeRecognizer()` must retire the old recognizer's events (bump the session counter) *before* the new one captures its id, or every result is ignored.
 - **A browser page parked in the back/forward cache keeps its WebSocket open.** Viewer pages close on `pagehide` so viewer counts are honest.
 - **Speech caps:** reserve a token's span per session up front and refund the unused part. Gap-between-tokens accounting undercounts short or concurrent sessions and leaks across midnight (found by both Codex and GLM).
+
+### Live translation: first live night (2026-12-08)
+- A quiet desk aux fails silently: the level bar moves, Azure returns no words and no error. Chrome AGC fixes it, so it is on by default.
+- The room DO keeps only 40 cues. To review a night, use GET /api/lines (Access) plus the console's download; start `record-room`-style capture early.
+- `test/bench/replay.mjs` replays a night's logged lines through prompt × model variants; it found gpt-4.1-mini "fixes" nonsense by inventing plausible words ("Star Wars" → "the cross"). Require sound-alike fixes.
+- A "drop" answer must be guarded in code (≤15 words): merged fragments put real speech in the same unit, and the model dropped a whole prayer once.
+- The repo is public: names of congregants (memorials, prayer requests) go in the console's notes / extra words, never in code, prompts, tests or commit messages.
