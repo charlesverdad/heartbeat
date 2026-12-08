@@ -33,6 +33,41 @@ const SECURITY_HEADERS = {
 	'Referrer-Policy': 'no-referrer',
 };
 
+const OVERLAY_OPTIONS = { lang: /^(vi|fa|zh-Hant|en)$/, lines: /^[1-6]$/, size: /^(?:[2-9]\d|1[0-5]\d|160)$/, pos: /^(top|bottom)$/, bg: /^[01]$/, en: /^[01]$/, hold: /^\d{1,3}$/ };
+
+/** FreeShow overlay (plain-JSON .fsoverlay): one Website item covering the slide, pointing at /o/<room>. */
+export function freeshowOverlay(url, room) {
+	const q = new URLSearchParams({ lang: 'vi', lines: '2', size: '54' });
+	for (const [k, re] of Object.entries(OVERLAY_OPTIONS)) {
+		const v = url.searchParams.get(k);
+		if (v !== null && re.test(v)) q.set(k, v);
+	}
+	const name = room.replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+	const lang = q.get('lang');
+	const overlay = {
+		id: `live-translate-${room}-${lang}`,
+		name: `Live translation (${lang}) · ${name}`,
+		color: '#e5322d',
+		category: null,
+		items: [
+			{
+				id: 'live-translate-web',
+				type: 'web',
+				style: 'top:0px;left:0px;height:1080px;width:1920px;',
+				web: { src: `${url.origin}/o/${room}?${q}`, noNavigation: true, zoom: 100 },
+			},
+		],
+		modified: Date.now(),
+	};
+	return new Response(JSON.stringify({ overlay }, null, '\t'), {
+		headers: {
+			'content-type': 'application/json; charset=utf-8',
+			'content-disposition': `attachment; filename="live-translation-${room}-${lang}.fsoverlay"`,
+			'cache-control': 'no-store',
+		},
+	});
+}
+
 function json(body, status = 200, extra = {}) {
 	return new Response(JSON.stringify(body), {
 		status,
@@ -87,11 +122,18 @@ export default {
 			if (!isRoom(parts[1], rooms)) return new Response('Not found', { status: 404 });
 			return asset(env, request, parts[0] === 'c' ? '/view.html' : '/overlay.html', { frameable: parts[0] === 'o' });
 		}
+		// A FreeShow overlay file for the room: Import → FreeShow Overlay File. Same options as /o/<room>.
+		if (parts[0] === 'freeshow' && parts.length === 2 && parts[1].endsWith('.fsoverlay')) {
+			const room = parts[1].slice(0, -'.fsoverlay'.length);
+			if (!isRoom(room, rooms)) return new Response('Not found', { status: 404 });
+			return freeshowOverlay(url, room);
+		}
 		if (parts[0] === 'ws' && parts[1] === 'sub' && parts.length === 3) {
 			if (!isRoom(parts[2], rooms)) return new Response('Not found', { status: 404 });
 			if (request.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket', { status: 426 });
 			const u = new URL(request.url);
-			u.search = '?role=sub';
+			// The operator's own preview frame says so: it must not count as someone watching.
+			u.search = new URL(request.url).searchParams.get('preview') === '1' ? '?role=sub&preview=1' : '?role=sub';
 			return roomStub(env, parts[2]).fetch(new Request(u, request));
 		}
 

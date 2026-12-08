@@ -25,6 +25,7 @@ const DEFAULTS = {
 	silence: 500,
 	maxms: 20000,
 	stable: true,
+	always: false, // caption even with nobody watching (e.g. to keep a transcript)
 	maxhours: 3,
 	idlemin: 20,
 	extra: '',
@@ -49,6 +50,15 @@ let restartTimer = null;
 let guardTimer = null;
 let reportTimer = null;
 let recSession = 0;
+let runId = 0; // bumped by start() and stop(): an open that finishes after either is thrown away
+// Nobody watching (no phone, no FreeShow overlay): Azure is switched off until someone opens the captions.
+let viewers = null; // null until the room has told us
+let paused = false;
+let pausedAt = 0;
+let pausedMs = 0;
+let force = false; // "Caption anyway" for this run
+let pauseTimer = null;
+const PAUSE_GRACE_MS = 45000; // a phone reloading or FreeShow switching overlays is not "nobody watching"
 let streamStartMs = 0;
 let runStartedAt = 0; // performance.now() at Start
 let lastSpeechAt = 0;
@@ -108,7 +118,82 @@ function connectPublisher() {
 		wsBackoff = Math.min(wsBackoff * 2, 10000);
 	};
 	sock.onerror = () => {};
-	sock.onmessage = alive; // 'pong'
+	sock.onmessage = (ev) => {
+		alive(); // any message, including 'pong'
+		if (typeof ev.data !== 'string' || ev.data[0] !== '{') return;
+		let m;
+		try {
+			m = JSON.parse(ev.data);
+		} catch {
+			return;
+		}
+		if (m.t === 'viewers' && Number.isInteger(m.n)) {
+			viewers = m.n;
+			onViewers();
+		}
+	};
+}
+
+// ---------------------------------------------------------------- pause when nobody is watching
+const wantsAudio = () => force || settings.always || viewers === null || viewers > 0;
+
+function onViewers() {
+	$('viewers').textContent = viewers === null ? '–' : String(viewers);
+	if (!running) return;
+	if (wantsAudio()) {
+		clearTimeout(pauseTimer);
+		pauseTimer = null;
+		if (paused) resume();
+	} else if (!paused && !pauseTimer) {
+		pauseTimer = setTimeout(() => {
+			pauseTimer = null;
+			if (running && !paused && !wantsAudio()) pause();
+		}, PAUSE_GRACE_MS);
+	}
+}
+
+async function pause() {
+	paused = true;
+	pausedAt = performance.now();
+	current = null;
+	showNow();
+	await closeRecognizer();
+	showPaused();
+}
+
+async function resume() {
+	if (!paused) return;
+	paused = false;
+	pausedMs += performance.now() - pausedAt;
+	lastSpeechAt = performance.now(); // the idle guard counts from now
+	showPaused();
+	setState('Someone opened the captions: starting Azure again…');
+	try {
+		await openRecognizer();
+	} catch (e) {
+		if (e instanceof LimitError) return stop(e.message, 'daily limit');
+		setState(`Could not start Azure again (${e.message}). Retrying…`);
+		scheduleRestart();
+	}
+}
+
+function forceOn() {
+	force = true;
+	clearTimeout(pauseTimer);
+	pauseTimer = null;
+	if (paused) resume();
+	showPaused();
+}
+
+function showPaused() {
+	$('force').hidden = !(running && paused);
+	sendStatus();
+	if (running && paused) {
+		$('headline').textContent = `${roomName(settings.room)}: paused`;
+		setState('Nobody is watching (no phone or FreeShow overlay is open), so translation is paused and costs nothing. It starts again by itself when one opens.');
+	} else if (running) {
+		$('headline').textContent = `Captioning ${roomName(settings.room)}`;
+	}
 }
 
 function switchRoom(room) {
@@ -120,6 +205,7 @@ function switchRoom(room) {
 		old?.close();
 	} catch {}
 	pendingFinals.length = 0;
+	viewers = null; // the new room tells us its own count
 	connectPublisher();
 	renderLinks();
 }
@@ -135,18 +221,19 @@ function publish(msg) {
 
 function sendStatus() {
 	publish({ t: 'status', live: running, hidden });
-	$('livepill').textContent = !running ? 'Not live' : hidden ? 'Hidden from screens' : 'Live';
-	$('livepill').className = `pill ${running && !hidden ? 'live' : running ? 'warn' : ''}`;
+	$('livepill').textContent = !running ? 'Not live' : paused ? 'Paused: nobody watching' : hidden ? 'Hidden from screens' : 'Live';
+	$('livepill').className = `pill ${running && !hidden && !paused ? 'live' : running ? 'warn' : ''}`;
 }
 
 // ---------------------------------------------------------------- links, overlay builder, QR
-function overlayUrl({ demo = false } = {}) {
+function overlayUrl({ demo = false, preview = false } = {}) {
 	const o = settings.overlay;
 	const q = new URLSearchParams({ lang: settings.targets[0] || 'vi', lines: o.lines, size: o.size });
 	if (o.pos !== 'bottom') q.set('pos', o.pos);
 	if (o.bg === '1') q.set('bg', '1');
 	if (o.en) q.set('en', '1');
 	if (demo) q.set('demo', '1');
+	if (preview) q.set('preview', '1');
 	return `${location.origin}/o/${settings.room}?${q}`;
 }
 
@@ -156,13 +243,16 @@ function renderLinks() {
 	$('phone-url').value = phone;
 	$('shortlink').textContent = phone.replace(/^https?:\/\//, '');
 	$('overlay-url').value = overlayUrl();
+	// The same options, as a FreeShow overlay file (Import → More options → Overlay).
+	const q = new URL(overlayUrl()).search;
+	$('fs-file').href = `/freeshow/${settings.room}.fsoverlay${q}`;
 	const qr = qrcode(0, 'M');
 	qr.addData(phone);
 	qr.make();
 	$('qr').innerHTML = qr.createSvgTag({ cellSize: 5, margin: 2, scalable: true });
 	$('now-tr').lang = settings.targets[0] || 'vi';
 	// The preview shows sample captions while nothing is live, so the look can be set up any time.
-	const src = overlayUrl({ demo: !running });
+	const src = overlayUrl({ demo: !running, preview: true });
 	if ($('preview-frame').dataset.src !== src) {
 		$('preview-frame').dataset.src = src;
 		$('preview-frame').src = src;
@@ -180,6 +270,7 @@ function renderSettings() {
 	$('silence').value = settings.silence;
 	$('maxms').value = settings.maxms;
 	$('stable').checked = settings.stable;
+	$('always').checked = settings.always;
 	$('correct').checked = settings.correct;
 	$('maxhours').value = settings.maxhours;
 	$('idlemin').value = settings.idlemin;
@@ -205,6 +296,10 @@ function bindSettings() {
 	on('silence', (t) => (settings.silence = clamp(+t.value, 100, 5000, 500)));
 	on('maxms', (t) => (settings.maxms = clamp(+t.value, 20000, 70000, 20000)));
 	on('stable', (t) => (settings.stable = t.checked));
+	on('always', (t) => {
+		settings.always = t.checked;
+		onViewers();
+	});
 	on('correct', (t) => (settings.correct = t.checked));
 	on('maxhours', (t) => (settings.maxhours = clamp(+t.value, 0.5, 4, 3)));
 	on('idlemin', (t) => (settings.idlemin = clamp(+t.value, 5, 60, 20)));
@@ -249,6 +344,7 @@ function bindSettings() {
 		};
 	}
 	$('start').onclick = () => (running ? stop('Stopped.', 'operator') : start());
+	$('force').onclick = forceOn;
 	$('hide').onclick = () => {
 		hidden = !hidden;
 		$('hide').textContent = hidden ? 'Show on screens' : 'Hide from screens';
@@ -372,7 +468,13 @@ function trOf(result) {
 }
 
 async function openRecognizer() {
+	const run = runId;
+	const stale = () => !running || paused || run !== runId;
+	if (stale()) return;
 	const { token, region } = await fetchToken();
+	if (stale()) return; // stopped or paused while the token was on its way
+	await closeRecognizer(); // never two at once (this also retires the old one's events)
+	if (stale()) return;
 	const cfg = SDK.SpeechTranslationConfig.fromAuthorizationToken(token, region);
 	cfg.speechRecognitionLanguage = settings.source;
 	for (const lang of settings.targets) cfg.addTargetLanguage(lang);
@@ -433,6 +535,7 @@ async function openRecognizer() {
 	rec._ltStream = stream;
 	recognizer = rec;
 	await new Promise((ok, fail) => rec.startContinuousRecognitionAsync(ok, fail));
+	if (stale()) return closeRecognizer();
 
 	clearInterval(tokenTimer);
 	tokenTimer = setInterval(async () => {
@@ -508,6 +611,7 @@ function showNow() {
 
 async function closeRecognizer() {
 	clearInterval(tokenTimer);
+	recSession += 1; // its sessionStopped/canceled events must not schedule a restart
 	const rec = recognizer;
 	recognizer = null;
 	if (!rec) return;
@@ -517,10 +621,10 @@ async function closeRecognizer() {
 }
 
 function scheduleRestart() {
-	if (!running || restartTimer) return;
+	if (!running || paused || restartTimer) return;
 	restartTimer = setTimeout(async () => {
 		restartTimer = null;
-		if (!running) return;
+		if (!running || paused) return;
 		try {
 			await closeRecognizer();
 			await openRecognizer();
@@ -564,7 +668,9 @@ function setState(s) {
 }
 
 function audioSec() {
-	return running ? (performance.now() - runStartedAt) / 1000 : 0;
+	if (!running) return 0;
+	const now = performance.now();
+	return (now - runStartedAt - pausedMs - (paused ? now - pausedAt : 0)) / 1000;
 }
 
 function sessionReport(ended, stopReason) {
@@ -585,7 +691,8 @@ async function report(ended = false, stopReason = '') {
 function checkGuards() {
 	if (!running) return;
 	const now = performance.now();
-	if (now - runStartedAt > settings.maxhours * 3600e3) {
+	if (paused) return; // nothing is being spent; a viewer opening the captions wakes it
+	if (now - runStartedAt - pausedMs > settings.maxhours * 3600e3) {
 		stop(`Stopped by itself after ${settings.maxhours} hours (a microphone left on?). Press Start if the service is still going.`, 'time limit');
 	} else if (now - lastSpeechAt > settings.idlemin * 60e3) {
 		stop(`Stopped by itself: no speech for ${settings.idlemin} minutes. Press Start when someone is speaking.`, 'no speech');
@@ -602,7 +709,11 @@ async function start() {
 		if (!mediaStream || mediaStream.getAudioTracks().every((t) => t.readyState !== 'live')) await openInput();
 		if (!mediaStream) throw new Error('no audio input');
 		sessionId = crypto.randomUUID();
+		runId += 1;
 		running = true;
+		force = false;
+		paused = false;
+		pausedMs = 0;
 		runStartedAt = lastSpeechAt = performance.now();
 		segCount = corrected = changed = 0;
 		lags.length = 0;
@@ -611,7 +722,12 @@ async function start() {
 		$('lag50').textContent = '–';
 		$('summary').innerHTML = '';
 		$('mic').disabled = $('room').disabled = true;
-		await openRecognizer();
+		// Nobody watching yet: wait for the first phone or overlay instead of paying for an empty room.
+		if (wantsAudio()) await openRecognizer();
+		else {
+			paused = true;
+			pausedAt = performance.now();
+		}
 		$('start').textContent = 'Stop captions';
 		$('start').classList.replace('primary', 'stop');
 		$('hide').disabled = false;
@@ -620,8 +736,10 @@ async function start() {
 		reportTimer = setInterval(() => report(), REPORT_EVERY_MS);
 		sendStatus();
 		renderLinks();
+		showPaused();
 	} catch (e) {
 		running = false;
+		paused = false;
 		await closeRecognizer();
 		$('mic').disabled = $('room').disabled = false;
 		setState(e instanceof LimitError ? e.message : `Could not start: ${e.message || e}`);
@@ -634,6 +752,11 @@ async function stop(message, reason) {
 	if (!running) return;
 	const summary = report(true, reason); // before `running` flips: audio time is measured from it
 	running = false;
+	runId += 1;
+	paused = false;
+	clearTimeout(pauseTimer);
+	pauseTimer = null;
+	$('force').hidden = true;
 	clearTimeout(restartTimer);
 	clearInterval(guardTimer);
 	clearInterval(reportTimer);

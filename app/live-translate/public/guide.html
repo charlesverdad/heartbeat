@@ -27,17 +27,14 @@
 		<h2>Set up FreeShow (once)</h2>
 		<ol class="steps">
 			<li>
-				<strong>Copy the overlay link</strong>
-				Open the <a href="/operator">operator console</a>, pick the room, and choose lines, text size and position under <em>FreeShow overlay</em>. The preview shows sample captions so you can judge the size. Press <span class="kbd">Copy</span>.
+				<strong>Download your room's overlay file</strong>
+				Use the <em>Download FreeShow overlay</em> button for your room above, or the same button in the <a href="/operator">operator console</a>, which also lets you pick lines, text size and position first (the preview shows sample captions). The file is a ready-made overlay holding the right link.
 			</li>
 			<li>
-				<strong>Make an overlay</strong>
-				In FreeShow, open the <span class="kbd">Overlays</span> tab in the drawer at the bottom and add a <span class="kbd">New overlay</span>. Name it “Live translation”.
-			</li>
-			<li>
-				<strong>Add a Website item</strong>
-				Edit the overlay. Under <span class="kbd">Add items</span>, choose <span class="kbd">Website</span>, then paste the link into the item's website address. Stretch the item to cover the whole slide: the captions place themselves at the bottom (or top) of it.
-				<figure class="shot"><img src="/guide/freeshow-website-url.webp" alt="FreeShow's overlay editor: the Website item's URL field holds the overlay link" loading="lazy" /><figcaption>The Website item's URL field, in FreeShow's overlay editor.</figcaption></figure>
+				<strong>Import it into FreeShow</strong>
+				In FreeShow press <span class="kbd">Ctrl</span>+<span class="kbd">I</span> (or <em>Import</em> in the Shows drawer), choose <span class="kbd">More options</span>, then <span class="kbd">Overlay</span>, and pick the downloaded <code>.fsoverlay</code> file. “Live translation (vi) · <em>your room</em>” appears under the <span class="kbd">Overlays</span> tab.
+				<figure class="shot"><img src="/guide/freeshow-import.webp" alt="FreeShow's Import window with Show, Project and More options" loading="lazy" /><figcaption>Import → <em>More options</em>…</figcaption></figure>
+				<figure class="shot"><img src="/guide/freeshow-import-overlay.webp" alt="FreeShow's Import, More options: Template, Overlay, Action, Stage layout, Theme" loading="lazy" /><figcaption>…→ <em>Overlay</em>, then pick the file.</figcaption></figure>
 			</li>
 			<li>
 				<strong>Choose which screens show it</strong>
@@ -50,6 +47,11 @@
 				<figure class="shot"><img src="/guide/freeshow-overlay-menu.webp" alt="Right-click menu on the Live translation overlay with Edit and Lock to output" loading="lazy" /><figcaption>Right-click the overlay: <em>Edit</em> to change the link, <em>Lock to output</em> to keep it on.</figcaption></figure>
 			</li>
 		</ol>
+		<details class="byhand">
+			<summary>Or make the overlay by hand</summary>
+			<p>Copy the overlay link from the operator console. In FreeShow, open the <span class="kbd">Overlays</span> tab, add a <span class="kbd">New overlay</span>, edit it, choose <span class="kbd">Add items</span> → <span class="kbd">Website</span>, paste the link into the item's website address, and stretch the item over the whole slide.</p>
+			<figure class="shot"><img src="/guide/freeshow-website-url.webp" alt="FreeShow's overlay editor: the Website item's URL field holds the overlay link" loading="lazy" /><figcaption>The Website item's URL field, in FreeShow's overlay editor.</figcaption></figure>
+		</details>
 
 		<h2>Every Sunday</h2>
 		<ol class="steps">
@@ -84,6 +86,7 @@
 			<tbody>
 				<tr><td>Stops by itself after <strong>3 hours</strong>, or after <strong>20 minutes</strong> with no speech</td><td>A microphone left on would otherwise be translated (and paid for) all afternoon.</td></tr>
 				<tr><td>At most <strong>4 hours a day</strong> of translation, enforced by the server</td><td>Even if a computer misbehaves, the bill cannot run away.</td></tr>
+				<tr><td>Pauses by itself while <strong>nobody is watching</strong> (no phone or FreeShow overlay open), and starts again when one opens. <em>Caption anyway</em> overrides it</td><td>A room with no one reading the captions costs nothing.</td></tr>
 				<tr><td>AI correction only for real sentences (3 words or more)</td><td>Silence and “mmm” cost nothing.</td></tr>
 				<tr><td>A monthly Azure budget with email alerts</td><td>The church's Azure owners hear about it early if spending climbs.</td></tr>
 				<tr><td>Only one operator page per room</td><td>Opening the console somewhere else takes over and stops the first one, so two never fight.</td></tr>
@@ -131,7 +134,12 @@
 			c1.textContent = `Phones: ${location.host}/${r}`;
 			const c2 = document.createElement('code');
 			c2.textContent = `FreeShow: ${location.host}/o/${r}`;
-			d.append(s, c1, c2);
+			const dl = document.createElement('a');
+			dl.className = 'button';
+			dl.href = `/freeshow/${r}.fsoverlay`;
+			dl.download = '';
+			dl.textContent = 'Download FreeShow overlay';
+			d.append(s, c1, c2, dl);
 			box.append(d);
 		}
 		if (!rooms.length) box.remove();

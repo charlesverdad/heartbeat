@@ -40,6 +40,8 @@ confirms.
 | D22 | Overlay flows YouTube-style: left-aligned, greedy line wrap, finished lines never reflow, new words pop in one by one (off with `pop=0` or reduced-motion) | Charles asked | ☑ |
 | D23 | Branding follows Pulse v2 (Inter Tight, black/warm neutrals, one red accent, Heartbeat lockup/mark); captions use the system font stack for full Vietnamese/Persian/Chinese coverage | Charles asked; Opus 5.5 | ☐ |
 | D24 | Local dev never writes keys to disk: `dev.sh` passes them from `tofu output` into a clean `env -i` environment for wrangler (`CLOUDFLARE_INCLUDE_PROCESS_ENV`). Production keys live only in wrangler secrets | Charles (no plaintext secrets) | ☑ |
+| D25 | Translation pauses itself (Azure recognizer closed, no speech or AI spend) after 45 s with no phone page or FreeShow overlay connected to the room, and resumes when one connects. Start on an empty room waits. "Caption anyway" forces it on for the run; a setting forces it always (e.g. for a transcript). The operator's own preview frame does not count | Charles asked; Opus 5.5 chose the 45 s grace | ☐ |
+| D26 | FreeShow setup is an importable overlay file: `/freeshow/<room>.fsoverlay` (plain JSON, Import → More options → Overlay) with one full-slide Website item. Generated per request so the host and overlay options are right | Charles asked | ☐ |
 
 ## Assumptions (to verify)
 

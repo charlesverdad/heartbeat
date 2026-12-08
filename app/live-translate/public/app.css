@@ -96,7 +96,7 @@ label.inline { display: inline-flex; gap: 8px; align-items: center; margin-right
 .meter div { height: 100%; width: 0; background: var(--ink); transition: width 60ms linear; }
 .meter div.clip { background: var(--accent); }
 .meter div.quiet { background: var(--text-4); }
-.stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 18px 0 0; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(76px, 1fr)); gap: 12px; margin: 18px 0 0; }
 .stats dt { font-size: 12px; color: var(--text-3); }
 .stats dd { margin: 2px 0 0; font-size: 22px; font-weight: 600; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
 .qrrow { display: flex; gap: 16px; align-items: center; margin-top: 12px; }
@@ -161,7 +161,7 @@ table.usage td { padding: 6px 6px 6px 0; border-bottom: 1px solid var(--line); w
 .doc td code { white-space: nowrap; }
 .roomlinks { display: grid; grid-template-columns: 1fr; gap: 8px; margin-top: 12px; }
 .roomlinks div { border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; background: var(--surface); display: grid; grid-template-columns: 110px 1fr; gap: 2px 12px; align-items: baseline; }
-.roomlinks strong { text-transform: capitalize; grid-row: span 2; }
+.roomlinks strong { text-transform: capitalize; grid-row: span 3; }
 .roomlinks code { background: none; padding: 0; color: var(--text-3); overflow-wrap: anywhere; }
 
 /* ---------------- phone */
@@ -201,3 +201,9 @@ table.usage td { padding: 6px 6px 6px 0; border-bottom: 1px solid var(--line); w
 .boxed .box { align-self: stretch; max-height: calc(var(--max-h, 100vh) + 0.6em); background: rgba(0, 0, 0, 0.6); border-radius: 0.3em; margin: 0.4em 3vw; }
 .boxed .line p, .boxed .box > .en { text-shadow: none; -webkit-text-stroke: 0; }
 @media (prefers-reduced-motion: reduce) { .line .pop { animation: none; } }
+
+a.button { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; padding: 9px 16px; border-radius: 999px; border: 1px solid var(--line-strong); color: var(--text); font-weight: 600; font-size: 14px; }
+a.button.primary { background: var(--ink, #000); color: #fff; border-color: transparent; }
+.roomlinks a.button { margin-top: 6px; grid-column: 2; justify-self: start; padding: 6px 12px; font-size: 13px; }
+.byhand { margin-top: 8px; border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; }
+.byhand summary { cursor: pointer; font-weight: 600; }

@@ -34,7 +34,11 @@ desk aux / webcam mic ─► operator page (Chrome on the FreeShow Mac mini)
   Azure monthly budget emails the subscription Owners. Every session's usage and cost is stored (Budget Durable
   Object) and shown on the operator page.
 
-A guide for the FreeShow side, with screenshots, is served at `/guide`.
+- **Pauses with nobody watching**: 45 s after the last phone or FreeShow overlay disconnects, the operator page
+  closes the Azure recognizer (no spend) and reopens it when one connects. "Caption anyway" overrides it.
+
+A guide for the FreeShow side, with screenshots, is served at `/guide`. Each room has an importable FreeShow overlay at
+`/freeshow/<room>.fsoverlay` (Import → More options → Overlay); it takes the same options as `/o/<room>`.
 
 ## Sunday use (operator)
 

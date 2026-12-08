@@ -17,7 +17,7 @@ export const MAX_TEXT = 2000; // characters per field; a 70 s Azure segment is w
 export const LANGS = ['vi', 'fa', 'zh-Hant', 'zh-Hans', 'ko', 'en'];
 const SLUG = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 // Paths that can never be room names (they are routes).
-const RESERVED = new Set(['operator', 'api', 'ws', 'c', 'o', 'healthz', 'guide', 'vendor']);
+const RESERVED = new Set(['operator', 'api', 'ws', 'c', 'o', 'healthz', 'guide', 'vendor', 'freeshow']);
 
 /** Rooms are fixed, durable names configured on the Worker (ROOMS="sydney,gold-coast,..."). */
 export function parseRooms(value) {

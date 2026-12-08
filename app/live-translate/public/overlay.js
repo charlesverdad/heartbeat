@@ -158,5 +158,5 @@ if (p.get('demo') === '1') {
 			english = '';
 			render();
 		},
-	});
+	}, { preview: p.get('preview') === '1' });
 }

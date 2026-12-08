@@ -15,6 +15,15 @@ assert.equal(ov.status, 200);
 assert.equal(ov.headers.get('x-frame-options'), null, 'overlay must be frameable');
 assert.equal((await fetch(`${base}/c/not-a-room`)).status, 404);
 assert.equal((await fetch(`${base}/o/operator`)).status, 404);
+{
+	const r = await fetch(`${base}/freeshow/${ch}.fsoverlay?lines=3&size=999&pos=top`);
+	assert.equal(r.status, 200);
+	assert.match(r.headers.get('content-disposition'), /\.fsoverlay"$/);
+	const { overlay } = await r.json();
+	assert.equal(overlay.items[0].type, 'web');
+	assert.equal(overlay.items[0].web.src, `${base}/o/${ch}?lang=vi&lines=3&size=54&pos=top`); // bad size ignored
+	assert.equal((await fetch(`${base}/freeshow/not-a-room.fsoverlay`)).status, 404);
+}
 const short = await fetch(`${base}/${ch}`, { redirect: 'manual' });
 assert.equal(short.status, 302);
 assert.ok(short.headers.get('location').endsWith(`/c/${ch}`));
@@ -82,6 +91,23 @@ const sub3 = new WebSocket(`${ws}/ws/sub/${ch}`); const got3 = collect(sub3); aw
 await sleep(300);
 assert.deepEqual(got3[0].cues, []);
 assert.equal(got3[0].status.hidden, true);
+
+// the operator hears how many are watching; its own preview frame does not count
+{
+	// Other real viewers (a phone, FreeShow) may be on this room: compare against a count taken now.
+	const ops = collect(pub);
+	const sub4 = new WebSocket(`${ws}/ws/sub/${ch}`); await opened(sub4);
+	await sleep(300);
+	const before = ops.filter((m) => m.t === 'viewers').at(-1)?.n;
+	assert.ok(before >= 4, 'sub1-4 counted');
+	const prev = new WebSocket(`${ws}/ws/sub/${ch}?preview=1`); await opened(prev);
+	await sleep(200);
+	assert.equal(ops.filter((m) => m.t === 'viewers').at(-1)?.n, before, 'preview must not count');
+	sub4.close();
+	await sleep(300);
+	assert.equal(ops.filter((m) => m.t === 'viewers').at(-1)?.n, before - 1, 'a viewer leaving is counted');
+	prev.close();
+}
 
 // a second operator page replaces the first (close code 4000)
 const closed = new Promise((ok) => (pub.onclose = (e) => ok(e.code)));

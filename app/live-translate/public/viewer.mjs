@@ -47,7 +47,7 @@ export function channelFromPath(pathname) {
  * Connect to a channel. handlers: onSnapshot, onInterim, onFinal, onStatus, onClear, onConn(state).
  * Returns { close() }.
  */
-export function subscribe(channel, handlers) {
+export function subscribe(channel, handlers, { preview = false } = {}) {
 	let ws = null;
 	let backoff = 500;
 	let closed = false;
@@ -56,7 +56,7 @@ export function subscribe(channel, handlers) {
 
 	const open = () => {
 		const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-		ws = new WebSocket(`${proto}://${location.host}/ws/sub/${channel}`);
+		ws = new WebSocket(`${proto}://${location.host}/ws/sub/${channel}${preview ? '?preview=1' : ''}`);
 		handlers.onConn?.('connecting');
 		const alive = () => {
 			clearTimeout(watchdog);
@@ -102,6 +102,18 @@ export function subscribe(channel, handlers) {
 			backoff = 500;
 			open();
 		}
+	});
+	// Leaving the page (or Chrome keeping it in the back/forward cache) closes the socket, so the operator
+	// sees one viewer fewer and can pause Azure when nobody is left. Coming back reconnects.
+	window.addEventListener('pagehide', () => {
+		closed = true;
+		ws?.close();
+	});
+	window.addEventListener('pageshow', (ev) => {
+		if (!ev.persisted) return;
+		closed = false;
+		backoff = 500;
+		open();
 	});
 	open();
 	return {

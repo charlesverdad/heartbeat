@@ -47,6 +47,21 @@ export class ChannelRoom extends DurableObject {
 		return { t: 'snapshot', cues, interim, status };
 	}
 
+	/** Phones and FreeShow overlays connected now (not the operator's preview). */
+	viewers(except) {
+		return this.ctx.getWebSockets('sub').filter((s) => s !== except && !this.ctx.getTags(s).includes('preview')).length;
+	}
+
+	/** Tell the operator how many are watching: with nobody watching it pauses Azure. */
+	tellViewers(except) {
+		const data = JSON.stringify({ t: 'viewers', n: this.viewers(except) });
+		for (const ws of this.ctx.getWebSockets('pub')) {
+			try {
+				ws.send(data);
+			} catch {}
+		}
+	}
+
 	broadcast(msg) {
 		const data = JSON.stringify(msg);
 		for (const ws of this.ctx.getWebSockets('sub')) {
@@ -60,7 +75,8 @@ export class ChannelRoom extends DurableObject {
 
 	async fetch(request) {
 		if (request.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket', { status: 426 });
-		const role = new URL(request.url).searchParams.get('role') === 'pub' ? 'pub' : 'sub';
+		const params = new URL(request.url).searchParams;
+		const role = params.get('role') === 'pub' ? 'pub' : 'sub';
 		const { 0: client, 1: server } = new WebSocketPair();
 		if (role === 'pub') {
 			// One operator at a time: a new operator page replaces the old one (e.g. after a reload).
@@ -70,9 +86,15 @@ export class ChannelRoom extends DurableObject {
 				} catch {}
 			}
 		}
-		this.ctx.acceptWebSocket(server, [role]);
-		if (role === 'sub') server.send(JSON.stringify(this.snapshot()));
-		else this.broadcast({ ...this.status(), pub: true });
+		const preview = role === 'sub' && params.get('preview') === '1';
+		this.ctx.acceptWebSocket(server, preview ? [role, 'preview'] : [role]);
+		if (role === 'sub') {
+			server.send(JSON.stringify(this.snapshot()));
+			if (!preview) this.tellViewers();
+		} else {
+			this.broadcast({ ...this.status(), pub: true });
+			this.tellViewers();
+		}
 		return new Response(null, { status: 101, webSocket: client });
 	}
 
@@ -115,9 +137,11 @@ export class ChannelRoom extends DurableObject {
 			ws.close(code, reason);
 		} catch {}
 		if (this.ctx.getTags(ws).includes('pub')) this.broadcast(this.status());
+		else this.tellViewers(ws);
 	}
 
 	async webSocketError(ws) {
 		if (this.ctx.getTags(ws).includes('pub')) this.broadcast(this.status());
+		else this.tellViewers(ws);
 	}
 }
