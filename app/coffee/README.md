@@ -43,8 +43,10 @@ Safari, so use the app). The server keeps phone orders for 7 days, hashed IPs on
   (`POST /api/stations`), which gets a token; the PIN is stored as PBKDF2. Limits: 4 orders per phone (device id) and
   30 per IP per 10 min, 200 per cart per hour; 8 wrong PINs per IP and 10 per cart per 10 min (a cart's own iPad
   never needs its PIN, so guessing can't lock it out); 5 new carts per IP per day, 100 in all. Orders carry an
-  idempotency key, so a retry never doubles up. The Pages secret `STATION_PIN` (v3's PIN) is now only the salt for
-  hashed IPs and device ids; keep it.
+  idempotency key, so a retry never doubles up. The Pages secret `STATION_PIN` (v3's PIN, keychain
+  `heartbeat-coffee-station-pin`) is the church's **setup code**: making a new coffee cart asks for it (wrong guesses are
+  limited like PINs). It also salts hashed IPs and device ids; keep it. Carts tidy themselves away: one that never took
+  phone orders after a day, any cart after 60 days without its iPad syncing.
 - `public/mark.js`: the Hebrews mark, the Heartbeat letters rearranged: C is the cup, B its handle, H a sugar cube
   dropping in. `public/icons/` are rendered from the same shapes.
 - `migrations/`: D1 schema. `wrangler.jsonc`: bindings (production `coffee`, previews `coffee-preview`).

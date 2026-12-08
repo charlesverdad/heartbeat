@@ -21,6 +21,8 @@
 import { cleanItem, cleanMenu, viewMenu, LIMITS } from '../../public/menu.js';
 
 const STATION_TIMEOUT_MS = 45 * 1000; // the iPad syncs every 3 s: silent this long means the barista is offline
+const UNUSED_MS = 24 * 3600 * 1000; // a cart that never took phone orders goes after a day
+const IDLE_MS = 60 * 24 * 3600 * 1000; // any cart goes after 60 days without its iPad syncing
 const KEEP_MS = 7 * 24 * 3600 * 1000; // phone orders are only a hand-off: keep a week
 const FIRST_SYNC_MS = 4 * 3600 * 1000; // a fresh iPad picks up open orders from the last 4 hours
 const PER_PHONE = { count: 4, ms: 10 * 60 * 1000 }; // orders per phone (device id) per 10 minutes
@@ -87,8 +89,19 @@ const isOpen = (station, now) => !!station.open && now - station.seen_at < STATI
 const cartState = (station, now) => (isOpen(station, now) ? 'open' : station.open ? 'offline' : 'closed');
 
 // ---------- Phone ----------
+// Old carts tidy themselves away (test carts, iPads that were reset): checked whenever the list is read.
+async function forgetOldCarts(env, now) {
+	const old = '(seen_at = 0 AND created_at < ?) OR (seen_at > 0 AND seen_at < ?)';
+	await env.DB.batch([
+		env.DB.prepare(`DELETE FROM orders WHERE station IN (SELECT id FROM stations WHERE ${old})`).bind(now - UNUSED_MS, now - IDLE_MS),
+		env.DB.prepare(`DELETE FROM pin_failures WHERE station IN (SELECT id FROM stations WHERE ${old})`).bind(now - UNUSED_MS, now - IDLE_MS),
+		env.DB.prepare(`DELETE FROM stations WHERE ${old}`).bind(now - UNUSED_MS, now - IDLE_MS),
+	]);
+}
+
 async function locations(env) {
 	const now = Date.now();
+	await forgetOldCarts(env, now);
 	const { results } = await env.DB.prepare('SELECT id, name, open, seen_at FROM stations ORDER BY name COLLATE NOCASE').all();
 	return json({ locations: results.map((s) => ({ id: s.id, name: s.name, open: isOpen(s, now), state: cartState(s, now) })) });
 }
@@ -181,7 +194,7 @@ async function getOrder(env, id) {
 // Every attempt is written down first, in the same transaction as the counts, so parallel guesses can't slip past
 // the limits; a right PIN deletes its own row. A cart's own iPad runs on its token, so a cart whose PIN is being
 // guessed keeps working: only moving or changing it waits.
-async function checkPin(request, env, station, pin) {
+async function checkPin(request, env, station, pin, matches = async (p) => safeEqual(await pinHash(p, station.pin_salt), station.pin_hash), wrong = 'Wrong PIN') {
 	const client = await clientOf(request, env);
 	const now = Date.now();
 	const since = now - PIN_TRIES.ms;
@@ -192,12 +205,19 @@ async function checkPin(request, env, station, pin) {
 	]);
 	// Counts include this attempt, hence ">".
 	if (mine.results[0].n > PIN_TRIES.count || cart.results[0].n > PIN_PER_CART) return fail('Too many wrong PINs. Wait ten minutes.', 429);
-	if (PIN_RE.test(pin ?? '') && safeEqual(await pinHash(pin, station.pin_salt), station.pin_hash)) {
+	if (PIN_RE.test(pin ?? '') && (await matches(pin))) {
 		await env.DB.prepare('DELETE FROM pin_failures WHERE rowid = ?').bind(attempt.meta.last_row_id).run();
 		return null;
 	}
 	await env.DB.prepare('DELETE FROM pin_failures WHERE at < ?').bind(since).run();
-	return fail('Wrong PIN', 401);
+	return fail(wrong, 401);
+}
+
+// Only people who know the church's setup code can make a new coffee cart (the Pages secret STATION_PIN, the old
+// v3 barista PIN; keychain heartbeat-coffee-station-pin). Wrong guesses count like wrong PINs. Unset (local dev): no code.
+async function checkSetupCode(request, env, code) {
+	if (!env.STATION_PIN) return null;
+	return checkPin(request, env, { id: '*setup' }, code, async (c) => safeEqual(await sha(`setup:${c}`), await sha(`setup:${env.STATION_PIN}`)), 'Wrong setup code');
 }
 
 function checkNewPin(pin) {
@@ -211,6 +231,8 @@ async function createStation(request, env) {
 	const body = (await readJSON(request)) ?? {};
 	const name = cleanName(body.name);
 	if (!name) return fail('Give this coffee cart a name, like “Gold Coast”.');
+	const denied = await checkSetupCode(request, env, body.code);
+	if (denied) return denied;
 	const bad = checkNewPin(body.pin);
 	if (bad) return fail(bad);
 	const now = Date.now();
@@ -371,6 +393,7 @@ export async function onRequest({ request, env }) {
 		const one = path.match(/^\/api\/orders\/([a-z2-9]{16})$/);
 		if (one && method === 'GET') return await getOrder(env, one[1]);
 		if (path === '/api/stations' && method === 'POST') return await createStation(request, env);
+		if (path === '/api/stations/code' && method === 'POST') return (await checkSetupCode(request, env, (await readJSON(request))?.code)) ?? json({ ok: true });
 		if (path === '/api/stations/claim' && method === 'POST') return await claimStation(request, env);
 		if (path.startsWith('/api/station/') && method === 'POST') {
 			const station = await stationOf(request, env);

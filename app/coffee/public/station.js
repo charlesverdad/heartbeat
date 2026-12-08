@@ -438,10 +438,24 @@ $('setupForm').addEventListener('submit', async (e) => {
 		return $('cartName').focus();
 	}
 	$('setupDialog').close();
+	// Only the church can make new coffee carts: ask for its setup code first.
+	const code = await askPin({
+		title: 'Church setup code',
+		text: 'Ask the church office for the 6-digit code for new coffee carts.',
+		check: async (c) => {
+			try {
+				await sync.checkCode(c);
+				return true;
+			} catch (err) {
+				return offline(err);
+			}
+		},
+	});
+	if (!code) return;
 	const pin = await chooseNewPin(`Barista PIN for ${name}`);
 	if (!pin) return;
 	try {
-		await sync.create(name, pin);
+		await sync.create(name, pin, code);
 		closePin();
 		setView('barista');
 		sync.start();

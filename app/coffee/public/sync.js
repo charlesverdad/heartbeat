@@ -171,8 +171,10 @@ export function createSync({ store, storage, getMenu = () => null, fetch: fetchF
 		hasStation: () => !!station,
 		station: publicStation,
 		// Set this iPad up as a new coffee cart.
-		async create(name, pin) {
-			adopt(await call('/api/stations', { name, pin }, false));
+		// The church's setup code: checked before choosing a PIN, and sent again with create.
+		checkCode: (code) => call('/api/stations/code', { code }, false),
+		async create(name, pin, code) {
+			adopt(await call('/api/stations', { name, pin, code }, false));
 			return publicStation();
 		},
 		// Move an existing cart to this iPad (needs its PIN). Returns the cart's menu on the server, if it has one.
