@@ -122,3 +122,14 @@ resource "azurerm_consumption_budget_resource_group" "live_translate" {
     contact_roles  = ["Owner"]
   }
 }
+
+# Text translation (Azure Translator), for translating the AI-corrected English. Pay per character (S1).
+resource "azurerm_cognitive_account" "translator" {
+  name                = "translator-hb-live-translate"
+  location            = azurerm_resource_group.live_translate.location
+  resource_group_name = azurerm_resource_group.live_translate.name
+  kind                = "TextTranslation"
+  sku_name            = "S1"
+
+  tags = azurerm_resource_group.live_translate.tags
+}

@@ -26,3 +26,13 @@ output "openai_key" {
   value       = azurerm_cognitive_account.openai.primary_access_key
   sensitive   = true
 }
+
+output "translator_key" {
+  description = "Pipe, never print: tofu output -raw translator_key"
+  value       = azurerm_cognitive_account.translator.primary_access_key
+  sensitive   = true
+}
+
+output "translator_region" {
+  value = azurerm_cognitive_account.translator.location
+}
