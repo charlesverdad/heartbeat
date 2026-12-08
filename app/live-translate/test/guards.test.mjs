@@ -83,9 +83,21 @@ test('correction prompt carries context, rules and only the chosen languages', (
 	const { messages, langs } = buildMessages({ en: 'she won', prev: ['a', 'b', 'c'], targets: ['vi', 'xx'], passage: 'John 11', names: ['Wonki'] });
 	assert.deepEqual(langs, ['vi']);
 	assert.match(messages[0].content, /Ngài/);
-	assert.match(messages[1].content, /PREVIOUS: b c/);
+	assert.match(messages[1].content, /PREVIOUS: a b c/);
 	assert.match(messages[1].content, /John 11/);
 	assert.match(messages[1].content, /Wonki/);
+	const withNotes = buildMessages({ en: 'x', prev: ['1', '2', '3', '4', '5', '6'], notes: 'Memorial for Sarah' });
+	assert.match(withNotes.messages[1].content, /PREVIOUS: 3 4 5 6\n/);
+	assert.match(withNotes.messages[1].content, /Notes from the operator: Memorial for Sarah/);
+});
+
+test('the model can decline audio it cannot make sense of', () => {
+	const d = parseCorrection('{"drop": true}', ['vi'], 'Like comforting, the closer to the Star Wars.');
+	assert.equal(d.drop, true);
+	assert.deepEqual(d.parts, []);
+	// A long line always holds something real: never dropped, Azure's version stands.
+	const long = 'God. Yes, vodka. Father God, we thank You for the visa that came through for the family, the mother, father, and two sisters.';
+	assert.equal(parseCorrection('{"drop": true}', ['vi'], long), null);
 });
 
 test('correction answers are parsed defensively', () => {
@@ -113,7 +125,7 @@ test('sentences reach the screens in spoken order, whatever order corrections re
 	q.settle(a, null);
 	assert.deepEqual(out, ['one two three', 'FOUR']);
 	assert.equal(q.size, 0);
-	assert.deepEqual(FinalQueue.context(['p1', 'p2', 'p3'], [a, b], b), ['p3', 'one two three']);
+	assert.deepEqual(FinalQueue.context(['p0', 'p1', 'p2', 'p3'], [a, b], b), ['p1', 'p2', 'p3', 'one two three']);
 });
 
 test('long Azure sentences are split at sentence ends only when languages line up', async () => {

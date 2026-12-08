@@ -42,6 +42,10 @@ confirms.
 | D24 | Local dev never writes keys to disk: `dev.sh` passes them from `tofu output` into a clean `env -i` environment for wrangler (`CLOUDFLARE_INCLUDE_PROCESS_ENV`). Production keys live only in wrangler secrets | Charles (no plaintext secrets) | ☑ |
 | D25 | Translation pauses itself (Azure recognizer closed, no speech or AI spend) after 45 s with no phone page or FreeShow overlay connected to the room, and resumes when one connects. Start on an empty room waits. "Caption anyway" forces it on for the run; a setting forces it always (e.g. for a transcript). The operator's own preview frame does not count | Charles asked; Opus 5.5 chose the 45 s grace | ☐ |
 | D26 | FreeShow setup is an importable overlay file: `/freeshow/<room>.fsoverlay` (plain JSON, Import → More options → Overlay) with one full-slide Website item. Generated per request so the host and overlay options are right | Charles asked | ☐ |
+| D27 | Automatic gain (Chrome AGC) is **on by default** ("Boost a quiet input"; `?agc=0/1` overrides). 2026-12-08 Sydney: the desk aux was so quiet that the level bar moved but Azure returned no words and no error | Opus 5.5 | ☐ |
+| D28 | Correction prompt **v3** on **gpt-5.4-mini** (was gpt-4.1-mini), chosen on a replay of 2026-12-08's lines (`test/bench`): 4 sentences of context, operator **notes** box, fixes only by sound-alike, `{"drop": true}` for unrecoverable audio ("Star Wars" in a prayer), Ngài only for God, "Jesus Christ" = "Chúa Giê-xu Christ". Median AI time 0.8 s vs 0.7 s | Opus 5.5 | ☐ |
+| D29 | Fragments (under 4 words or no closing punctuation) are held up to 4 s (at most 3 times) and joined onto the next sentence before the AI, so "Who" and "Yes, vodka." are never corrected or shown alone | Opus 5.5 | ☐ |
+| D30 | Every line sent for correction is logged in the Budget DO (`lines`: raw Azure English and translation, AI English and translation, outcome); read with `GET /api/lines` (Access). Hidden lines are never sent, so never stored. Local exports live in `youtube/live-translation/sessions/` (gitignored: they name people) | Opus 5.5 | ☐ |
 
 ## Assumptions (to verify)
 

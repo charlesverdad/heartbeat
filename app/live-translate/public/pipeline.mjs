@@ -44,7 +44,7 @@ export class FinalQueue {
 	/** Recent text for the LLM's context: published sentences, then those still waiting before `item`. */
 	static context(published, waiting, item) {
 		const before = waiting.slice(0, waiting.indexOf(item)).map((i) => i.en);
-		return [...published, ...before].slice(-2);
+		return [...published, ...before].slice(-4);
 	}
 }
 

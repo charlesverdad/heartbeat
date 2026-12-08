@@ -23,7 +23,7 @@
 		"CUSTOM_SPEECH_ENDPOINT_ID": "",
 		// LLM correction pass (endpoint set by deploy.sh from tofu output; key is a secret).
 		"AZURE_OPENAI_ENDPOINT": "",
-		"AZURE_OPENAI_DEPLOYMENT": "gpt-4.1-mini",
+		"AZURE_OPENAI_DEPLOYMENT": "gpt-5.4-mini",
 		// Spending caps per Sydney day, enforced by the Worker. 4 h covers two services plus rehearsal.
 		"SPEECH_DAILY_MINUTES": "240",
 		"LLM_DAILY_CALLS": "2000"

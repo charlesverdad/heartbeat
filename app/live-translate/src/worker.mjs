@@ -22,7 +22,7 @@
 
 import { verifyAccess } from './access.mjs';
 import { budgetStub } from './budget.mjs';
-import { correctSentence, worthCorrecting } from './correct.mjs';
+import { correctSentence, PREV_COUNT, worthCorrecting } from './correct.mjs';
 import { isRoom, LANGS, MAX_TEXT, parseRooms } from './protocol.mjs';
 import vocab from './vocab.json';
 
@@ -189,16 +189,17 @@ export default {
 				const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : '');
 				const input = {
 					en,
-					prev: Array.isArray(body.prev) ? body.prev.slice(-2).map((s) => str(s, 1000)) : [],
+					prev: Array.isArray(body.prev) ? body.prev.slice(-PREV_COUNT).map((s) => str(s, 1000)) : [],
 					targets: Array.isArray(body.targets) ? [...new Set(body.targets.filter((t) => LANGS.includes(t)))].slice(0, 2) : ['vi'],
 					passage: str(body.passage, 120),
+					notes: str(body.notes, 500),
 					names: vocab.phrases,
 				};
 				try {
 					const { result, promptTokens, completionTokens } = await correctSentence(env, input);
 					await budgetStub(env).llmDone({ session, promptTokens, completionTokens, failed: !result });
-					const model = env.AZURE_OPENAI_DEPLOYMENT || 'gpt-4.1-mini';
-					await log(result ? { en: result.en, tr: result.tr, parts: result.parts, prev: input.prev, outcome: 'corrected', model } : { prev: input.prev, outcome: 'unusable answer', model });
+					const model = env.AZURE_OPENAI_DEPLOYMENT || 'gpt-5.4-mini';
+					await log(result ? { en: result.en, tr: result.tr, parts: result.parts, prev: input.prev, outcome: result.drop ? 'dropped' : 'corrected', model } : { prev: input.prev, outcome: 'unusable answer', model });
 					return json(result ? { ...result, model } : { skipped: 'unusable answer' });
 				} catch (e) {
 					await budgetStub(env).llmDone({ session, failed: true });

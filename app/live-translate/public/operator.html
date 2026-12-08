@@ -47,6 +47,9 @@
 				<label>Today's passage <span class="muted">(optional, helps Bible quotes)</span>
 					<input id="passage" placeholder="e.g. John 11:28-44" maxlength="120" />
 				</label>
+				<label>Notes for the AI <span class="muted">(optional: who is being remembered or prayed for, names, the occasion)</span>
+					<textarea id="notes" rows="3" maxlength="500" placeholder="e.g. Prayer night. Remembering Sarah, who passed away; her family arrives this week."></textarea>
+				</label>
 				<dl class="stats">
 					<div><dt>Delay</dt><dd id="lag50">–</dd></div>
 					<div><dt>Sentences</dt><dd id="segs">0</dd></div>
@@ -111,6 +114,7 @@
 				<label>Silence that ends a sentence (ms) <input id="silence" type="number" min="100" max="5000" step="50" /></label>
 				<label>Longest sentence before a forced break (ms, 20000–70000) <input id="maxms" type="number" min="20000" max="70000" step="1000" /></label>
 				<label class="inline" style="margin-top:14px"><input id="stable" type="checkbox" /> Steadier live text (hold back the last few words until they settle)</label>
+				<label class="inline" style="margin-top:14px"><input id="agc" type="checkbox" /> Boost a quiet input (automatic gain; keep on unless the level bar is often red)</label>
 				<label class="inline" style="margin-top:14px"><input id="always" type="checkbox" /> Caption even when nobody is watching (normally it pauses, and costs nothing, until a phone or the FreeShow overlay opens)</label>
 				<label>Stop by itself after (hours) <input id="maxhours" type="number" min="0.5" max="4" step="0.5" /></label>
 				<label>…or after this many minutes with no speech <input id="idlemin" type="number" min="5" max="60" step="5" /></label>

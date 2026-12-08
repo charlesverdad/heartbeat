@@ -34,6 +34,13 @@ desk aux / webcam mic ─► operator page (Chrome on the FreeShow Mac mini)
   Azure monthly budget emails the subscription Owners. Every session's usage and cost is stored (Budget Durable
   Object) and shown on the operator page.
 
+- **Correction** (gpt-5.4-mini, prompt in `src/correct.mjs`): fixes mishearings only by sound-alike, keeps names as names,
+  and may drop a line it cannot make sense of (music, crowd); dropped lines stay in the operator's transcript. Short
+  fragments are held up to 4 s and joined onto the next sentence first. The operator's **Notes for the AI** (the occasion,
+  who is being remembered) go with every correction.
+- **Review log**: every corrected line (raw Azure and AI versions) is kept; `GET /api/lines?since=<ms>` (Access).
+  Replay a night's lines through prompt/model variants with `test/bench/replay.mjs` (see its header).
+
 - **Pauses with nobody watching**: 45 s after the last phone or FreeShow overlay disconnects, the operator page
   closes the Azure recognizer (no spend) and reopens it when one connects. "Caption anyway" overrides it.
 
@@ -44,7 +51,7 @@ A guide for the FreeShow side, with screenshots, is served at `/guide`. Each roo
 
 1. On the FreeShow Mac mini, open `https://live-translate.heartbeatchurch.com.au/operator` in Chrome and sign in with a
    heartbeatchurch.com.au email (one-time PIN).
-2. Choose the **Audio input**: the USB interface carrying the desk aux, or a webcam's microphone. The page remembers
+2. Choose the **Audio input**. Keep **Boost a quiet input** on (Settings) unless the level bar is often red: the USB interface carrying the desk aux, or a webcam's microphone. The page remembers
    it (by name, so a replug that changes the device id still finds it). The level bar should move when the pastor speaks.
 3. Press **Start captions**. Use **Hide from screens** for anything that should not be captioned.
 4. Copy the **FreeShow overlay** link into a Website item on an overlay (once; the link stays the same). Put the

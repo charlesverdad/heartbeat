@@ -207,3 +207,6 @@ a.button.primary { background: var(--ink, #000); color: #fff; border-color: tran
 .roomlinks a.button { margin-top: 6px; grid-column: 2; justify-self: start; padding: 6px 12px; font-size: 13px; }
 .byhand { margin-top: 8px; border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; }
 .byhand summary { cursor: pointer; font-weight: 600; }
+
+/* A line the AI left out (unclear audio): in the operator's transcript only. */
+.log li.dropped .en { color: var(--text-3); font-style: italic; }

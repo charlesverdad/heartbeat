@@ -30,6 +30,8 @@ const DEFAULTS = {
 	idlemin: 20,
 	extra: '',
 	passage: '',
+	notes: '', // tonight's context for the AI (e.g. who is being remembered), sent with each correction
+	agc: true, // Chrome's automatic gain: a quiet desk feed otherwise reaches Azure as silence (Sydney, 2026-12-08)
 	overlay: { lines: '2', size: '54', pos: 'bottom', bg: '0', en: false },
 };
 const stored = JSON.parse(localStorage.getItem('lt.settings') || '{}');
@@ -44,8 +46,9 @@ let running = false;
 let hidden = false;
 let recognizer = null;
 let mediaStream = null;
-// ?agc=1 turns on Chrome's automatic gain, for a desk feed too quiet for Azure to hear words in.
-const AGC = new URLSearchParams(location.search).get('agc') === '1';
+// Automatic gain is a setting (on by default); ?agc=1 / ?agc=0 in the address overrides it.
+const AGC_PARAM = new URLSearchParams(location.search).get('agc');
+const agcOn = () => (AGC_PARAM === '1' ? true : AGC_PARAM === '0' ? false : settings.agc);
 let audioCtx = null;
 let tokenTimer = null;
 let restartTimer = null;
@@ -60,6 +63,8 @@ let pausedAt = 0;
 let pausedMs = 0;
 let force = false; // "Caption anyway" for this run
 let pauseTimer = null;
+const FRAGMENT_HOLD_MS = 4000; // how long a fragment waits for the rest of its sentence
+const MAX_HOLDS = 3;
 const PAUSE_GRACE_MS = 45000; // a phone reloading or FreeShow switching overlays is not "nobody watching"
 let streamStartMs = 0;
 let runStartedAt = 0; // performance.now() at Start
@@ -282,6 +287,9 @@ function renderSettings() {
 	$('idlemin').value = settings.idlemin;
 	$('extra').value = settings.extra;
 	$('passage').value = settings.passage;
+	$('notes').value = settings.notes;
+	$('agc').checked = agcOn();
+	$('agc').disabled = AGC_PARAM !== null;
 	for (const cb of document.querySelectorAll('input[name=target]')) cb.checked = settings.targets.includes(cb.value);
 	const o = settings.overlay;
 	$('o-lines').value = o.lines;
@@ -311,6 +319,11 @@ function bindSettings() {
 	on('idlemin', (t) => (settings.idlemin = clamp(+t.value, 5, 60, 20)));
 	on('extra', (t) => (settings.extra = t.value));
 	$('passage').oninput = (e) => ((settings.passage = e.target.value.slice(0, 120)), save());
+	$('notes').oninput = (e) => ((settings.notes = e.target.value.slice(0, 500)), save());
+	on('agc', (t) => {
+		settings.agc = t.checked;
+		if (!running) openInput(); // the level bar shows the difference straight away
+	});
 	for (const [id, key] of [['o-lines', 'lines'], ['o-size', 'size'], ['o-pos', 'pos'], ['o-bg', 'bg']]) {
 		$(id).onchange = (e) => ((settings.overlay[key] = e.target.value), save(), renderLinks());
 	}
@@ -360,7 +373,7 @@ function bindSettings() {
 	};
 	$('download').onclick = () => {
 		const text = transcript
-			.map((c) => `[${c.time}] ${c.en}${c.asr && c.asr !== c.en ? `\n  (heard: ${c.asr})` : ''}\n${Object.values(c.tr).join('\n')}\n`)
+			.map((c) => (c.dropped ? `[${c.time}] (left out, unclear) heard: ${c.asr}\n` : `[${c.time}] ${c.en}${c.asr && c.asr !== c.en ? `\n  (heard: ${c.asr})` : ''}\n${Object.values(c.tr).join('\n')}\n`))
 			.join('\n');
 		const a = document.createElement('a');
 		a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
@@ -414,7 +427,7 @@ async function openInput() {
 	if (!deviceId) return;
 	try {
 		mediaStream = await navigator.mediaDevices.getUserMedia({
-			audio: { deviceId: { exact: deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: AGC, channelCount: 1 },
+			audio: { deviceId: { exact: deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: agcOn(), channelCount: 1 },
 		});
 		startMeter(mediaStream);
 	} catch (e) {
@@ -521,16 +534,33 @@ async function openRecognizer() {
 		if (e.result.reason !== SDK.ResultReason.TranslatedSpeech || !e.result.text) return;
 		lastSpeechAt = performance.now();
 		current = null;
-		const seg = `${mine}.${e.result.offset}`;
-		const item = queue.add(seg, e.result.text, trOf(e.result));
-		item.private = hidden || e.result.offset < privateBefore;
-		item.lagFrom = { offset: e.result.offset, duration: e.result.duration, streamStartMs };
-		// No LLM call for hidden captions or for "Mmm"-sized fragments: nothing worth correcting.
-		if (settings.correct && !item.private && worthCorrecting(item.en)) correctItem(item);
-		else {
-			queue.settle(item, null);
-			if (!item.private) logShort(item);
+		let seg = `${mine}.${e.result.offset}`;
+		let en = e.result.text;
+		let tr = trOf(e.result);
+		let priv = hidden || e.result.offset < privateBefore;
+		let held = 0;
+		// A fragment held back from the last result ("Who", "Yes, vodka.") goes in front of this one, so the AI
+		// sees the whole thought instead of guessing at a scrap.
+		const last = queue.items.at(-1);
+		if (last?.holdTimer && last.session === mine) {
+			clearTimeout(last.holdTimer);
+			queue.items.pop();
+			seg = last.seg;
+			en = `${last.en} ${en}`;
+			tr = joinTr(last.tr, tr);
+			priv = priv || last.private;
+			held = last.held;
 		}
+		const item = queue.add(seg, en, tr);
+		item.session = mine;
+		item.held = held;
+		item.private = priv;
+		item.lagFrom = { offset: e.result.offset, duration: e.result.duration, streamStartMs };
+		if (!item.private && isFragment(item.en) && item.held < MAX_HOLDS) {
+			// Stays on screen as live text meanwhile; released alone if nothing follows soon.
+			item.held += 1;
+			item.holdTimer = setTimeout(() => releaseItem(item), FRAGMENT_HOLD_MS);
+		} else releaseItem(item);
 		showNow();
 		if (queue.size) publishInterim(seg);
 	};
@@ -561,6 +591,32 @@ async function openRecognizer() {
 	}, TOKEN_REFRESH_MS);
 }
 
+/** Short or unfinished: under 4 words, or no closing punctuation. Held for the next result. */
+function isFragment(en) {
+	const t = en.trim();
+	return t.split(/\s+/).length < 4 || !/[.!?]["”’)]?$/.test(t) || /(\.\.\.|…)$/.test(t);
+}
+
+function joinTr(a, b) {
+	const out = { ...a };
+	for (const [l, s] of Object.entries(b)) out[l] = out[l] ? `${out[l]} ${s}` : s;
+	return out;
+}
+
+/** Send a settled item on: to the AI, or straight to the screens. */
+function releaseItem(item) {
+	clearTimeout(item.holdTimer);
+	item.holdTimer = null;
+	if (!queue.items.includes(item)) return; // stopped meanwhile
+	// No LLM call for hidden captions or for "Mmm"-sized fragments: nothing worth correcting.
+	if (settings.correct && !item.private && worthCorrecting(item.en)) correctItem(item);
+	else {
+		queue.settle(item, null);
+		if (!item.private) logShort(item);
+	}
+	showNow();
+}
+
 /** Lines not corrected (too short, or correction off) are still logged on the server (raw Azure), so a review sees everything shown. */
 function logShort(item) {
 	fetch('/api/correct', {
@@ -585,10 +641,17 @@ async function correctItem(item) {
 				prev: FinalQueue.context(published, queue.items, item),
 				targets: settings.targets,
 				passage: settings.passage,
+				notes: settings.notes,
 			}),
 			signal: AbortSignal.timeout(CORRECT_TIMEOUT_MS + 30 * item.en.split(/\s+/).length),
 		});
 		const body = await res.json();
+		if (body.drop === true && run === runId) {
+			corrected += 1;
+			changed += 1;
+			$('fixed').textContent = `${changed}/${corrected}`;
+			return queue.settle(item, { drop: true, en: '', tr: {}, asr: item.en });
+		}
 		if (body.en) {
 			corrected += 1;
 			if (body.en !== item.en) changed += 1;
@@ -606,6 +669,13 @@ async function correctItem(item) {
 function publishFinal(item) {
 	if (!running) return;
 	const out = item.out;
+	if (out.drop) {
+		// The AI could not make sense of it (music, crowd, noise): kept in the transcript, never shown.
+		addLog('', {}, out.asr, true);
+		if (!hidden) publish({ t: 'interim', seg: `${item.seg}x`.replace(/[^\w.-]/g, '').slice(0, 64), ...queue.compose(current, settings.targets) });
+		showNow();
+		return;
+	}
 	const f = item.lagFrom;
 	const lagMs = finalLagMs(performance.now(), f.streamStartMs, f.offset, f.duration);
 	lags.push(lagMs);
@@ -665,9 +735,9 @@ function scheduleRestart() {
 }
 
 // ---------------------------------------------------------------- transcript
-function addLog(en, tr, asr) {
+function addLog(en, tr, asr, dropped = false) {
 	const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-	transcript.push({ time, en, tr, asr });
+	transcript.push({ time, en, tr, asr, dropped });
 	$('log').querySelector('.log-empty')?.remove();
 	const li = document.createElement('li');
 	const t = document.createElement('time');
@@ -683,7 +753,8 @@ function addLog(en, tr, asr) {
 	}
 	const p1 = document.createElement('p');
 	p1.className = 'en';
-	p1.textContent = en;
+	p1.textContent = dropped ? `Left out (unclear audio): ${asr}` : en;
+	if (dropped) li.className = 'dropped';
 	if (asr && asr !== en) p1.title = `Heard: ${asr}`;
 	li.append(p1);
 	$('log').prepend(li);

@@ -154,13 +154,13 @@ if (!channel) {
 		onSnapshot: (m) => {
 			cues.clear();
 			for (const c of m.cues) cues.set(c.id, c);
-			interim = m.interim;
+			interim = m.interim?.en ? m.interim : null;
 			status = m.status;
 			statusText();
 			render();
 		},
 		onInterim: (m) => {
-			interim = m;
+			interim = m.en ? m : null; // an empty one clears the live line (e.g. a line the AI left out)
 			updateInterim();
 		},
 		onFinal: (m) => {
