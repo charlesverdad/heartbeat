@@ -83,15 +83,26 @@ export function parsePublisherMessage(raw) {
  * Only Zoom's own hosts and path: the Worker must never become a relay to anywhere else.
  */
 export function zoomCaptionUrl(url, seq, lang) {
+	const r = checkZoomLink(url, seq);
+	if (r.problem) return null;
+	r.url.searchParams.set('seq', String(seq));
+	r.url.searchParams.set('lang', /^[a-z]{2}-[A-Z]{2}$/.test(lang || '') ? lang : 'en-US');
+	return r.url.toString();
+}
+
+/** Why a pasted Zoom caption link is refused (never echoes the query: it holds the meeting's signature). */
+export function checkZoomLink(url, seq) {
 	let u;
 	try {
-		u = new URL(String(url || ''));
+		u = new URL(String(url || '').trim().replace(/^[<"'\s]+|[>"'\s]+$/g, ''));
 	} catch {
-		return null;
+		return { problem: 'it is not a web address' };
 	}
-	if (u.protocol !== 'https:' || !/(^|\.)zoom\.us$/.test(u.hostname) || u.pathname !== '/closedcaption' || u.username || u.password || u.port) return null;
-	if (!Number.isInteger(seq) || seq < 1 || seq > 1e9) return null;
-	u.searchParams.set('seq', String(seq));
-	u.searchParams.set('lang', /^[a-z]{2}-[A-Z]{2}$/.test(lang || '') ? lang : 'en-US');
-	return u.toString();
+	const where = `${u.protocol}//${u.hostname}${u.pathname}`;
+	if (u.protocol !== 'https:') return { problem: `it is not https (${where})` };
+	if (!/(^|\.)(zoom\.us|zoom\.com|zoomgov\.com)$/.test(u.hostname)) return { problem: `it is not a Zoom address (${where})` };
+	if (!/^\/closedcaption\/?$/.test(u.pathname)) return { problem: `it is not Zoom's caption address (${where})` };
+	if (u.username || u.password || (u.port && u.port !== '443')) return { problem: `unexpected address (${where})` };
+	if (!Number.isInteger(seq) || seq < 1 || seq > 1e9) return { problem: `bad sequence number ${seq}` };
+	return { url: u };
 }

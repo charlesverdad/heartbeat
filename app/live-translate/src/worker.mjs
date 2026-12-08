@@ -24,7 +24,7 @@
 import { verifyAccess } from './access.mjs';
 import { budgetStub } from './budget.mjs';
 import { correctSentence, PREV_COUNT, worthCorrecting } from './correct.mjs';
-import { isRoom, LANGS, MAX_TEXT, parseRooms, zoomCaptionUrl } from './protocol.mjs';
+import { checkZoomLink, isRoom, LANGS, MAX_TEXT, parseRooms, zoomCaptionUrl } from './protocol.mjs';
 import vocab from './vocab.json';
 import glossary from './glossary.json';
 
@@ -216,7 +216,8 @@ export default {
 				const b = await request.json().catch(() => null);
 				const target = zoomCaptionUrl(b?.url, b?.seq, b?.lang);
 				const text = typeof b?.text === 'string' ? b.text.trim().slice(0, 1000) : '';
-				if (!target || !text) return json({ error: 'not a Zoom caption link' }, 400);
+				if (!text) return json({ error: 'no caption text' }, 400);
+				if (!target) return json({ error: `link refused: ${checkZoomLink(b?.url, b?.seq).problem}` }, 400);
 				const res = await fetch(target, { method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: text, signal: AbortSignal.timeout(8000) }).catch((e) => ({ ok: false, status: 0, text: async () => String(e.message || e) }));
 				if (!res.ok) return json({ error: `Zoom ${res.status}: ${(await res.text()).slice(0, 120)}` }, 502);
 				return json({ ok: true });

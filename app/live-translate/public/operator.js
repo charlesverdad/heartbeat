@@ -668,7 +668,8 @@ function zoomSend(text) {
 	if (!url || !text) return;
 	zoomChain = zoomChain.then(async () => {
 		const key = `lt.zoomSeq.${url.slice(-24)}`; // seq must keep rising for this meeting, across reloads
-		const seq = (+localStorage.getItem(key) || 0) + 1;
+		// Seconds since 2026 as a floor: always above earlier captions, even from another computer or a test.
+		const seq = Math.max((+localStorage.getItem(key) || 0) + 1, Math.floor((Date.now() - Date.UTC(2026, 0, 1)) / 1000));
 		localStorage.setItem(key, String(seq));
 		try {
 			const res = await fetch('/api/zoom', {
@@ -681,7 +682,7 @@ function zoomSend(text) {
 			zoomSent += 1;
 			$('zoom-note').textContent = `Sent ${zoomSent} caption${zoomSent === 1 ? '' : 's'} to Zoom.`;
 		} catch (e) {
-			$('zoom-note').textContent = `Zoom did not take the last caption (${e.message}). Check the link is from this meeting and captions are allowed.`;
+			$('zoom-note').textContent = `The last caption did not reach Zoom: ${e.message}`;
 		}
 	});
 }
