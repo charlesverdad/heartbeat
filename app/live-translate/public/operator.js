@@ -557,6 +557,7 @@ async function openRecognizer() {
 }
 
 async function correctItem(item) {
+	const run = runId;
 	try {
 		const res = await fetch('/api/correct', {
 			method: 'POST',
@@ -575,12 +576,13 @@ async function correctItem(item) {
 			corrected += 1;
 			if (body.en !== item.en) changed += 1;
 			$('fixed').textContent = `${changed}/${corrected}`;
+			if (run !== runId) return; // stopped (maybe restarted elsewhere) while this was out
 			return queue.settle(item, { en: body.en, tr: { ...item.tr, ...body.tr }, asr: item.en, parts: body.parts });
 		}
 	} catch {
 		// Too slow or failed: Azure's version goes on screen.
 	}
-	queue.settle(item, null);
+	if (run === runId) queue.settle(item, null);
 }
 
 /** Called by the queue, in spoken order, when a sentence is ready. */
@@ -762,6 +764,7 @@ async function stop(message, reason) {
 	const summary = report(true, reason); // before `running` flips: audio time is measured from it
 	running = false;
 	runId += 1;
+	queue.items.length = 0; // sentences still waiting for a correction belong to this run only
 	paused = false;
 	clearTimeout(pauseTimer);
 	pauseTimer = null;
