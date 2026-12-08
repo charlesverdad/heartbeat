@@ -336,6 +336,7 @@ function renderPhone(s = sync.state) {
 					? 'Can’t reach the server. Retrying…'
 					: 'Open. Orders from phones appear here.';
 	$('cartBtn').hidden = !s.station;
+	renderDock(s);
 	if (s.station) $('cartBtn').innerHTML = `<b>${esc(s.station.name)}</b> coffee cart · Settings`;
 }
 function phoneOn() {
@@ -604,6 +605,22 @@ function openPoster() {
 	$('qrDialog').showModal();
 }
 $('showQR').addEventListener('click', openPoster);
+$('qrDock').addEventListener('click', openPoster);
+
+// The corner QR code: shown while phone orders are on, in both the order and barista views.
+let dockURL = null;
+function renderDock(s = sync.state) {
+	const on = !!s.on && !!s.station;
+	$('qrDock').hidden = !on;
+	document.body.classList.toggle('qr-on', on);
+	if (!on) return;
+	const url = orderURL();
+	if (url !== dockURL) {
+		dockURL = url;
+		$('qrDockCode').innerHTML = qrSVG(url, { ecc: 'M', label: `QR code for ${url}` });
+	}
+	$('qrDockName').textContent = `${s.station.name} coffee cart`;
+}
 $('posterOn').addEventListener('click', () => {
 	$('qrDialog').close();
 	setView('barista');

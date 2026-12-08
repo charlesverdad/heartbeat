@@ -110,3 +110,8 @@ Decided by Opus 5.5:
 ## v1 (superseded)
 
 Worker + D1, separate order and barista screens, barista PIN. Replaced the same day.
+
+## v4.1 (2026-12-08)
+- While phone orders are on, the iPad shows the QR code in a card pinned bottom-left, in front of both the order and barista views (the barista panel covers only the right two-thirds). Tap it for the big poster. Asked for by Charles. Decided by Opus 5.5.
+- New drinks: Matcha Latte (needs matcha, can be iced) and Cold Brew (needs cold brew, milk optional, always cold: no Hot / Extra hot / Iced row; the editor has an "Always cold" switch). Macchiato and Babyccino stay on the list but start switched off. Asked for by Charles; the details by Opus 5.5.
+- Existing iPad menus catch up once: new built-in drinks are added after the built-in drink they follow (the barista's order is kept), Macchiato and Babyccino are switched off once, and `menu.known` records what was offered so a drink the barista deletes or switches back on stays that way. Decided by Opus 5.5.

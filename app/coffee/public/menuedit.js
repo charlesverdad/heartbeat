@@ -15,6 +15,7 @@ const FLAGS = [
 	{ key: 'sizes', label: 'Regular & large' },
 	{ key: 'strength', label: 'Strength & decaf' },
 	{ key: 'iced', label: 'Can be iced' },
+	{ key: 'cold', label: 'Always cold' },
 	{ key: 'tea', label: 'Choice of tea' },
 ];
 const ICON_NAMES = { cup: 'Cup', glass: 'Glass', small: 'Small cup', mug: 'Mug', iced: 'Iced glass' };
@@ -24,6 +25,7 @@ export function describeDrink(d) {
 	if (d.sizes) bits.push('Sizes');
 	if (d.strength) bits.push('Strength');
 	if (d.iced) bits.push('Iced');
+	if (d.cold) bits.push('Always cold');
 	if (d.tea) bits.push('Tea choice');
 	for (const n of d.needs ?? []) bits.push(`Needs ${byId(STOCK, n).label.toLowerCase()}`);
 	return bits.join(' · ');
@@ -161,8 +163,12 @@ export function mountMenuEditor(menuStore) {
 		}
 		const flag = e.target.closest('[data-flag]');
 		if (flag) {
-			draft[flag.dataset.flag] = !draft[flag.dataset.flag];
-			flag.setAttribute('aria-pressed', String(draft[flag.dataset.flag]));
+			const key = flag.dataset.flag;
+			draft[key] = !draft[key];
+			// Iced (a choice) and always cold (no choice) can't both be on.
+			const other = { iced: 'cold', cold: 'iced' }[key];
+			if (other && draft[key]) draft[other] = false;
+			for (const b of flag.parentElement.querySelectorAll('[data-flag]')) b.setAttribute('aria-pressed', String(!!draft[b.dataset.flag]));
 			return renderPreview();
 		}
 		const need = e.target.closest('[data-need]');

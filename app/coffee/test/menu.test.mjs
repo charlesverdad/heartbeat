@@ -129,3 +129,42 @@ test('the menu stops at 40 drinks instead of saving one that would be dropped (r
 	assert.equal(ms.full(), true);
 	assert.equal(cleanMenu(ms.get()).drinks.length, 40, 'nothing lost on the way to the server');
 });
+
+test('matcha and cold brew are on the menu; macchiato and babyccino start off', () => {
+	const view = viewMenu(defaultMenu());
+	assert.ok(drink(view, 'matcha'));
+	assert.ok(drink(view, 'cold-brew'));
+	assert.equal(drink(view, 'macchiato'), undefined);
+	assert.equal(drink(view, 'babyccino'), undefined);
+	assert.equal(drink(viewMenu({ ...defaultMenu(), out: ['matcha'] }), 'matcha'), undefined, 'no matcha powder hides it');
+});
+
+test('cold brew is always cold: no iced or extra-hot choice, and no ice still serves it', () => {
+	const view = viewMenu({ ...defaultMenu(), out: ['ice'] });
+	const cb = drink(view, 'cold-brew');
+	assert.ok(cb);
+	assert.equal(cb.iced, false);
+	const item = cleanItem({ drink: 'cold-brew', extraHot: true, milk: 'oat' }, view);
+	assert.equal(item.extraHot, undefined);
+	assert.equal(item.milk, 'oat');
+	assert.equal(itemTitle(item), 'Cold Brew');
+});
+
+test('a menu saved before matcha and cold brew existed gets them once, in place, and switches off macchiato and babyccino', async () => {
+	const { catchUp } = await import('../public/menustore.js');
+	const { DRINKS, ADDED_LATER } = await import('../public/menu.js');
+	const old = cleanMenu({ v: 5, drinks: DRINKS.filter((d) => !ADDED_LATER.includes(d.id)).map((d) => ({ ...d, on: true })).reverse(), out: [] });
+	const caught = catchUp(old);
+	assert.ok(caught.v > old.v);
+	const ids = caught.drinks.map((d) => d.id);
+	assert.ok(ids.includes('matcha') && ids.includes('cold-brew'));
+	assert.equal(byId(caught.drinks, 'macchiato').on, false);
+	assert.equal(byId(caught.drinks, 'babyccino').on, false);
+	assert.equal(ids[0], 'babyccino', 'the barista order is kept');
+	// Deleted afterwards: it stays deleted.
+	const deleted = { ...caught, drinks: caught.drinks.filter((d) => d.id !== 'matcha') };
+	assert.equal(catchUp(deleted), deleted);
+	// Switched back on afterwards: stays on.
+	const on = { ...caught, drinks: caught.drinks.map((d) => (d.id === 'macchiato' ? { ...d, on: true } : d)) };
+	assert.equal(byId(catchUp(on).drinks, 'macchiato').on, true);
+});

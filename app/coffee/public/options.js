@@ -38,8 +38,10 @@ export function mountOptions(el, onChange = () => {}) {
 		if (drink.milk) row('Milk', seg('milk', drink.milk === 'optional' ? [{ id: '', label: 'No milk' }, ...drink.milks] : drink.milks, draft.milk, true));
 		if (drink.strengths.length > 1) row('Strength', seg('strength', drink.strengths, draft.strength));
 		row('Sugar', seg('sugar', SUGARS.map((n) => ({ id: n, label: n ? String(n) : 'None' })), draft.sugar));
-		const serve = [{ id: 'hot', label: 'Hot' }, { id: 'extra', label: 'Extra hot' }, ...(drink.iced ? [{ id: 'iced', label: 'Iced' }] : [])];
-		row('Serve', seg('serve', serve, draft.iced ? 'iced' : draft.extraHot ? 'extra' : 'hot'));
+		if (!drink.cold) {
+			const serve = [{ id: 'hot', label: 'Hot' }, { id: 'extra', label: 'Extra hot' }, ...(drink.iced ? [{ id: 'iced', label: 'Iced' }] : [])];
+			row('Serve', seg('serve', serve, draft.iced ? 'iced' : draft.extraHot ? 'extra' : 'hot'));
+		}
 		row('Note', `<input class="note-input" type="text" maxlength="${LIMITS.note}" placeholder="Anything else? e.g. half a sugar, in a mug" value="${esc(draft.note ?? '')}" enterkeyhint="done">`);
 		el.innerHTML = rows.join('');
 	}

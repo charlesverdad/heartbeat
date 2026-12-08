@@ -1,7 +1,7 @@
 // This iPad's menu: the drinks, which are switched on, and what has run out. Saved in localStorage; every change
 // bumps v, and sync.js sends the menu to the server whenever v moves, so phones see the same menu.
 
-import { cleanMenu, cleanDrink, defaultMenu, DRINKS, LIMITS, byId } from './menu.js';
+import { cleanMenu, cleanDrink, defaultMenu, DRINKS, LIMITS, ADDED_LATER, OFF_LATER, byId } from './menu.js';
 
 const KEY = 'hbcoffee.menu.v1';
 
@@ -13,6 +13,8 @@ export function createMenuStore(storage, now = () => Date.now()) {
 	} catch {
 		menu = defaultMenu();
 	}
+	const caught = catchUp(menu);
+	if (caught !== menu) storage.setItem(KEY, JSON.stringify((menu = { ...caught, v: Math.max(now(), caught.v) })));
 	const listeners = new Set();
 	function save() {
 		menu = { ...menu, v: Math.max(now(), menu.v + 1) };
@@ -87,11 +89,31 @@ export function createMenuStore(storage, now = () => Date.now()) {
 		},
 		// Undo, or a cart's menu from the server when it moves to this iPad.
 		replace(next) {
-			const clean = cleanMenu(next);
+			const clean = catchUp(cleanMenu(next));
 			menu = { ...clean, v: Math.max(menu.v, clean.v) };
 			save();
 		},
 	};
+}
+
+// New built-in drinks join a menu saved before they existed (once: a barista who then deletes one keeps it deleted),
+// and drinks that became off-by-default are switched off once. A menu without `known` predates both.
+export function catchUp(menu) {
+	const known = new Set(menu.known ?? DRINKS.map((d) => d.id).filter((id) => !ADDED_LATER.includes(id)));
+	const fresh = DRINKS.filter((d) => !known.has(d.id) && !byId(menu.drinks, d.id));
+	let drinks = menu.drinks;
+	if (!menu.known) drinks = drinks.map((d) => (OFF_LATER.includes(d.id) ? { ...d, on: false } : d));
+	// Each new drink goes in after the built-in drink it follows, leaving the barista's own order alone.
+	for (const d of fresh) {
+		if (drinks.length >= LIMITS.drinks) break;
+		const before = DRINKS.slice(0, DRINKS.indexOf(d)).map((x) => x.id);
+		let at = 0;
+		drinks.forEach((x, i) => before.includes(x.id) && (at = i + 1));
+		drinks = [...drinks.slice(0, at), { ...d, needs: [...d.needs] }, ...drinks.slice(at)];
+	}
+	const all = DRINKS.map((d) => d.id);
+	if (drinks === menu.drinks && menu.known && all.every((id) => menu.known.includes(id))) return menu;
+	return { ...menu, drinks, known: all, v: menu.v + 1 };
 }
 
 function newDrinkId(label, drinks) {

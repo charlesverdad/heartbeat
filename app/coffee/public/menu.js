@@ -44,6 +44,8 @@ export const STOCK = [
 	{ id: 'decaf', label: 'Decaf beans', short: 'Decaf', group: 'extras' },
 	{ id: 'chocolate', label: 'Chocolate', short: 'Chocolate', group: 'extras' },
 	{ id: 'chai', label: 'Chai', short: 'Chai', group: 'extras' },
+	{ id: 'matcha', label: 'Matcha', short: 'Matcha', group: 'extras' },
+	{ id: 'cold-brew', label: 'Cold brew', short: 'Cold brew', group: 'extras' },
 	{ id: 'large-cups', label: 'Large cups', short: 'Large cups', group: 'extras' },
 	...TEAS.map((t) => ({ id: `tea:${t.id}`, label: `${t.label} tea`, short: t.label, group: 'tea', tea: t.id })),
 ];
@@ -52,7 +54,7 @@ export const STOCK_GROUPS = [
 	{ id: 'extras', label: 'Extras' },
 	{ id: 'tea', label: 'Tea' },
 ];
-export const NEEDABLE = ['chocolate', 'chai'];
+export const NEEDABLE = ['chocolate', 'chai', 'matcha', 'cold-brew'];
 
 export const ICONS = ['cup', 'glass', 'small', 'mug', 'iced'];
 export const TONES = ['#B98A5E', '#C89A6C', '#A8774D', '#6E4630', '#3B2416', '#2A1910', '#7A4B33', '#C99A63', '#A0662F', '#F1E6D6', '#8DA35B', '#D98C8C'];
@@ -63,7 +65,8 @@ export const GROUPS = [
 ];
 
 // icon: cup | glass | small | mug | iced. tone: the drink's colour in the icon.
-// milk: 'required' | 'optional' (a splash, default none) | false. iced: can be ordered iced. needs: stock ids.
+// milk: 'required' | 'optional' (a splash, default none) | false. iced: can be ordered iced. cold: only ever served cold
+// (no Hot / Extra hot / Iced choice). needs: stock ids. on: false = on the list but off the menu until switched on.
 export const DRINKS = [
 	{ id: 'flat-white', label: 'Flat White', group: 'coffee', icon: 'cup', tone: '#B98A5E', milk: 'required', sizes: true, strength: true },
 	{ id: 'latte', label: 'Latte', group: 'coffee', icon: 'glass', tone: '#C89A6C', milk: 'required', sizes: true, strength: true, iced: true },
@@ -71,19 +74,25 @@ export const DRINKS = [
 	{ id: 'long-black', label: 'Long Black', group: 'coffee', icon: 'cup', tone: '#3B2416', milk: false, sizes: true, strength: true, iced: true },
 	{ id: 'mocha', label: 'Mocha', group: 'coffee', icon: 'cup', tone: '#6E4630', milk: 'required', sizes: true, strength: true, iced: true, needs: ['chocolate'] },
 	{ id: 'piccolo', label: 'Piccolo', group: 'coffee', icon: 'small', tone: '#B07F55', milk: 'required', sizes: false, strength: true },
-	{ id: 'macchiato', label: 'Macchiato', group: 'coffee', icon: 'small', tone: '#4A2C1B', milk: 'required', sizes: false, strength: true },
+	{ id: 'cold-brew', label: 'Cold Brew', group: 'coffee', icon: 'iced', tone: '#3B2416', milk: 'optional', sizes: true, strength: false, cold: true, needs: ['cold-brew'] },
+	{ id: 'macchiato', label: 'Macchiato', group: 'coffee', icon: 'small', tone: '#4A2C1B', milk: 'required', sizes: false, strength: true, on: false },
 	{ id: 'espresso', label: 'Espresso', group: 'coffee', icon: 'small', tone: '#2A1910', milk: false, sizes: false, strength: true },
 	{ id: 'hot-chocolate', label: 'Hot Chocolate', group: 'other', icon: 'mug', tone: '#7A4B33', milk: 'required', sizes: true, strength: false, iced: true, needs: ['chocolate'] },
+	{ id: 'matcha', label: 'Matcha Latte', group: 'other', icon: 'glass', tone: '#8DA35B', milk: 'required', sizes: true, strength: false, iced: true, needs: ['matcha'] },
 	{ id: 'chai-latte', label: 'Chai Latte', group: 'other', icon: 'glass', tone: '#C99A63', milk: 'required', sizes: true, strength: false, iced: true, needs: ['chai'] },
 	{ id: 'tea', label: 'Tea', group: 'other', icon: 'mug', tone: '#A0662F', milk: 'optional', sizes: true, strength: false, tea: true },
-	{ id: 'babyccino', label: 'Babyccino', group: 'other', icon: 'small', tone: '#F1E6D6', milk: 'required', sizes: false, strength: false },
-].map((d) => ({ iced: false, tea: false, needs: [], on: true, ...d }));
+	{ id: 'babyccino', label: 'Babyccino', group: 'other', icon: 'small', tone: '#F1E6D6', milk: 'required', sizes: false, strength: false, on: false },
+].map((d) => ({ iced: false, cold: false, tea: false, needs: [], on: true, ...d }));
+// Built-in drinks added after a menu was first saved: they join existing menus once (see menustore.js).
+export const ADDED_LATER = ['cold-brew', 'matcha'];
+// Built-in drinks switched off by default after menus already existed: switched off once in existing menus too.
+export const OFF_LATER = ['macchiato', 'babyccino'];
 
 export const LIMITS = { name: 24, note: 80, items: 8, drinks: 40, drinkName: 24, location: 32 };
 
 export const byId = (list, id) => list?.find((x) => x.id === id);
 
-export const defaultMenu = () => ({ v: 0, drinks: DRINKS.map((d) => ({ ...d, needs: [...d.needs] })), out: [] });
+export const defaultMenu = () => ({ v: 0, drinks: DRINKS.map((d) => ({ ...d, needs: [...d.needs] })), out: [], known: DRINKS.map((d) => d.id) });
 
 // ---------- Validating a menu (the server gets it from the iPad; the iPad reads it from storage) ----------
 const ID_RE = /^[a-z0-9-]{1,32}$/;
@@ -104,7 +113,8 @@ export function cleanDrink(raw) {
 		sizes: !!raw.sizes,
 		strength: !!raw.strength,
 		tea: !!raw.tea,
-		iced: !!raw.iced,
+		iced: !!raw.iced && !raw.cold,
+		cold: !!raw.cold,
 		needs: Array.isArray(raw.needs) ? [...new Set(raw.needs.filter((n) => NEEDABLE.includes(n)))] : [],
 		on: raw.on !== false,
 		...(raw.custom ? { custom: true } : {}),
@@ -123,7 +133,9 @@ export function cleanMenu(raw) {
 		}
 	}
 	const out = Array.isArray(raw.out) ? [...new Set(raw.out.filter((id) => byId(STOCK, id)))] : [];
-	return { v: Number.isSafeInteger(raw.v) && raw.v > 0 ? raw.v : 0, drinks, out };
+	// The built-in drinks this menu has already been offered (so ones added later can join it once).
+	const known = Array.isArray(raw.known) ? [...new Set(raw.known.filter((id) => byId(DRINKS, id)))] : null;
+	return { v: Number.isSafeInteger(raw.v) && raw.v > 0 ? raw.v : 0, drinks, out, ...(known ? { known } : {}) };
 }
 
 // ---------- What can be ordered right now ----------
@@ -236,7 +248,7 @@ export function cleanItem(raw, view) {
 	}
 	const sugar = Number(raw.sugar);
 	item.sugar = SUGARS.includes(sugar) ? sugar : 0;
-	if (raw.extraHot && !item.iced) item.extraHot = true;
+	if (raw.extraHot && !item.iced && !drink.cold) item.extraHot = true;
 	const note = text(raw.note, LIMITS.note);
 	if (note) item.note = note;
 	return item;

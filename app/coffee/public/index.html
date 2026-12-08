@@ -90,6 +90,12 @@
 		</details>
 	</aside>
 
+	<!-- While phone orders are on, the QR code stays in the corner, in front of both views. Tap for the big poster. -->
+	<button class="qr-dock" id="qrDock" type="button" hidden aria-label="Show the order-by-phone poster">
+		<span class="qr-dock-code" id="qrDockCode"></span>
+		<span class="qr-dock-text"><b>Scan to order</b><small id="qrDockName"></small></span>
+	</button>
+
 	<dialog class="poster" id="qrDialog" aria-labelledby="qrTitle">
 		<div class="poster-body">
 			<div class="wordmark" id="posterMark"></div>
