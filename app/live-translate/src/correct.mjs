@@ -3,7 +3,7 @@
 
 export const LANG_NAMES = { vi: 'Vietnamese', fa: 'Persian (Farsi)', 'zh-Hant': 'Traditional Chinese (Taiwan)' };
 const LANG_RULES = {
-	vi: 'Vietnamese: God, Jesus and the Holy Spirit are always "Ngài" (never anh, ông, cô ấy, nó). Write "Chúa Giê-xu", "Đức Chúa Trời", "Đức Thánh Linh". Scripture follows Bản Truyền Thống Hiệu Đính 2010.',
+	vi: 'Vietnamese: God, Jesus and the Holy Spirit are always "Ngài" (never anh, ông, cô ấy, nó). "Ngài" is ONLY for God, Jesus and the Holy Spirit: never for a person (a woman is "cô"/"chị"/"bà", a man "anh"/"ông", by context). Write "Chúa Giê-xu", "Đức Chúa Trời", "Đức Thánh Linh". Scripture follows Bản Truyền Thống Hiệu Đính 2010.',
 	fa: 'Persian: use the reverent forms for God and Jesus (عیسی مسیح, خدا). Scripture follows the Persian Old Version (ترجمه قدیم).',
 	'zh-Hant': 'Traditional Chinese (Taiwan): 神/上帝 and 祂 for God, 耶穌. Scripture follows 和合本.',
 };
@@ -22,7 +22,7 @@ export function buildMessages({ en, prev = [], targets = ['vi'], passage = '', n
 		`2. ${langs.map((l) => `"${l}": natural ${LANG_NAMES[l]} for a church audience`).join('; ')}, translating "en".`,
 		...langs.map((l) => LANG_RULES[l]),
 		'An unfinished fragment stays a fragment, worded so it reads as the start of a sentence.',
-		'People\'s names stay names, spelled as in the list below and never translated: "Christine" is a woman\'s name, never "Christian". Respect names of people being remembered or prayed for.',
+		'People\'s names stay names, spelled as in the list below and never translated: "Christine" is a woman\'s name, never "Christian"; "Kristen", "Christina" or "Christian" referring to a person who died or her family is Christine. Respect names of people being remembered or prayed for.',
 		'Add a question mark only when the English is clearly a question. A fragment like "who" or "what" that continues in the next segment is not a question.',
 		'Captions must be short. Split the result into parts at sentence ends, about 12 to 25 words each (a short sentence can share a part with the next). Each part has its own translation, and the parts together cover everything, in order.',
 		`Reply with JSON only: {"parts": [{"en": "...", ${langs.map((l) => `"${l}": "..."`).join(', ')}}]}`,
