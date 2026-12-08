@@ -376,11 +376,3 @@ body.show-barista .ticket { animation: fade-up .5s var(--out) both; animation-de
 body.qr-on .drinks-pane { padding-bottom: 146px; }
 .setup-addr { margin-top: 8px; font-size: 14px; color: var(--text-3); }
 .setup-addr b { color: var(--text-2); }
-
-/* ---------- Keyboard up (station.js sets .kb and --vvh) ---------- */
-body.kb { height: var(--vvh, 100dvh); }
-body.kb .qr-dock { display: none; }
-body.kb.qr-on .drinks-pane { padding-bottom: 0; }
-body.kb .hello-mark { display: none; }
-body.kb .sheet { height: min(760px, calc(var(--vvh) - 24px)); }
-body.kb dialog[open] { margin-top: 12px; margin-bottom: auto; max-height: calc(var(--vvh) - 24px); overflow-y: auto; }

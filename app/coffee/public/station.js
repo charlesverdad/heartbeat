@@ -21,24 +21,6 @@ navigator.storage?.persist?.().catch(() => {});
 window.addEventListener('storage', (e) => e.key?.startsWith('hbcoffee.orders') && store.reload());
 
 const wordmark = (sub = 'Heartbeat coffee') => `${CUP_MARK}<span><b>Hebrews</b><small>${esc(sub)}</small></span>`;
-// ---------- The on-screen keyboard ----------
-// iPad Safari doesn't shrink the page for the keyboard: it slides the whole page up, taking the header and the
-// corner QR card with it. Instead, while the keyboard is up, the page is sized to the part of the screen still
-// visible, pinned to the top, so the name box sits just above the keyboard and nothing slides about.
-const vv = window.visualViewport;
-if (vv) {
-	const fit = () => {
-		const kb = window.innerHeight - vv.height > 120;
-		document.body.classList.toggle('kb', kb);
-		document.documentElement.style.setProperty('--vvh', `${Math.round(vv.height)}px`);
-		if (kb && (window.scrollY || vv.offsetTop)) window.scrollTo(0, 0);
-		if (kb) document.activeElement?.scrollIntoView?.({ block: 'nearest' });
-	};
-	vv.addEventListener('resize', fit);
-	vv.addEventListener('scroll', () => document.body.classList.contains('kb') && window.scrollY && window.scrollTo(0, 0));
-	fit();
-}
-
 $('wordmark').innerHTML = wordmark();
 $('posterMark').innerHTML = wordmark('Heartbeat Church');
 // The welcome panel plays the latte-art loader; it pauses while the panel is hidden (a drink is being built).
