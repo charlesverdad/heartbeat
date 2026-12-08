@@ -41,7 +41,6 @@
 .pick-sheet .options { overflow-y: auto; padding: 18px 20px 8px; display: grid; gap: 18px; }
 .opt { display: grid; gap: 8px; }
 .opt-label { font-size: 13px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; color: var(--text-3); }
-.opt .hot { justify-self: start; }
 .pick-foot { display: flex; gap: 10px; padding: 14px 20px; border-top: 1.5px solid var(--line); }
 .pick-foot .btn { flex: 1; min-height: 56px; }
 .pick-foot .primary { flex: 2; }
@@ -65,6 +64,7 @@
 .track { position: fixed; inset: 0; z-index: 20; background: var(--surface); overflow-y: auto; overflow-x: hidden; display: grid; justify-items: center; align-content: start; text-align: center; gap: 10px; padding: calc(44px + env(safe-area-inset-top)) 22px calc(24px + env(safe-area-inset-bottom)); animation: rise .4s var(--out); }
 .track-art { position: relative; width: 150px; height: 150px; display: grid; place-items: center; margin-bottom: 6px; }
 .track-art .cupmark { width: 130px; height: auto; overflow: visible; }
+.track-art .hb-loader { width: 170px; height: 160px; color: var(--ink); }
 .track-steam { position: absolute; top: -6px; left: 36px; width: 60px; overflow: visible; }
 .track-steam .steam { animation: steam 2.4s ease-in-out infinite; stroke-dasharray: 10 10; }
 .track-steam .steam:nth-child(2) { animation-delay: .7s; }
@@ -107,3 +107,16 @@
 	0% { transform: translate(0, 0) rotate(0); opacity: 1; }
 	100% { transform: translate(var(--x), 60vh) rotate(var(--r)); opacity: 0; }
 }
+
+/* ---------- Which coffee cart ---------- */
+.where { justify-self: start; width: fit-content; display: inline-flex; align-items: center; gap: 6px; padding: 6px 14px 6px 10px; border-radius: 999px; background: var(--chip); font-size: 15px; font-weight: 700; color: var(--text-2); animation: fade-up .4s var(--out) both; }
+.where::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: oklch(0.62 0.17 150); }
+.where.shut::before { background: var(--text-4); }
+.where.offline::before { background: oklch(0.7 0.15 70); }
+.where em { font-style: normal; color: oklch(0.55 0.13 60); }
+.track-offline { margin-top: 10px; padding: 10px 14px; border-radius: 14px; background: oklch(0.96 0.04 80); color: oklch(0.42 0.1 60); font-size: 15px; text-align: center; }
+.where span { color: var(--text-3); font-weight: 500; margin-left: 4px; text-decoration: underline; text-underline-offset: 3px; }
+.place-note { color: var(--text-3); padding: 0 20px 12px; }
+.places { display: grid; gap: 10px; padding: 0 20px calc(20px + env(safe-area-inset-bottom)); }
+.places li { animation: fade-up .4s var(--out) both; animation-delay: calc(var(--i, 0) * 60ms); }
+.closed .link { font: inherit; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; color: inherit; }

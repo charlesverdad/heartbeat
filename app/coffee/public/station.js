@@ -1,8 +1,11 @@
-import { DRINKS, byId, itemTitle, itemMods } from './menu.js';
+import { byId, itemTitle, itemMods, viewMenu, drinkFor, defaults, slugOf, CART_RE, RESERVED_CARTS } from './menu.js';
 import { drinkIcon, esc, toast, stayAwake, ago, clock, registerServiceWorker, chime, replay, reducedMotion } from './common.js';
 import { CUP_MARK } from './mark.js';
-import { mountOptions, defaults, tidy } from './options.js';
+import { latteLoader } from './loader.js';
+import { mountOptions, tidy } from './options.js';
 import { createStore, toCSV } from './store.js';
+import { createMenuStore } from './menustore.js';
+import { mountMenuEditor } from './menuedit.js';
 import { createSync } from './sync.js';
 import { qrSVG } from './qr.js';
 
@@ -12,17 +15,20 @@ const PIN_LEN = 6;
 const TICK = '<svg class="tick" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 10.5l3.5 3.5 7.5-8"/></svg>';
 
 const store = createStore(localStorage);
+const menuStore = createMenuStore(localStorage);
+let view = viewMenu(menuStore.get()); // what can be ordered right now
 navigator.storage?.persist?.().catch(() => {});
 window.addEventListener('storage', (e) => e.key?.startsWith('hbcoffee.orders') && store.reload());
 
-const wordmark = (sub = 'Heartbeat coffee') => `${CUP_MARK}<span><b>Hebrews</b><small>${sub}</small></span>`;
+const wordmark = (sub = 'Heartbeat coffee') => `${CUP_MARK}<span><b>Hebrews</b><small>${esc(sub)}</small></span>`;
 $('wordmark').innerHTML = wordmark();
 $('posterMark').innerHTML = wordmark('Heartbeat Church');
-$('helloMark').innerHTML = CUP_MARK;
+// The welcome panel plays the latte-art loader; it pauses while the panel is hidden (a drink is being built).
+const helloLoader = latteLoader($('helloMark'), 'Hebrews');
+new MutationObserver(() => ($('hello').hidden ? helloLoader.stop() : helloLoader.replay())).observe($('hello'), { attributes: true, attributeFilter: ['hidden'] });
 const dropMark = () => {
 	replay($('wordmark'), 'drop');
-	replay($('helloMark'), 'drop');
-};
+	};
 dropMark();
 
 // ---------------- Views: ordering, or the barista panel sliding over it ----------------
@@ -30,10 +36,10 @@ dropMark();
 const barH = () => document.documentElement.style.setProperty('--bar-h', `${document.querySelector('.bar').offsetHeight}px`);
 new ResizeObserver(barH).observe(document.querySelector('.bar'));
 barH();
-let view = 'order';
+let showing = 'order';
 function setView(next) {
-	if (next === view) return;
-	view = next;
+	if (next === showing) return;
+	showing = next;
 	document.body.classList.add('barista-moving');
 	document.body.classList.toggle('show-barista', next === 'barista');
 	for (const b of document.querySelectorAll('.switcher [role=tab]')) b.setAttribute('aria-selected', String(b.dataset.view === next));
@@ -61,27 +67,36 @@ const build = { tray: [], selected: null };
 const options = mountOptions($('options'), (d) => renderHead(d));
 
 function renderDrinks() {
-	$('drinks').innerHTML = DRINKS.map(
-		(d, i) => `<button type="button" class="drink" style="--i:${i}" data-drink="${d.id}" aria-pressed="false">${drinkIcon(d, 64)}<span>${esc(d.label)}</span></button>`,
-	).join('');
+	$('drinks').innerHTML = view.drinks.length
+		? view.drinks
+				.map(
+					(d, i) =>
+						`<button type="button" class="drink ${build.selected === d.id ? 'steamy' : ''}" style="--i:${i}" data-drink="${d.id}" aria-pressed="${build.selected === d.id}">${drinkIcon(d, 108)}<span>${esc(d.label)}</span></button>`,
+				)
+				.join('')
+		: `<div class="empty">${CUP_MARK}<b>Nothing on the menu</b>Open Barista › Menu to switch some drinks on.</div>`;
 }
 
 function renderHead(draft) {
 	if (!draft) return;
-	const drink = byId(DRINKS, draft.drink);
+	const drink = byId(view.drinks, draft.drink);
+	if (!drink) return;
 	const mods = itemMods(draft).filter((m) => !(m.kind === 'milk' && m.id === 'full')).map((m) => m.label);
 	const head = $('buildHead');
-	if (head.dataset.drink !== drink.id) {
-		head.dataset.drink = drink.id;
-		head.innerHTML = `<span class="steamy">${drinkIcon(drink, 72)}</span><div><h2>${esc(drink.label)}</h2><p id="headSummary"></p></div>`;
+	const look = `${drink.id}${draft.iced ? ':iced' : ''}`;
+	if (head.dataset.drink !== look) {
+		head.dataset.drink = look;
+		head.innerHTML = `<span class="steamy">${drinkIcon(drink, 104, { iced: !!draft.iced })}</span><div><h2>${esc(drink.label)}</h2><p id="headSummary"></p></div>`;
 		replay(head, 'in');
 	}
 	$('headSummary').textContent = [itemTitle(draft), ...mods].join(' · ') + (draft.note ? ` · “${draft.note}”` : '');
 }
 
 function select(drinkId) {
+	const drink = drinkId ? byId(view.drinks, drinkId) : null;
+	drinkId = drink?.id ?? null;
 	build.selected = drinkId;
-	options.show(drinkId ? defaults(drinkId) : null);
+	options.show(drink ? defaults(drink) : null, drink);
 	[...$('options').children].forEach((el, i) => el.style.setProperty('--i', i));
 	$('hello').hidden = !!drinkId;
 	$('buildHead').hidden = !drinkId;
@@ -294,10 +309,11 @@ setInterval(() => {
 	}
 }, 20000);
 
-// ---------------- Phone orders ----------------
+// ---------------- Phone orders: this iPad as a coffee cart ----------------
 const sync = createSync({
 	store,
 	storage: localStorage,
+	getMenu: () => menuStore.get(),
 	onNew(orders) {
 		chime();
 		const names = orders.map((o) => o.name).join(', ');
@@ -312,54 +328,331 @@ function renderPhone(s = sync.state) {
 	t.classList.toggle('offline', !!s.on && s.online === false);
 	$('phoneState').textContent = s.error
 		? s.error
-		: !s.on
-			? 'Off. Turn on to take orders from the QR poster.'
-			: s.online === false
-				? 'Can’t reach the server. Retrying…'
-				: 'Open. Orders from phones appear here.';
+		: !s.station
+			? 'Not set up. Tap to make this iPad the coffee cart for your location.'
+			: !s.on
+				? 'Off. Turn on to take orders from the QR poster.'
+				: s.online === false
+					? 'Can’t reach the server. Retrying…'
+					: 'Open. Orders from phones appear here.';
+	$('cartBtn').hidden = !s.station;
+	renderDock(s);
+	if (s.station) $('cartBtn').innerHTML = `<b>${esc(s.station.name)}</b> coffee cart · Settings`;
 }
-async function phoneOn() {
-	if (sync.hasPin()) return sync.start();
-	openPin();
+function phoneOn() {
+	if (!sync.hasStation()) return openSetup();
+	sync.start();
+	toast(`${sync.station().name} is taking phone orders`);
 }
 $('phoneToggle').addEventListener('click', () => (sync.state.on ? sync.stop() : phoneOn()));
 
-// PIN keypad
+// ---------- PIN keypad: askPin resolves with the PIN once check() accepts it, or null if cancelled ----------
 let entry = '';
+let pinAsk = null; // { check, resolve }
 $('keypad').innerHTML = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'clear', '0', 'del']
 	.map((k) => `<button type="button" data-k="${k}" class="${k.length > 1 ? 'fn' : ''}">${k === 'del' ? '⌫' : k === 'clear' ? 'Clear' : k}</button>`)
 	.join('');
 const dots = () => ($('pinDots').innerHTML = Array.from({ length: PIN_LEN }, (_, i) => `<i class="${i < entry.length ? 'on' : ''}"></i>`).join(''));
-function openPin() {
-	entry = '';
-	dots();
-	$('pinDialog').showModal();
+function askPin({ title, text, check = async () => true }) {
+	pinAsk?.resolve(null);
+	return new Promise((resolve) => {
+		pinAsk = { check, resolve };
+		entry = '';
+		dots();
+		$('pinTitle').textContent = title;
+		$('pinText').textContent = text;
+		if (!$('pinDialog').open) $('pinDialog').showModal();
+		else replay($('pinDialog'), 'swap');
+	});
 }
+$('pinDialog').addEventListener('close', () => {
+	pinAsk?.resolve(null);
+	pinAsk = null;
+});
 $('keypad').addEventListener('click', async (e) => {
 	const k = e.target.closest('[data-k]')?.dataset.k;
-	if (!k) return;
+	if (!k || !pinAsk) return;
 	if (k === 'del') entry = entry.slice(0, -1);
 	else if (k === 'clear') entry = '';
 	else if (entry.length < PIN_LEN) entry += k;
 	dots();
 	if (entry.length < PIN_LEN) return;
 	const pin = entry;
-	entry = '';
+	const ask = pinAsk;
+	let verdict;
 	try {
-		await sync.checkPin(pin);
-		$('pinDialog').close();
-		sync.start(pin);
-		toast('Phone orders are open');
+		verdict = await ask.check(pin);
 	} catch (err) {
-		replay($('pinDots'), 'shake');
-		dots();
-		if (err.status && err.status !== 401) toast(err.message);
-		else if (!err.status) toast('Can’t reach the server. Check the Wi-Fi.');
+		verdict = err.message;
 	}
+	if (pinAsk !== ask) return;
+	if (verdict === true) {
+		pinAsk = null;
+		ask.resolve(pin);
+		return;
+	}
+	entry = '';
+	replay($('pinDots'), 'shake');
+	dots();
+	if (verdict) $('pinText').textContent = verdict;
 });
 $('pinDialog').addEventListener('keydown', (e) => {
 	if (/^[0-9]$/.test(e.key)) $('keypad').querySelector(`[data-k="${e.key}"]`).click();
 	if (e.key === 'Backspace') $('keypad').querySelector('[data-k="del"]').click();
+});
+const closePin = () => $('pinDialog').open && $('pinDialog').close();
+
+// 111111, 123456, 987654: too easy to guess (the server says the same).
+function weakPin(pin) {
+	const steps = new Set([...pin].slice(1).map((x, i) => Number(x) - Number(pin[i])));
+	return steps.size === 1 && [0, 1, -1].includes([...steps][0]);
+}
+// A new PIN, typed twice.
+async function chooseNewPin(title) {
+	const pin = await askPin({
+		title,
+		text: '6 digits that other people won’t guess. You’ll need it to move this cart to another iPad.',
+		check: async (p) => (weakPin(p) ? 'That one is too easy to guess. Try another.' : true),
+	});
+	if (!pin) return null;
+	const again = await askPin({ title: 'Type it again', text: 'Just to be sure.', check: async (p) => (p === pin ? true : 'Those didn’t match. Type the same PIN again.') });
+	return again;
+}
+const offline = (err) => (err.status ? err.message : 'Can’t reach the server. Check the Wi-Fi.');
+
+// ---------- Setting up ----------
+$('setupMark').innerHTML = CUP_MARK;
+function openSetup() {
+	$('setupForm').hidden = false;
+	$('setupPick').hidden = true;
+	$('cartName').value = '';
+	replay($('setupMark'), 'drop');
+	$('setupDialog').showModal();
+	setTimeout(() => $('cartName').focus(), 80);
+}
+// The cart's web address comes from its name and never changes, so printed QR posters keep working.
+const addrOf = (name) => `${location.host}/${slugOf(name)}`;
+$('cartName').addEventListener('input', () => {
+	const slug = slugOf($('cartName').value);
+	$('cartAddr').hidden = !slug;
+	$('cartAddr').innerHTML = `Its QR poster will link to <b>${esc(addrOf($('cartName').value))}</b>`;
+});
+$('setupForm').addEventListener('submit', async (e) => {
+	e.preventDefault();
+	const name = $('cartName').value.replace(/\s+/g, ' ').trim();
+	const slug = slugOf(name);
+	if (!name || !CART_RE.test(slug) || RESERVED_CARTS.has(slug)) {
+		replay($('cartName'), 'shake');
+		if (name) toast('Try another name, with some letters in it.');
+		return $('cartName').focus();
+	}
+	// First come, first served: a name that's taken belongs to that cart.
+	try {
+		const { locations } = await (await fetch('/api/locations', { cache: 'no-store' })).json();
+		if (locations.some((l) => l.id === slug)) {
+			replay($('cartName'), 'shake');
+			return toast(`“${name}” is already taken. If it’s yours, choose “Move it here”; otherwise pick another name.`, { ms: 6000 });
+		}
+	} catch {}
+	$('setupDialog').close();
+	// Only the church can make new coffee carts: ask for its setup code first.
+	const code = await askPin({
+		title: 'Church setup code',
+		text: 'Ask the church office for the 6-digit code for new coffee carts.',
+		check: async (c) => {
+			try {
+				await sync.checkCode(c);
+				return true;
+			} catch (err) {
+				return offline(err);
+			}
+		},
+	});
+	if (!code) return;
+	const pin = await chooseNewPin(`Barista PIN for ${name}`);
+	if (!pin) return;
+	try {
+		await sync.create(name, pin, code);
+		closePin();
+		setView('barista');
+		sync.start();
+		toast(`${name} is set up and taking phone orders`);
+		openPoster();
+	} catch (err) {
+		closePin();
+		toast(offline(err), { ms: 5000 });
+	}
+});
+let lost = false; // "Lost the PIN?": moving a cart here with the church setup code instead
+$('setupLost').addEventListener('click', () => {
+	lost = !lost;
+	$('setupLost').setAttribute('aria-pressed', String(lost));
+	$('setupLost').innerHTML = lost ? 'Using the church setup code. <b>Pick the cart.</b>' : 'Lost the PIN? <b>Use the church setup code</b>';
+});
+$('setupMove').addEventListener('click', async () => {
+	lost = false;
+	$('setupLost').setAttribute('aria-pressed', 'false');
+	$('setupLost').innerHTML = 'Lost the PIN? <b>Use the church setup code</b>';
+	$('setupForm').hidden = true;
+	$('setupPick').hidden = false;
+	$('cartList').innerHTML = '<li class="soft">Looking for coffee carts…</li>';
+	try {
+		const res = await fetch('/api/locations', { cache: 'no-store' });
+		const { locations } = await res.json();
+		$('cartList').innerHTML = locations.length
+			? locations.map((l, i) => `<li style="--i:${i}"><button type="button" data-cart="${l.id}" data-name="${esc(l.name)}"><b>${esc(l.name)}</b><span>${l.open ? 'Taking phone orders now' : 'Phone orders off'}</span></button></li>`).join('')
+			: '<li class="soft">No coffee carts yet. Go back and set this one up.</li>';
+	} catch {
+		$('cartList').innerHTML = '<li class="soft">Can’t reach the server. Check the Wi-Fi.</li>';
+	}
+});
+$('setupBack').addEventListener('click', () => {
+	$('setupForm').hidden = false;
+	$('setupPick').hidden = true;
+});
+$('cartList').addEventListener('click', async (e) => {
+	const b = e.target.closest('[data-cart]');
+	if (!b) return;
+	const { cart, name } = b.dataset;
+	$('setupDialog').close();
+	if (lost) return recoverCart(cart, name);
+	let moved;
+	const pin = await askPin({
+		title: `Move ${name} here`,
+		text: `Type ${name}’s barista PIN.`,
+		check: async (p) => {
+			try {
+				moved = await sync.claim(cart, p);
+				return true;
+			} catch (err) {
+				return err.status === 401 ? 'Wrong PIN. Try again.' : offline(err);
+			}
+		},
+	});
+	if (!pin) return;
+	closePin();
+	if (moved.menu) menuStore.replace(moved.menu); // the cart's menu comes with it
+	setView('barista');
+	sync.start();
+	toast(`${name} now takes phone orders on this iPad`);
+});
+
+async function recoverCart(cart, name) {
+	const code = await askPin({
+		title: 'Church setup code',
+		text: `Moves ${name} to this iPad with a new barista PIN.`,
+		check: async (c) => {
+			try {
+				await sync.checkCode(c);
+				return true;
+			} catch (err) {
+				return offline(err);
+			}
+		},
+	});
+	if (!code) return;
+	const pin = await chooseNewPin(`New barista PIN for ${name}`);
+	if (!pin) return;
+	try {
+		const moved = await sync.recover(cart, code, pin);
+		closePin();
+		if (moved.menu) menuStore.replace(moved.menu);
+		setView('barista');
+		sync.start();
+		toast(`${name} now takes phone orders on this iPad`);
+	} catch (err) {
+		closePin();
+		toast(offline(err), { ms: 5000 });
+	}
+}
+
+// ---------- The cart's settings ----------
+function openCart() {
+	const s = sync.station();
+	if (!s) return;
+	$('cartTitle').textContent = s.name;
+	$('renameInput').value = s.name;
+	$('cartLink').textContent = orderURL().replace(/^https?:\/\//, '');
+	$('pinShown').textContent = '••••••';
+	$('showPin').hidden = !sync.pin();
+	$('showPin').textContent = 'Show';
+	$('cartDialog').showModal();
+}
+$('cartBtn').addEventListener('click', openCart);
+$('cartPoster').addEventListener('click', () => {
+	$('cartDialog').close();
+	openPoster();
+});
+$('renameForm').addEventListener('submit', async (e) => {
+	e.preventDefault();
+	const name = $('renameInput').value.replace(/\s+/g, ' ').trim();
+	if (!name || name === sync.station().name) return;
+	try {
+		await sync.rename(name);
+		$('cartTitle').textContent = name;
+		$('renameInput').blur();
+		toast(`Renamed to ${name}`);
+	} catch (err) {
+		toast(offline(err));
+	}
+});
+$('showPin').addEventListener('click', () => {
+	const shown = $('showPin').textContent === 'Hide';
+	$('pinShown').textContent = shown ? '••••••' : sync.pin();
+	$('showPin').textContent = shown ? 'Show' : 'Hide';
+});
+$('changePin').addEventListener('click', async () => {
+	$('cartDialog').close();
+	const current = sync.pin() ?? (await askPin({ title: 'Current PIN', text: `Type ${sync.station().name}’s barista PIN.` }));
+	if (!current) return;
+	const next = await chooseNewPin('New barista PIN');
+	if (!next) return;
+	try {
+		await sync.changePin(current, next);
+		closePin();
+		toast('The barista PIN is changed');
+	} catch (err) {
+		closePin();
+		toast(err.status === 401 ? 'The current PIN was wrong, so nothing changed.' : offline(err), { ms: 5000 });
+	}
+});
+$('removeCart').addEventListener('click', async () => {
+	const name = sync.station().name;
+	$('cartDialog').close();
+	const pin = await askPin({
+		title: `Remove ${name}?`,
+		text: 'Phones can no longer order from it. Type the barista PIN to remove it.',
+		check: async (p) => {
+			try {
+				await sync.remove(p);
+				return true;
+			} catch (err) {
+				return err.status === 401 ? 'Wrong PIN. Try again.' : offline(err);
+			}
+		},
+	});
+	if (!pin) return;
+	closePin();
+	toast(`${name} was removed`);
+});
+
+// ---------------- Menu ----------------
+const menuEditor = mountMenuEditor(menuStore);
+$('menuBtn').addEventListener('click', () => menuEditor.open());
+menuStore.subscribe((menu) => {
+	view = viewMenu(menu);
+	renderDrinks();
+	// The drink being built is off the menu now: start again (the tray keeps what's already in it).
+	if (build.selected && !byId(view.drinks, build.selected)) {
+		select(null);
+		toast('That drink just went off the menu');
+	} else if (build.selected) {
+		const keep = options.draft();
+		const drink = byId(view.drinks, build.selected);
+		options.show(keep, drink);
+		renderHead(options.draft());
+	}
+	sync.nudge();
 });
 
 // ---------------- Dialogs ----------------
@@ -369,15 +662,43 @@ for (const d of document.querySelectorAll('dialog')) {
 	});
 }
 
-const orderURL = `${location.origin}/order`;
+const orderURL = () => {
+	const s = sync.station();
+	return s ? `${location.origin}/${s.id}` : `${location.origin}/order`;
+};
 function openPoster() {
-	$('posterQR').innerHTML = qrSVG(orderURL, { ecc: 'Q', label: `QR code for ${orderURL}` });
-	$('posterURL').textContent = orderURL.replace(/^https?:\/\//, '');
+	const s = sync.station();
+	const url = orderURL();
+	$('posterQR').hidden = !s;
+	$('posterURL').hidden = !s;
+	if (s) {
+		$('posterQR').innerHTML = qrSVG(url, { ecc: 'Q', label: `QR code for ${url}` });
+		$('posterURL').textContent = url.replace(/^https?:\/\//, '');
+	}
+	$('posterMark').innerHTML = wordmark(s ? `Heartbeat Church · ${s.name}` : 'Heartbeat Church');
 	$('posterOff').hidden = !!sync.state.on;
+	$('posterOff').firstChild.textContent = s ? 'Phone orders are off. ' : 'This iPad isn’t set up for phone orders yet. ';
+	$('posterOn').textContent = s ? 'Turn them on' : 'Set it up';
 	replay($('posterMark'), 'drop');
 	$('qrDialog').showModal();
 }
 $('showQR').addEventListener('click', openPoster);
+$('qrDock').addEventListener('click', openPoster);
+
+// The corner QR code: shown while phone orders are on, in both the order and barista views.
+let dockURL = null;
+function renderDock(s = sync.state) {
+	const on = !!s.on && !!s.station;
+	$('qrDock').hidden = !on;
+	document.body.classList.toggle('qr-on', on);
+	if (!on) return;
+	const url = orderURL();
+	if (url !== dockURL) {
+		dockURL = url;
+		$('qrDockCode').innerHTML = qrSVG(url, { ecc: 'M', label: `QR code for ${url}` });
+	}
+	$('qrDockName').textContent = `${s.station.name} coffee cart`;
+}
 $('posterOn').addEventListener('click', () => {
 	$('qrDialog').close();
 	setView('barista');
@@ -393,7 +714,7 @@ function renderHistory() {
 		.map((d, i) => {
 			const counts = new Map();
 			for (const o of d.orders) for (const it of o.items) {
-				const label = byId(DRINKS, it.drink)?.label ?? it.drink;
+				const label = it.label ?? drinkFor(menuStore.get(), it.drink).label;
 				counts.set(label, (counts.get(label) ?? 0) + 1);
 			}
 			const totals = [...counts].sort((a, b) => b[1] - a[1]).map(([t, n]) => `<span>${n} ${esc(t)}</span>`).join('');

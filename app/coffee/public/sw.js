@@ -30,7 +30,7 @@ self.addEventListener('fetch', (event) => {
 	if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return; // live data: always the network
 	if (req.mode === 'navigate') {
 		const path = url.pathname.replace(/\.html$/, '').replace(/\/index$/, '/');
-		const page = path.startsWith('/order') ? '/order' : '/';
+		const page = path === '/' ? '/' : '/order'; // the iPad app at /, the phone page at /order and /<cart>
 		event.respondWith(caches.match(page, { cacheName: CACHE }).then((hit) => hit ?? fetch(req)));
 		return;
 	}

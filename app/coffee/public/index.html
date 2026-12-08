@@ -69,6 +69,7 @@
 				<p class="barista-count num" id="count"></p>
 			</div>
 			<div class="barista-tools">
+				<button class="btn" type="button" id="menuBtn">Menu</button>
 				<button class="btn" type="button" id="history">History</button>
 				<button class="btn close" type="button" id="closeBarista" aria-label="Back to ordering">
 					<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M8 4l6 6-6 6"/></svg>
@@ -80,6 +81,7 @@
 				<span class="toggle-text"><b>Phone orders</b><span id="phoneState">Off</span></span>
 				<span class="sw" aria-hidden="true"></span>
 			</button>
+			<button class="cart-link" type="button" id="cartBtn" hidden></button>
 		</div>
 		<div class="todo" id="todo"></div>
 		<details class="done" id="doneBox">
@@ -87,6 +89,12 @@
 			<ul class="done-list" id="doneList"></ul>
 		</details>
 	</aside>
+
+	<!-- While phone orders are on, the QR code stays in the corner, in front of both views. Tap for the big poster. -->
+	<button class="qr-dock" id="qrDock" type="button" hidden aria-label="Show the order-by-phone poster">
+		<span class="qr-dock-code" id="qrDockCode"></span>
+		<span class="qr-dock-text"><b>Scan to order</b><small id="qrDockName"></small></span>
+	</button>
 
 	<dialog class="poster" id="qrDialog" aria-labelledby="qrTitle">
 		<div class="poster-body">
@@ -109,7 +117,7 @@
 
 	<dialog class="pin" id="pinDialog" aria-labelledby="pinTitle">
 		<h2 id="pinTitle">Barista PIN</h2>
-		<p>Phone orders need the barista PIN, once on this iPad.</p>
+		<p id="pinText"></p>
 		<div class="pin-dots" id="pinDots" aria-live="polite"></div>
 		<div class="keypad" id="keypad"></div>
 		<button class="btn" type="button" data-close>Cancel</button>
@@ -127,6 +135,97 @@
 			</div>
 		</header>
 		<div class="history" id="historyBody"></div>
+	</dialog>
+
+	<dialog class="setup" id="setupDialog" aria-labelledby="setupTitle">
+		<form id="setupForm" autocomplete="off">
+			<div class="setup-mark" id="setupMark"></div>
+			<h2 id="setupTitle">Take orders from phones</h2>
+			<p>Make this iPad the coffee cart for your location. People scan its QR poster, and their orders land here.</p>
+			<label for="cartName">Where is this coffee cart?</label>
+			<input id="cartName" class="name-input" maxlength="32" placeholder="e.g. Gold Coast" autocapitalize="words" spellcheck="false" enterkeyhint="next">
+			<p class="setup-addr" id="cartAddr" hidden></p>
+			<p class="setup-small">Next you’ll choose a 6-digit barista PIN. This iPad stays signed in: the PIN is only for moving the cart to another iPad or changing its settings.</p>
+			<div class="setup-actions">
+				<button class="btn" type="button" data-close>Cancel</button>
+				<button class="btn primary" type="submit">Choose a PIN</button>
+			</div>
+			<button class="setup-move" type="button" id="setupMove">Already set up on another iPad? <b>Move it here</b></button>
+		</form>
+		<div class="setup-pick" id="setupPick" hidden>
+			<h2>Move a coffee cart here</h2>
+			<p>The other iPad stops taking phone orders for it. You’ll need the cart’s barista PIN.</p>
+			<ul class="cart-list" id="cartList"></ul>
+			<button class="setup-move" type="button" id="setupLost" aria-pressed="false">Lost the PIN? <b>Use the church setup code</b></button>
+			<div class="setup-actions"><button class="btn" type="button" id="setupBack">Back</button></div>
+		</div>
+	</dialog>
+
+	<dialog class="sheet menu-sheet" id="menuDialog" aria-labelledby="menuTitle">
+		<header class="sheet-head">
+			<div>
+				<h2 id="menuTitle">Menu</h2>
+				<p id="menuSub">What’s on today, on this iPad and on phones.</p>
+			</div>
+			<div class="sheet-tools"><button class="btn primary" type="button" data-close>Done</button></div>
+		</header>
+		<div class="menu-body">
+			<section class="stock" aria-labelledby="stockTitle">
+				<h3 id="stockTitle">Run out of something?</h3>
+				<p>Tap it. Every drink and choice that needs it disappears until you tap it again.</p>
+				<div id="stock"></div>
+				<p class="stock-effect" id="stockEffect" aria-live="polite"></p>
+			</section>
+			<section aria-labelledby="drinkListTitle">
+				<h3 id="drinkListTitle">Drinks</h3>
+				<p>Switch a drink off to take it off the menu. Tap a drink to change it.</p>
+				<ul class="menu-drinks" id="menuDrinks"></ul>
+				<div class="menu-more">
+					<button class="btn primary" type="button" id="addDrink">+ Add a drink</button>
+					<span class="restore" id="restoreBox"></span>
+					<button class="link" type="button" id="resetMenu">Reset to the standard menu</button>
+				</div>
+			</section>
+		</div>
+	</dialog>
+
+	<dialog class="sheet drink-sheet" id="drinkDialog" aria-labelledby="drinkTitle">
+		<form id="drinkForm" autocomplete="off">
+			<header class="sheet-head">
+				<div class="drink-preview steamy" id="drinkPreview"></div>
+				<div class="grow">
+					<h2 id="drinkTitle">New drink</h2>
+					<p id="drinkSummary"></p>
+				</div>
+				<div class="sheet-tools">
+					<button class="btn" type="button" data-close>Cancel</button>
+					<button class="btn primary" type="submit">Save</button>
+				</div>
+			</header>
+			<div class="drink-edit" id="drinkEdit"></div>
+			<footer class="drink-foot"><button class="link danger" type="button" id="drinkRemove"></button></footer>
+		</form>
+	</dialog>
+
+	<dialog class="sheet cart-sheet" id="cartDialog" aria-labelledby="cartTitle">
+		<header class="sheet-head">
+			<div>
+				<h2 id="cartTitle">Coffee cart</h2>
+				<p>This iPad is the barista for this cart.</p>
+			</div>
+			<div class="sheet-tools"><button class="btn primary" type="button" data-close>Done</button></div>
+		</header>
+		<div class="cart-body">
+			<form class="cart-row" id="renameForm" autocomplete="off">
+				<label for="renameInput">Name</label>
+				<input id="renameInput" class="name-input" maxlength="32" autocapitalize="words" spellcheck="false">
+				<button class="btn" type="submit">Rename</button>
+			</form>
+			<div class="cart-row"><span>Phone link</span><b class="num" id="cartLink"></b><button class="btn" type="button" id="cartPoster">Show QR</button></div>
+			<div class="cart-row"><span>Barista PIN</span><b class="num" id="pinShown">••••••</b><button class="btn" type="button" id="showPin">Show</button><button class="btn" type="button" id="changePin">Change PIN</button></div>
+			<div class="cart-row"><span>New iPad?</span><b class="soft">Open Hebrews on it, tap Phone orders, then “Move it here”.</b></div>
+			<div class="cart-row"><span>Remove</span><b class="soft">Deletes this cart and its phone orders from the server. Orders on this iPad stay.</b><button class="btn danger" type="button" id="removeCart">Remove cart</button></div>
+		</div>
 	</dialog>
 
 	<div class="update" id="update" hidden>
