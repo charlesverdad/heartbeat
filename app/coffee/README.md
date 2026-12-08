@@ -46,7 +46,7 @@ Safari, so use the app). The server keeps phone orders for 7 days, hashed IPs on
   idempotency key, so a retry never doubles up. The Pages secret `STATION_PIN` (v3's PIN, keychain
   `heartbeat-coffee-station-pin`) is the church's **setup code**: making a new coffee cart asks for it (wrong guesses are
   limited like PINs). It also salts hashed IPs and device ids; keep it. Carts tidy themselves away: one that never took
-  phone orders after a day, any cart after 60 days without its iPad syncing.
+  phone orders after two weeks, any cart after 60 days without its iPad syncing.
 - `public/mark.js`: the Hebrews mark, the Heartbeat letters rearranged: C is the cup, B its handle, H a sugar cube
   dropping in. `public/icons/` are rendered from the same shapes.
 - `migrations/`: D1 schema. `wrangler.jsonc`: bindings (production `coffee`, previews `coffee-preview`).

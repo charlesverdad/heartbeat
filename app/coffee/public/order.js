@@ -128,7 +128,7 @@ async function findCart() {
 }
 function pickCart(list) {
 	return new Promise((resolve) => {
-		$('places').innerHTML = list.map((l, i) => `<li style="--i:${i}"><button type="button" class="btn lg block" data-at="${l.id}">${esc(l.name)}</button></li>`).join('');
+		$('places').innerHTML = list.map((l, i) => `<li style="--i:${i}"><button type="button" class="btn lg block" data-at="${esc(l.id)}">${esc(l.name)}</button></li>`).join('');
 		$('places').onclick = (e) => {
 			const b = e.target.closest('[data-at]');
 			if (!b) return;

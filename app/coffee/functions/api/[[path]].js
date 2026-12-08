@@ -21,7 +21,7 @@
 import { cleanItem, cleanMenu, viewMenu, LIMITS, slugOf, CART_RE, RESERVED_CARTS as RESERVED } from '../../public/menu.js';
 
 const STATION_TIMEOUT_MS = 45 * 1000; // the iPad syncs every 3 s: silent this long means the barista is offline
-const UNUSED_MS = 24 * 3600 * 1000; // a cart that never took phone orders goes after a day
+const UNUSED_MS = 14 * 24 * 3600 * 1000; // a cart that never took phone orders goes after two weeks (set up early is fine)
 const IDLE_MS = 60 * 24 * 3600 * 1000; // any cart goes after 60 days without its iPad syncing
 const KEEP_MS = 7 * 24 * 3600 * 1000; // phone orders are only a hand-off: keep a week
 const FIRST_SYNC_MS = 4 * 3600 * 1000; // a fresh iPad picks up open orders from the last 4 hours
@@ -29,6 +29,9 @@ const PER_PHONE = { count: 4, ms: 10 * 60 * 1000 }; // orders per phone (device 
 const PER_IP = { count: 30, ms: 10 * 60 * 1000 }; // orders per public IP (the church Wi-Fi is one IP) per 10 minutes
 const PER_HOUR = 200; // orders per cart per hour
 const PIN_TRIES = { count: 8, ms: 10 * 60 * 1000 }; // wrong PINs per IP
+// Wrong setup codes across everyone: more than one IP can make in an hour (8 per 10 min = 48), so one person can't
+// lock the church out; still only ~1,400 guesses a day at a 1-in-a-million code.
+const SETUP_TRIES = { count: 60, ms: 3600 * 1000 };
 const PIN_PER_CART = 10; // wrong PINs per cart per 10 minutes, across all IPs (the cart's own iPad never needs its PIN to run)
 const NEW_CARTS = { perIP: 5, ms: 86400000, max: 100 }; // carts one IP may create per day; carts in all
 const STATUSES = ['new', 'making', 'ready', 'cancelled'];
@@ -58,6 +61,8 @@ const newId = () => randomText(16);
 const newToken = () => randomText(43, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'); // 256 bits
 
 async function readJSON(request) {
+	// JSON only: a cross-site form or no-cors fetch can't send application/json without a preflight, which fails.
+	if (!(request.headers.get('content-type') ?? '').toLowerCase().startsWith('application/json')) return null;
 	try {
 		return await request.json();
 	} catch {
@@ -88,7 +93,10 @@ const cartState = (station, now) => (isOpen(station, now) ? 'open' : station.ope
 
 // ---------- Phone ----------
 // Old carts tidy themselves away (test carts, iPads that were reset): checked whenever the list is read.
+let lastSweep = 0; // per worker instance: the sweep runs at most every ten minutes, not on every read
 async function forgetOldCarts(env, now) {
+	if (now - lastSweep < 10 * 60 * 1000) return;
+	lastSweep = now;
 	const old = '(seen_at = 0 AND created_at < ?) OR (seen_at > 0 AND seen_at < ?)';
 	await env.DB.batch([
 		env.DB.prepare(`DELETE FROM orders WHERE station IN (SELECT id FROM stations WHERE ${old})`).bind(now - UNUSED_MS, now - IDLE_MS),
@@ -133,14 +141,21 @@ async function placeOrder(request, env) {
 	const client = await clientOf(request, env);
 	const rawDevice = request.headers.get('x-device') ?? '';
 	const device = KEY_RE.test(rawDevice) ? (await sha(`device|${rawDevice}|${salt(env)}`)).slice(0, 24) : client;
-	const [mine, ip, all] = await env.DB.batch([
-		env.DB.prepare('SELECT COUNT(*) AS n FROM orders WHERE device = ? AND created_at > ?').bind(device, now - PER_PHONE.ms),
-		env.DB.prepare('SELECT COUNT(*) AS n FROM orders WHERE client = ? AND created_at > ?').bind(client, now - PER_IP.ms),
-		env.DB.prepare('SELECT COUNT(*) AS n FROM orders WHERE station = ? AND created_at > ?').bind(at, now - 3600 * 1000),
-	]);
-	if (mine.results[0].n >= PER_PHONE.count || ip.results[0].n >= PER_IP.count)
-		return fail('That’s a lot of coffee! Please wait a few minutes before ordering again.', 429);
-	if (all.results[0].n >= PER_HOUR) return fail('The cart is very busy. Please order at the counter.', 429);
+	// The limits are checked here for a friendly message, and again inside the insert so parallel requests can't
+	// all slip under them.
+	const limited = async () => {
+		const [mine, ip, all] = await env.DB.batch([
+			env.DB.prepare('SELECT COUNT(*) AS n FROM orders WHERE device = ? AND created_at > ?').bind(device, now - PER_PHONE.ms),
+			env.DB.prepare('SELECT COUNT(*) AS n FROM orders WHERE client = ? AND created_at > ?').bind(client, now - PER_IP.ms),
+			env.DB.prepare('SELECT COUNT(*) AS n FROM orders WHERE station = ? AND created_at > ?').bind(at, now - 3600 * 1000),
+		]);
+		if (mine.results[0].n >= PER_PHONE.count || ip.results[0].n >= PER_IP.count)
+			return fail('That’s a lot of coffee! Please wait a few minutes before ordering again.', 429);
+		if (all.results[0].n >= PER_HOUR) return fail('The cart is very busy. Please order at the counter.', 429);
+		return null;
+	};
+	const busy = await limited();
+	if (busy) return busy;
 	const id = newId();
 	// The insert re-checks, in the same statement, that ordering is still open (the barista may have just closed
 	// it) and that the menu is the one the drinks were checked against (they may have just run out of oat). If the
@@ -162,8 +177,17 @@ async function placeOrder(request, env) {
 				env.DB.prepare(
 					`INSERT INTO orders (id, station, name, items, status, client, device, client_key, created_at, updated_at)
 					 SELECT ?, ?, ?, ?, 'new', ?, ?, ?, ?, ?
-					 WHERE EXISTS (SELECT 1 FROM stations WHERE id = ? AND open = 1 AND seen_at > ? AND menu IS ?)`,
-				).bind(id, at, name, JSON.stringify(items), client, device, key, now, now, at, now - STATION_TIMEOUT_MS, station.menu),
+					 WHERE EXISTS (SELECT 1 FROM stations WHERE id = ? AND open = 1 AND seen_at > ? AND menu IS ?)
+					   AND (SELECT COUNT(*) FROM orders WHERE device = ? AND created_at > ?) < ?
+					   AND (SELECT COUNT(*) FROM orders WHERE client = ? AND created_at > ?) < ?
+					   AND (SELECT COUNT(*) FROM orders WHERE station = ? AND created_at > ?) < ?`,
+				).bind(
+					id, at, name, JSON.stringify(items), client, device, key, now, now,
+					at, now - STATION_TIMEOUT_MS, station.menu,
+					device, now - PER_PHONE.ms, PER_PHONE.count,
+					client, now - PER_IP.ms, PER_IP.count,
+					at, now - 3600 * 1000, PER_HOUR,
+				),
 				env.DB.prepare('DELETE FROM orders WHERE created_at < ?').bind(now - KEEP_MS),
 			]);
 		} catch (err) {
@@ -173,6 +197,8 @@ async function placeOrder(request, env) {
 			throw err;
 		}
 		if (inserted.meta.changes) return json({ id, name, items, status: 'new', at }, 201);
+		const over = await limited(); // a parallel order took the last place
+		if (over) return over;
 	}
 	return fail(CLOSED, 409);
 }
@@ -192,30 +218,40 @@ async function getOrder(env, id) {
 // Every attempt is written down first, in the same transaction as the counts, so parallel guesses can't slip past
 // the limits; a right PIN deletes its own row. A cart's own iPad runs on its token, so a cart whose PIN is being
 // guessed keeps working: only moving or changing it waits.
-async function checkPin(request, env, station, pin, matches = async (p) => safeEqual(await pinHash(p, station.pin_salt), station.pin_hash), wrong = 'Wrong PIN') {
+async function checkPin(
+	request,
+	env,
+	station,
+	pin,
+	matches = async (p) => safeEqual(await pinHash(p, station.pin_salt), station.pin_hash),
+	wrong = 'Wrong PIN',
+	perCart = { count: PIN_PER_CART, ms: PIN_TRIES.ms },
+) {
 	const client = await clientOf(request, env);
 	const now = Date.now();
 	const since = now - PIN_TRIES.ms;
 	const [attempt, mine, cart] = await env.DB.batch([
 		env.DB.prepare('INSERT INTO pin_failures (client, station, at) VALUES (?, ?, ?)').bind(client, station.id, now),
 		env.DB.prepare('SELECT COUNT(*) AS n FROM pin_failures WHERE client = ? AND at > ?').bind(client, since),
-		env.DB.prepare('SELECT COUNT(*) AS n FROM pin_failures WHERE station = ? AND at > ?').bind(station.id, since),
+		env.DB.prepare('SELECT COUNT(*) AS n FROM pin_failures WHERE station = ? AND at > ?').bind(station.id, now - perCart.ms),
 	]);
 	// Counts include this attempt, hence ">".
-	if (mine.results[0].n > PIN_TRIES.count || cart.results[0].n > PIN_PER_CART) return fail('Too many wrong PINs. Wait ten minutes.', 429);
+	if (mine.results[0].n > PIN_TRIES.count || cart.results[0].n > perCart.count) return fail('Too many wrong PINs. Wait ten minutes.', 429);
 	if (PIN_RE.test(pin ?? '') && (await matches(pin))) {
 		await env.DB.prepare('DELETE FROM pin_failures WHERE rowid = ?').bind(attempt.meta.last_row_id).run();
 		return null;
 	}
-	await env.DB.prepare('DELETE FROM pin_failures WHERE at < ?').bind(since).run();
+	await env.DB.prepare('DELETE FROM pin_failures WHERE at < ?').bind(now - Math.max(PIN_TRIES.ms, perCart.ms)).run();
 	return fail(wrong, 401);
 }
 
 // Only people who know the church's setup code can make a new coffee cart (the Pages secret STATION_PIN, the old
-// v3 barista PIN; keychain heartbeat-coffee-station-pin). Wrong guesses count like wrong PINs. Unset (local dev): no code.
+// v3 barista PIN; keychain heartbeat-coffee-station-pin). Wrong guesses count like wrong PINs. Local dev: npm run dev
+// sets it to 246813.
 async function checkSetupCode(request, env, code) {
-	if (!env.STATION_PIN) return null;
-	return checkPin(request, env, { id: '*setup' }, code, async (c) => safeEqual(await sha(`setup:${c}`), await sha(`setup:${env.STATION_PIN}`)), 'Wrong setup code');
+	// Fails closed: without a valid code configured, nobody can make or recover carts.
+	if (!/^[0-9]{6}$/.test(env.STATION_PIN ?? '')) return fail('Setting up coffee carts isn’t available right now. Ask the church office.', 503);
+	return checkPin(request, env, { id: '*setup' }, code, async (c) => safeEqual(await sha(`setup:${c}`), await sha(`setup:${env.STATION_PIN}`)), 'Wrong setup code', SETUP_TRIES);
 }
 
 function checkNewPin(pin) {
