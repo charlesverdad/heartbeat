@@ -146,5 +146,6 @@ test('setup: destinations decide which console sections show', async () => {
 	assert.deepEqual(sectionsFor(['phones']), { phones: true, freeshow: false, zoom: false });
 	assert.deepEqual(sectionsFor(['livestream']), { phones: false, freeshow: true, zoom: false });
 	assert.deepEqual(sectionsFor(['projector', 'zoom']), { phones: false, freeshow: true, zoom: true });
+	assert.deepEqual(sectionsFor(['zoom']), { phones: false, freeshow: true, zoom: true }); // look options style the camera page
 	assert.deepEqual(sectionsFor(undefined), { phones: true, freeshow: true, zoom: true }); // no setup: everything
 });

@@ -61,7 +61,8 @@ export function initSetup({ $, settings, save, isRunning }) {
 		$('sec-freeshow').hidden = !sec.freeshow;
 		$('sec-zoom').hidden = !sec.zoom;
 		const projector = d.includes('projector');
-		$('fs-title').textContent = projector ? 'FreeShow overlay' : 'Livestream overlay';
+		// Zoom alone still needs this section: its look options (lines, size, box) style the camera page too.
+		$('fs-title').textContent = projector ? 'FreeShow overlay' : d.includes('livestream') ? 'Livestream overlay' : 'Caption look';
 		$('fs-hint').hidden = $('fs-file-row').hidden = $('fs-howto').hidden = !projector;
 		$('ls-hint').hidden = !d.includes('livestream');
 		// A Zoom link left behind with its section hidden would keep sending captions that nobody can see or stop.

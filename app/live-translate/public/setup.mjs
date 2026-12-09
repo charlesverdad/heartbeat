@@ -13,7 +13,8 @@ export function sectionsFor(dest) {
 	const d = normalizeDest(dest) || DESTS; // no usable setup: show everything
 	return {
 		phones: d.includes('phones'),
-		freeshow: d.includes('projector') || d.includes('livestream'),
+		// Zoom too: the camera page uses the overlay's look options.
+		freeshow: d.includes('projector') || d.includes('livestream') || d.includes('zoom'),
 		zoom: d.includes('zoom'),
 	};
 }
