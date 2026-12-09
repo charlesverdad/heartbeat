@@ -71,10 +71,9 @@ async function list() {
 $('camera').onchange = (e) => open(e.target.value);
 
 // Slides: a Google Slides deck, or a captured window (PowerPoint, Keynote, a PDF…), above the captions.
-// A deck plays in Google's embed player with its toolbar hidden. The player can only be steered from outside by loading
-// it at a slide (#slide=N), so three frames hold the current, next and previous slides and swap instantly; this page
-// takes the clicks (left half back, right half on) and the keys (arrows, Page Up/Down from a clicker, Space).
-// Only a deck's own address is framed, rebuilt from its id.
+// A deck plays in Google's own embed player with its toolbar hidden (rm=minimal); with keyboard focus in it, Google
+// handles the arrows, a clicker and clicks itself, animations included. Only a deck's own address is framed, rebuilt
+// from its id.
 function slidesEmbed(text) {
 	let u;
 	try {
@@ -87,35 +86,12 @@ function slidesEmbed(text) {
 	return m ? `https://docs.google.com/presentation/d/${m[1] || ''}${m[2]}/embed?start=false&loop=false&delayms=600000&rm=minimal` : '';
 }
 $('deckurl').value = saved.deck || '';
-const frames = [...document.querySelectorAll('#deck iframe')];
-let embed = '';
-let slideNo = 1;
-function load(frame, n) {
-	if (frame.dataset.n === String(n) && frame.dataset.src === embed) return;
-	frame.dataset.n = String(n);
-	frame.dataset.src = embed;
-	frame.src = `${embed}#slide=${n}`;
+function focusDeck() {
+	if (!body.classList.contains('deck')) return false;
+	$('deck').focus();
+	return true;
 }
-function go(n) {
-	if (!embed) return;
-	slideNo = Math.max(1, n);
-	saved.slide = slideNo;
-	save();
-	// Show the frame already holding this slide, if any; the other two load its neighbours.
-	const cur = frames.find((f) => f.dataset.n === String(slideNo) && f.dataset.src === embed) || frames.find((f) => !f.classList.contains('on')) || frames[0];
-	for (const f of frames) f.classList.toggle('on', f === cur);
-	load(cur, slideNo);
-	const rest = frames.filter((f) => f !== cur);
-	const want = [slideNo + 1, slideNo - 1].filter((x) => x >= 1);
-	// Keep a neighbour that is already loaded where it is; give the others what is still missing.
-	const missing = want.filter((x) => !rest.some((f) => f.dataset.n === String(x) && f.dataset.src === embed));
-	for (const f of rest) if (!want.includes(+f.dataset.n) || f.dataset.src !== embed) if (missing.length) load(f, missing.shift());
-	$('slide-no').textContent = `Slide ${slideNo}`;
-}
-$('deck-hit').addEventListener('click', (e) => {
-	const r = $('deck-hit').getBoundingClientRect();
-	go(slideNo + (e.clientX < r.left + r.width / 2 ? -1 : 1));
-});
+$('deck').addEventListener('load', focusDeck);
 let slides = null;
 function showing(kind) {
 	body.classList.remove('share', 'deck');
@@ -130,12 +106,7 @@ function stopSlides() {
 	slides?.getTracks().forEach((t) => t.stop());
 	slides = null;
 	$('screen').srcObject = null;
-	embed = '';
-	for (const f of frames) {
-		f.removeAttribute('src');
-		delete f.dataset.n;
-		f.classList.remove('on');
-	}
+	$('deck').removeAttribute('src');
 	showing('');
 }
 $('gslides').onclick = () => {
@@ -146,12 +117,11 @@ $('gslides').onclick = () => {
 		$('deckurl').reportValidity();
 		return;
 	}
-	const same = url === saved.deck;
 	saved.deck = url;
+	save();
 	stopSlides();
-	embed = next;
+	$('deck').src = next;
 	showing('deck');
-	go(same ? saved.slide || 1 : 1); // the same deck again picks up where it was
 };
 $('deckurl').oninput = () => $('deckurl').setCustomValidity('');
 $('deckurl').onkeydown = (e) => e.key === 'Enter' && $('gslides').click();
@@ -217,6 +187,7 @@ function drag(e, resize) {
 		removeEventListener('pointerup', up);
 		body.classList.remove('dragging');
 		save();
+		focusDeck();
 	};
 	addEventListener('pointermove', move);
 	addEventListener('pointerup', up);
@@ -230,7 +201,7 @@ function panel(open) {
 	$('panel').classList.toggle('hide', !open);
 	$('panel').inert = !open; // out of the tab order while minimised
 	$('open').hidden = open;
-	if (!open) document.activeElement?.blur(); // keys (a clicker's) go to the page, not a button
+	if (!open && !focusDeck()) document.activeElement?.blur(); // keys (a clicker's) go to the deck, not a button
 }
 $('hide').onclick = () => panel(false);
 $('open').onclick = () => panel(true);
@@ -241,14 +212,6 @@ addEventListener('keydown', (e) => {
 	const k = e.key.toLowerCase();
 	const t = e.target instanceof Element ? e.target : body;
 	if (t.matches('input[type=text], select') && k !== 'escape') return;
-	if (body.classList.contains('deck') && !t.closest('#panel:not(.hide)')) {
-		const step = { arrowright: 1, arrowdown: 1, pagedown: 1, ' ': 1, enter: 1, arrowleft: -1, arrowup: -1, pageup: -1, backspace: -1 }[k];
-		if (step && !(t.closest('button, a, input, select, textarea') && [' ', 'enter'].includes(k))) {
-			e.preventDefault();
-			return go(slideNo + step);
-		}
-		if (k === 'home') return go(1);
-	}
 	if (k === 'h') panel($('panel').classList.contains('hide'));
 	else if (k === 'escape') panel(false);
 	else if (k === 'f') full();
