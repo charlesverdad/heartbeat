@@ -73,10 +73,25 @@ Overlay options (URL query): `lang=vi`, `lines=2`, `size=48`, `align=center|left
 cd app/live-translate
 npm install
 npm test                       # unit tests (protocol, Access JWT, helpers)
-npm run dev                    # dev.sh: keys from `tofu output` into the process env (never on disk),
+npm run dev                    # dev.sh: keys from the environment (direnv reads the keychain; never disk or argv),
                                # wrangler dev on :8794 with Access bypassed (DEV_NO_ACCESS=1)
 node test/smoke.mjs            # end-to-end against the dev server (pub/sub, history, hide, takeover, guards)
 ```
+
+**Local development keys.** The repo's `.envrc` exports `AZURE_SPEECH_KEY`, `AZURE_OPENAI_KEY` and
+`AZURE_OPENAI_ENDPOINT` from the keychain items `heartbeat-live-translate-{speech-key,openai-key,openai-endpoint}`.
+Copy them from Terraform once (through `security -i` on stdin, so a key never appears in a command line), then
+`direnv allow`:
+
+```bash
+cd terraform/live-translate
+for p in speech_key:speech-key openai_key:openai-key openai_endpoint:openai-endpoint; do
+  v=$(tofu output -raw "${p%%:*}") && printf 'add-generic-password -U -a "%s" -s "heartbeat-live-translate-%s" -w "%s"\n' \
+    "$USER" "${p#*:}" "$v" | security -i >/dev/null
+done; unset v
+```
+
+After rotating a key in Terraform, run it again.
 
 **Test with a recorded sermon instead of a microphone.** Chrome can use a WAV file as a fake microphone. On macOS
 the audio service has to run in-process to read the file:

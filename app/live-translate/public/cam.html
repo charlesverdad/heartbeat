@@ -9,9 +9,24 @@
 		html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font: 15px system-ui, sans-serif; color: #fff; }
 		video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
 		video.mirror { transform: scaleX(-1); }
-		iframe { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; background: transparent; pointer-events: none; }
+		/* Slides mode: the slides (a Google Slides deck or a shared window) sit above a band for the captions, and the
+		   camera becomes a small picture that can be dragged anywhere and resized from its corner. */
+		.slide { position: fixed; left: 0; top: 0; width: 100%; height: 78vh; border: 0; object-fit: contain; background: #000; display: none; }
+		body.slides.share #screen, body.slides.deck #deck { display: block; }
+		body.slides #video { inset: auto; left: var(--x, 78.6vw); top: var(--y, 1vh); width: var(--w, 20.8vw); height: auto;
+			aspect-ratio: 16 / 9; border-radius: 8px; z-index: 1; cursor: move; touch-action: none; }
+		body.slides.nocam #video { display: none; }
+		#grip { position: fixed; width: 22px; height: 22px; z-index: 3; cursor: nwse-resize; display: none;
+			border-right: 3px solid rgba(255,255,255,.8); border-bottom: 3px solid rgba(255,255,255,.8); border-radius: 0 0 6px 0; }
+		body.slides:not(.nocam) #grip { display: block; }
+		#grip.hidden { opacity: 0; }
+		body.dragging iframe { pointer-events: none; } /* or the deck swallows the drag */
+		#deckurl { font: inherit; padding: 5px 8px; border-radius: 6px; border: 1px solid #666; background: #222; color: #fff; width: 18em; }
+		#camwrap { display: none; }
+		body.slides #camwrap { display: inline; }
+		iframe { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; background: transparent; pointer-events: none; z-index: 2; }
 		#bar { position: fixed; top: 12px; left: 12px; right: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
-			background: rgba(0, 0, 0, 0.72); padding: 10px 12px; border-radius: 10px; transition: opacity 0.4s; z-index: 2; }
+			background: rgba(0, 0, 0, 0.72); padding: 10px 12px; border-radius: 10px; transition: opacity 0.4s; z-index: 3; }
 		#bar.hidden { opacity: 0; pointer-events: none; }
 		#bar select, #bar button { font: inherit; padding: 5px 8px; border-radius: 6px; border: 1px solid #666; background: #222; color: #fff; }
 		#bar .hint { opacity: 0.8; flex: 1 1 260px; }
@@ -19,14 +34,20 @@
 	</style>
 </head>
 <body>
+	<video id="screen" class="slide" autoplay playsinline muted></video>
+	<iframe id="deck" class="slide" title="Slides" allowfullscreen></iframe>
 	<video id="video" autoplay playsinline muted></video>
 	<div id="msg">Allow the camera to start.</div>
+	<div id="grip" title="Drag to resize"></div>
 	<iframe id="captions" title="Live captions" allowtransparency="true"></iframe>
 	<div id="bar">
 		<select id="camera" title="Camera"></select>
 		<label><input id="mirror" type="checkbox" /> Mirror</label>
+		<input id="deckurl" type="text" placeholder="Google Slides link (optional)" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" />
+		<button id="slides">Show slides</button>
+		<label id="camwrap"><input id="corner" type="checkbox" /> Camera in corner</label>
 		<button id="full">Full screen</button>
-		<span class="hint">In Zoom: <b>Share Screen</b> → this window, and tick <b>Optimize for video clip</b>. Move the mouse to show these controls again.</span>
+		<span class="hint">In Zoom: <b>Share Screen</b> → this window, and tick <b>Optimize for video clip</b>. For slides, paste a Google Slides link (shared as “anyone with the link”) and click the slide to use the arrow keys, or leave it empty to pick a window such as PowerPoint or Keynote. Drag the camera to move it. Move the mouse to show these controls again.</span>
 	</div>
 	<script type="module" src="/cam.js"></script>
 </body>
