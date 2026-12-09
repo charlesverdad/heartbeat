@@ -201,7 +201,7 @@ export default {
 				const input = {
 					en,
 					prev: Array.isArray(body.prev) ? body.prev.slice(-PREV_COUNT).map((s) => str(s, 1000)) : [],
-					targets: Array.isArray(body.targets) ? [...new Set(body.targets.filter((t) => LANGS.includes(t)))].slice(0, 2) : ['vi'],
+					targets: Array.isArray(body.targets) ? [...new Set(body.targets.filter((t) => LANGS.includes(t)))].slice(0, 3) : ['vi'],
 					passage: str(body.passage, 120),
 					notes: str(body.notes, 500),
 					carry: body.carry === true,

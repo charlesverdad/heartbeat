@@ -106,7 +106,7 @@ export function initSetup({ $, settings, save, isRunning }) {
 				return card('group', name, NATIVE[cb.value] || '', cb.checked, () => {
 					const want = !cb.checked;
 					cb.click(); // the console's own handler enforces "1 to 2"
-					langNote = cb.checked !== want ? (want ? 'Two at a time at most: untick one first.' : 'Keep at least one language.') : '';
+					langNote = cb.checked !== want ? (want ? 'Three at most.' : 'Keep at least one language.') : '';
 					renderLang();
 				});
 			}),
