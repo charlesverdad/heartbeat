@@ -166,6 +166,7 @@ function connectPublisher() {
 // page), with "always" on, or before the room has told us.
 let langCounts = null;
 let liveTargets = null; // the languages the running recognizer translates
+let livePair = null; // two-way: the language the running recognizer tells apart from English (null: one-way)
 let langTimer = null;
 let langRestartAt = 0;
 const LANG_RESTART_GAP_MS = 15000; // a viewer flipping languages must not keep restarting the recogniser
@@ -701,8 +702,9 @@ function trOf(result) {
  */
 function heard(result) {
 	const tr = trOf(result);
-	if (!twoWay()) return { en: result.text, tr, src: 'en' };
-	const pair = settings.targets[0];
+	// The running recognizer's pair, not the settings: a language change only reaches the recognizer at its restart.
+	const pair = livePair;
+	if (!pair) return { en: result.text, tr, src: 'en' };
 	const said = SDK.AutoDetectSourceLanguageResult.fromResult(result).language || '';
 	if (!said || said.startsWith('en')) return { en: result.text, tr, src: 'en' };
 	// Chinese is heard as Simplified: keep the translation's Traditional text when there is one.
@@ -720,6 +722,7 @@ async function openRecognizer() {
 	if (stale()) return;
 	const cfg = SDK.SpeechTranslationConfig.fromAuthorizationToken(token, region);
 	const both = twoWay();
+	livePair = both ? settings.targets[0] : null;
 	liveTargets = activeTargets();
 	if (both) cfg.addTargetLanguage('en');
 	else cfg.speechRecognitionLanguage = settings.source;
@@ -740,7 +743,7 @@ async function openRecognizer() {
 	const audio = SDK.AudioConfig.fromStreamInput(stream);
 	let rec;
 	if (both) {
-		const auto = SDK.AutoDetectSourceLanguageConfig.fromLanguages([settings.source, SPOKEN[settings.targets[0]]]);
+		const auto = SDK.AutoDetectSourceLanguageConfig.fromLanguages([settings.source, SPOKEN[livePair]]);
 		auto.mode = SDK.LanguageIdMode.Continuous; // decide per sentence, not once at the start
 		rec = SDK.TranslationRecognizer.FromConfig(cfg, auto, audio);
 	} else rec = new SDK.TranslationRecognizer(cfg, audio);
@@ -960,7 +963,7 @@ function carryRest(item, body) {
 	const next = queue.items[queue.items.indexOf(item) + 1];
 	const whole = !body.parts?.length;
 	if (!whole) queue.settle(item, { en: body.en, tr: body.tr, asr: heardBefore(item.en, body.rest), parts: body.parts });
-	if (next?.holdTimer) {
+	if (next?.holdTimer && (next.src || 'en') === (item.src || 'en')) {
 		// The next result is already here and waiting: the end goes in front of it.
 		next.en = `${body.rest} ${next.en}`;
 		if (whole) {
@@ -969,7 +972,7 @@ function carryRest(item, body) {
 			queue.remove(item);
 		}
 	} else if (next) {
-		// The next result is already with the AI: the end cannot join it, so it is captioned alone.
+		// The next result is already with the AI (or, in two-way, was said by the other side): the end is captioned alone.
 		if (whole) return correctItem(item, false);
 		const r = queue.insertBefore({ seg: `${item.seg}r`, en: body.rest, tr: {}, out: null, done: false }, next);
 		Object.assign(r, { session: item.session, held: MAX_HOLDS, private: false, lagFrom: item.lagFrom });
@@ -1024,8 +1027,10 @@ function publishInterim(seg) {
 	if (hidden) return;
 	// A private sentence is still being spoken or corrected: say nothing until it has gone by.
 	if ((current && current.offset < privateBefore) || queue.items.some((i) => i.private)) return;
-	const c = queue.compose(current, targets());
-	const src = current?.src || queue.items.at(-1)?.src;
+	// Two-way: a live line is one side's words only (the boxes on the camera page are per side): the sentence being
+	// spoken, with the other side's still-waiting sentences left out until they settle.
+	const src = current?.src || queue.items.at(-1)?.src || 'en';
+	const c = livePair ? FinalQueue.prototype.compose.call({ items: queue.items.filter((i) => (i.src || 'en') === src) }, current, targets()) : queue.compose(current, targets());
 	if (c.en) publish({ t: 'interim', seg: seg.replace(/[^\w.-]/g, '').slice(0, 64), en: tail(c.en, 'en'), tr: Object.fromEntries(Object.entries(c.tr).map(([l, t]) => [l, tail(t, l)])), ...(src && src !== 'en' ? { src } : {}) });
 }
 
@@ -1199,6 +1204,7 @@ async function stop(message, reason) {
 	clearTimeout(langTimer);
 	langTimer = null;
 	liveTargets = null;
+	livePair = null;
 	$('force').hidden = true;
 	clearTimeout(restartTimer);
 	clearInterval(guardTimer);
