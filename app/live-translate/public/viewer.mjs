@@ -66,8 +66,10 @@ export function subscribe(channel, handlers, { preview = false, lang = '' } = {}
 			// No message or pong for 70 s: the socket is half-open (phone slept, Wi-Fi roamed).
 			watchdog = setTimeout(() => ws && ws.close(), 70000);
 		};
+		const asked = lang;
 		ws.onopen = () => {
 			backoff = 500;
+			if (lang !== asked) ws.send(JSON.stringify({ t: 'lang', lang })); // changed while connecting
 			handlers.onConn?.('open');
 			alive();
 			clearInterval(ping);

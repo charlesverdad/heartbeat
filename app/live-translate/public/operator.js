@@ -153,7 +153,6 @@ function connectPublisher() {
 			viewers = m.n;
 			langCounts = m.langs && typeof m.langs === 'object' ? m.langs : null;
 			onViewers();
-			onLangs();
 		}
 	};
 }
@@ -165,6 +164,8 @@ function connectPublisher() {
 let langCounts = null;
 let liveTargets = null; // the languages the running recognizer translates
 let langTimer = null;
+let langRestartAt = 0;
+const LANG_RESTART_GAP_MS = 15000; // a viewer flipping languages must not keep restarting the recogniser
 function activeTargets() {
 	const offered = settings.targets;
 	if (!langCounts || force || settings.always) return offered;
@@ -184,10 +185,15 @@ function onLangs() {
 	if (sameSet(want, liveTargets)) return;
 	// Someone new: start their language at once. Someone left: wait, a phone reloading is not leaving.
 	const adds = want.some((l) => !liveTargets.includes(l));
+	const wait = Math.max(adds ? 0 : PAUSE_GRACE_MS, langRestartAt + LANG_RESTART_GAP_MS - performance.now());
 	langTimer = setTimeout(() => {
 		langTimer = null;
-		if (running && !paused && liveTargets && !sameSet(activeTargets(), liveTargets)) scheduleRestart();
-	}, adds ? 0 : PAUSE_GRACE_MS);
+		if (!running || paused || !liveTargets || sameSet(activeTargets(), liveTargets)) return;
+		langRestartAt = performance.now();
+		current = null; // the half-heard line belongs to the old recogniser
+		showNow();
+		scheduleRestart();
+	}, wait);
 }
 function sendOffer() {
 	publish({ t: 'offer', langs: settings.targets });
@@ -199,6 +205,7 @@ const wantsAudio = () => force || settings.always || !!settings.zoomUrl || viewe
 
 function onViewers() {
 	$('viewers').textContent = viewers === null ? '–' : String(viewers);
+	onLangs(); // the Zoom link, "always" and the count all change which languages are needed
 	if (!running) return;
 	if (wantsAudio()) {
 		clearTimeout(pauseTimer);
@@ -244,6 +251,7 @@ function forceOn() {
 	pauseTimer = null;
 	if (paused) resume();
 	showPaused();
+	onLangs();
 }
 
 function showPaused() {
@@ -1077,6 +1085,9 @@ async function stop(message, reason) {
 	paused = false;
 	clearTimeout(pauseTimer);
 	pauseTimer = null;
+	clearTimeout(langTimer);
+	langTimer = null;
+	liveTargets = null;
 	$('force').hidden = true;
 	clearTimeout(restartTimer);
 	clearInterval(guardTimer);

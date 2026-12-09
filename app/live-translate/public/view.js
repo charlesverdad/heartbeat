@@ -131,6 +131,15 @@ function statusText() {
 }
 
 let sub = null;
+// A language the operator doesn't offer (an old saved choice, a link) would never be translated: switch to one it does.
+function fitOffer() {
+	const offer = Array.isArray(status?.offer) ? status.offer : null;
+	if (!offer?.length || lang === 'en' || offer.includes(lang)) return;
+	lang = offer[0];
+	document.documentElement.lang = lang;
+	sub?.setLang(lang);
+	savePrefs();
+}
 $('lang').onchange = (e) => {
 	lang = e.target.value;
 	document.documentElement.lang = lang;
@@ -166,6 +175,7 @@ if (!channel) {
 			for (const c of m.cues) cues.set(c.id, c);
 			interim = m.interim?.en ? m.interim : null;
 			status = m.status;
+			fitOffer();
 			statusText();
 			render();
 		},
@@ -185,6 +195,7 @@ if (!channel) {
 		},
 		onStatus: (m) => {
 			status = m;
+			fitOffer();
 			if (m.hidden || !m.live) interim = null;
 			statusText();
 			render();
