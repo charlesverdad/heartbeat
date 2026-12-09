@@ -230,7 +230,7 @@ function panel(open) {
 	$('panel').classList.toggle('hide', !open);
 	$('panel').inert = !open; // out of the tab order while minimised
 	$('open').hidden = open;
-	if (!open) $('open').focus();
+	if (!open) document.activeElement?.blur(); // keys (a clicker's) go to the page, not a button
 }
 $('hide').onclick = () => panel(false);
 $('open').onclick = () => panel(true);
@@ -243,7 +243,7 @@ addEventListener('keydown', (e) => {
 	if (t.matches('input[type=text], select') && k !== 'escape') return;
 	if (body.classList.contains('deck') && !t.closest('#panel:not(.hide)')) {
 		const step = { arrowright: 1, arrowdown: 1, pagedown: 1, ' ': 1, enter: 1, arrowleft: -1, arrowup: -1, pageup: -1, backspace: -1 }[k];
-		if (step) {
+		if (step && !(t.closest('button, a, input, select, textarea') && [' ', 'enter'].includes(k))) {
 			e.preventDefault();
 			return go(slideNo + step);
 		}
