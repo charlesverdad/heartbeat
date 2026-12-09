@@ -1,4 +1,5 @@
 // Phone view: a scrolling transcript in the chosen language, newest at the bottom.
+import { loader } from '/loader.mjs';
 import { channelFromPath, LANG_LABEL, RTL, subscribe, textFor } from '/viewer.mjs';
 
 const $ = (id) => document.getElementById(id);
@@ -62,10 +63,10 @@ function render() {
 	const feed = $('feed');
 	feed.style.fontSize = `${size}px`;
 	feed.innerHTML = '';
-	if (status.hidden) feed.append(emptyState(msg('paused')));
+	if (status.hidden) feed.append(emptyState(msg('paused'), false));
 	for (const c of cues.values()) feed.append(line(c, 'final'));
 	if (interim && !status.hidden) feed.append(line(interim, 'interim'));
-	if (!cues.size && !interim && !status.hidden) feed.append(emptyState(msg(status.live ? 'listening' : 'waiting')));
+	if (!cues.size && !interim && !status.hidden) feed.append(emptyState(msg(status.live ? 'listening' : 'waiting'), true));
 	if (stick) window.scrollTo(0, document.body.scrollHeight);
 	$('latest').hidden = nearBottom();
 	renderLangs();
@@ -107,15 +108,22 @@ function msg(k) {
 	return (MSG[lang] || MSG.en)[k];
 }
 
-function emptyState(text) {
+// One loader for the page, so a re-render moves it rather than restarting it.
+const spinner = loader();
+
+function emptyState(text, moving) {
 	const div = document.createElement('div');
 	div.className = 'empty';
-	const img = document.createElement('img');
-	img.src = '/brand/heartbeat-mark-white.svg';
-	img.alt = '';
+	let mark = spinner;
+	if (moving) spinner.play();
+	else {
+		mark = document.createElement('img');
+		mark.src = '/brand/heartbeat-mark-white.svg';
+		mark.alt = '';
+	}
 	const p = document.createElement('p');
 	p.textContent = text;
-	div.append(img, p);
+	div.append(mark, p);
 	return div;
 }
 
@@ -168,6 +176,7 @@ keepAwake();
 if (!channel) {
 	setStatus('bad link', 'bad');
 } else {
+	render(); // the loader, until the room's first snapshot arrives
 	sub = subscribe(channel, {
 		onConn: (s) => (s === 'open' ? statusText() : setStatus(s === 'connecting' ? 'connecting…' : 'reconnecting…', 'warn')),
 		onSnapshot: (m) => {
