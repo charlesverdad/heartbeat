@@ -192,6 +192,7 @@ table.usage td { padding: 6px 6px 6px 0; border-bottom: 1px solid var(--line); w
 .box { display: flex; flex-direction: column; justify-content: flex-end; max-height: var(--max-h, none); overflow: hidden; padding: 0.3em 4vw; color: var(--color, #fff); font-size: var(--size, 48px); line-height: 1.25; transition: opacity 600ms; }
 .box.faded { opacity: 0; }
 .overlay[data-align='center'] .box { text-align: center; }
+.overlay[data-align='start'] .box { text-align: start; } /* each line's dir decides: right for Farsi */
 .overlay[data-align='left'] .box { text-align: left; }
 .overlay[data-align='right'] .box { text-align: right; }
 .line p { margin: 0; white-space: nowrap; overflow: hidden; text-shadow: 0 0 3px #000, 0 0 3px #000, 2px 2px 4px #000; -webkit-text-stroke: 0.5px #000; }

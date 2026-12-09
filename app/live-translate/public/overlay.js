@@ -3,7 +3,7 @@
 //   lang=vi          language to show (vi, fa, zh-Hant, en)
 //   lines=2          how many lines of text to keep on screen
 //   size=48          font size in px (the Website item's own size scales the page)
-//   align=left       left | center | right (left keeps words still while new ones arrive)
+//   align=start      start | left | center | right (start: left, or right for Farsi; keeps words still while new ones arrive)
 //   pos=bottom       bottom | top
 //   interim=1        show words still being recognised (0 = only settled sentences)
 //   en=0             1 = add the English underneath, smaller
@@ -35,7 +35,7 @@ root.setProperty('--size', `${sizePx}px`);
 root.setProperty('--color', color);
 // The English line: 0.55em text at line-height 1.4, plus its 0.15em (of 0.55em) top margin.
 root.setProperty('--max-h', `${lines * 1.25 + (showEn ? 0.55 * (1.4 + 0.15) : 0) + 0.6}em`);
-document.body.dataset.align = ['center', 'right'].includes(p.get('align')) ? p.get('align') : 'left';
+document.body.dataset.align = ['center', 'left', 'right'].includes(p.get('align')) ? p.get('align') : 'start'; // start: right for Farsi
 document.body.dataset.pos = p.get('pos') === 'top' ? 'top' : 'bottom';
 document.body.classList.toggle('boxed', p.get('bg') === '1');
 document.documentElement.lang = lang;
@@ -107,23 +107,35 @@ const channel = channelFromPath(location.pathname);
 if (p.get('demo') === '1') {
 	// Sample captions for setting up size and position (operator preview, FreeShow edit mode).
 	const SAMPLE = [
-		['Chúa Giê-xu đã khóc.', 'Jesus wept.'],
-		['Ngài biết điều gì sẽ xảy ra, nhưng điều đó vẫn làm Ngài đau lòng.', 'He knew what would happen, but it still hurt him.'],
-		['Theo Chúa Giê-xu không phải là trở thành một cỗ máy vô cảm trong công việc mục vụ.', 'Following Jesus is not about being an emotionless machine for ministry.'],
+		{ vi: 'Chúa Giê-xu đã khóc.', fa: 'عیسی گریست.', 'zh-Hant': '耶穌哭了。', en: 'Jesus wept.' },
+		{
+			vi: 'Ngài biết điều gì sẽ xảy ra, nhưng điều đó vẫn làm Ngài đau lòng.',
+			fa: 'او می‌دانست چه اتفاقی خواهد افتاد، اما باز هم دلش به درد آمد.',
+			'zh-Hant': '祂知道會發生什麼，但祂仍然心痛。',
+			en: 'He knew what would happen, but it still hurt him.',
+		},
+		{
+			vi: 'Theo Chúa Giê-xu không phải là trở thành một cỗ máy vô cảm trong công việc mục vụ.',
+			fa: 'پیروی از عیسی به معنای تبدیل شدن به ماشینی بی‌احساس برای خدمت نیست.',
+			'zh-Hant': '跟隨耶穌不是要成為事奉中沒有感情的機器。',
+			en: 'Following Jesus is not about being an emotionless machine for ministry.',
+		},
 	];
 	let i = 0;
 	const next = () => {
-		const [vi, en] = SAMPLE[i++ % SAMPLE.length];
-		const words = vi.split(' ');
+		const sample = SAMPLE[i++ % SAMPLE.length];
+		const text = sample[lang] || sample.vi;
+		const en = sample.en;
+		const words = spaced ? text.split(' ') : Array.from(text);
 		let n = 0;
 		const step = setInterval(() => {
 			n += 1;
 			if (n < words.length) {
-				flow.setInterim(words.slice(0, n).join(' '));
+				flow.setInterim(words.slice(0, n).join(spaced ? ' ' : ''));
 				english = en;
 			} else {
 				clearInterval(step);
-				flow.addFinal(vi);
+				flow.addFinal(text);
 				setTimeout(next, 1600);
 			}
 			render();
