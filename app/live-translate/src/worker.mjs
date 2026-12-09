@@ -224,7 +224,7 @@ export default {
 				const text = typeof b?.text === 'string' ? b.text.trim().slice(0, 1000) : '';
 				if (!text) return json({ error: 'no caption text' }, 400);
 				if (!target) return json({ error: `link refused: ${checkZoomLink(b?.url, b?.seq).problem}` }, 400);
-				const res = await fetch(target, { method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: text, signal: AbortSignal.timeout(8000) }).catch((e) => ({ ok: false, status: 0, text: async () => String(e.message || e) }));
+				const res = await fetch(target, { method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: text, redirect: 'manual', signal: AbortSignal.timeout(8000) }).catch((e) => ({ ok: false, status: 0, text: async () => String(e.message || e) }));
 				if (!res.ok) return json({ error: `Zoom ${res.status}: ${(await res.text()).slice(0, 120)}` }, 502);
 				return json({ ok: true });
 			}

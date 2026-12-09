@@ -298,6 +298,10 @@ function renderSettings() {
 	$('passage').value = settings.passage;
 	$('notes').value = settings.notes;
 	$('zoom-url').value = settings.zoomUrl;
+// The caption link carries Zoom's token: dotted out like a password unless it is being edited. (A real password
+// field brings back password managers, which once filled in a saved link here.)
+$('zoom-url').onfocus = (e) => (e.target.style.webkitTextSecurity = 'none');
+$('zoom-url').onblur = (e) => (e.target.style.webkitTextSecurity = 'disc');
 	$('agc').checked = agcOn();
 	$('agc').disabled = AGC_PARAM !== null;
 	for (const cb of document.querySelectorAll('input[name=target]')) cb.checked = settings.targets.includes(cb.value);
@@ -694,7 +698,7 @@ function zoomSend(text) {
 			$('zoom-note').textContent = `Sent ${zoomSent} caption${zoomSent === 1 ? '' : 's'} to Zoom.`;
 		} catch (e) {
 			$('zoom-note').textContent = `The last caption did not reach Zoom: ${e.message}`;
-			console.warn('Zoom caption refused:', e.message, '| link starts', url.slice(0, 40), '| length', url.length);
+			console.warn('Zoom caption refused:', e.message, '| link', (() => { try { const u = new URL(url); return u.origin + u.pathname; } catch { return `not a link (${url.length} characters)`; } })());
 		}
 	});
 }
@@ -790,11 +794,15 @@ async function correctItem(item, carry = false) {
  * The AI captioned the finished sentences and handed back the unfinished end (`body.rest`, as heard). The end waits
  * for the next result from Azure and is joined in front of it; if the speaker pauses, it goes out on its own.
  */
+// The heard text minus the carried end. The AI may reword the end, so when it is not the exact tail, keep it all.
+function heardBefore(heard, rest) {
+	return heard.endsWith(rest) ? heard.slice(0, heard.length - rest.length).trim() : heard;
+}
 function carryRest(item, body) {
 	if (!queue.items.includes(item)) return; // stopped meanwhile
 	const next = queue.items[queue.items.indexOf(item) + 1];
 	const whole = !body.parts?.length;
-	if (!whole) queue.settle(item, { en: body.en, tr: body.tr, asr: item.en.slice(0, item.en.length - body.rest.length).trim(), parts: body.parts });
+	if (!whole) queue.settle(item, { en: body.en, tr: body.tr, asr: heardBefore(item.en, body.rest), parts: body.parts });
 	if (next?.holdTimer) {
 		// The next result is already here and waiting: the end goes in front of it.
 		next.en = `${body.rest} ${next.en}`;

@@ -125,7 +125,7 @@ export function parseCorrection(content, langs, original, { carry = false } = {}
 	// While the speaker keeps going, a last part that stops mid-sentence (the prompt leaves it without closing
 	// punctuation) is not captioned yet: its English is handed back as `rest`, to be joined to the next result.
 	let rest = '';
-	if (carry && !/[.!?…"”'’)\]]$/.test(parts.at(-1).en)) rest = parts.pop().en;
+	if (carry && parts.at(-1).en && !/[.!?…"”'’)\]]$/.test(parts.at(-1).en)) rest = parts.pop().en;
 	const en = parts.map((p) => p.en).join(' ');
 	const tr = {};
 	for (const l of langs) tr[l] = parts.map((p) => p.tr[l]).join(' ');
