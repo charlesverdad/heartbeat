@@ -867,3 +867,9 @@ Decided by Opus 5.5, for Charles's request to "only correct a few" lines:
 - A migration that drops tables the deployed code uses must be applied and deployed back to back; check `orders` for unfinished rows first.
 - chrome-devtools `evaluate_script` filePath must be inside the repo (scratchpad is refused); render SVG frames to canvas → PNG data URLs → ffmpeg for a GIF.
 - NanoGPT's API key only covers subscription models; image models are refused. Canva `generate-image` works for style references.
+
+## bin/tf wrapper gotchas (2026-12-09)
+- `bin/tf -f prod force-unlock -force <id>`: argparse reads `-force` as `-f orce`, so the flag is lost and the unlock silently fails. Run `tofu force-unlock -force <id>` directly (backend already initialised).
+- `bin/tf ... import` does not add `-var-file`: pass `-var-file=prod.tfvars` yourself.
+- An apply interrupted mid-create leaves both a stale state lock and a real Azure resource: unlock, then `import` it instead of re-applying.
+- Live translation: one AI call (fix + translate) beat both two-step variants on the 2026-12-08 prayer night; Azure Translator ignores the church register (Catholic spellings, "bạn" for God).

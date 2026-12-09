@@ -134,4 +134,6 @@ test('only Zoom caption links are relayed, with seq and lang added', () => {
 	assert.equal(zoomCaptionUrl('https://user:pw@wmcc.zoom.us/closedcaption', 1, 'vi-VN'), null);
 	assert.equal(zoomCaptionUrl('https://wmcc.zoom.us/closedcaption', 0, 'vi-VN'), null);
 	assert.equal(new URL(zoomCaptionUrl('https://wmcc.zoom.us/closedcaption', 1, 'bad')).searchParams.get('lang'), 'en-US');
+	assert.ok(zoomCaptionUrl(' "https://us02wmcc.zoom.us/closedcaption/?id=1&signature=x" ', 2, 'vi-VN'));
+	assert.ok(zoomCaptionUrl('https://wmcc.zoom.com/closedcaption?id=1', 2, 'vi-VN'));
 });

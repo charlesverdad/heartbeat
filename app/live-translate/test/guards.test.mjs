@@ -152,3 +152,18 @@ test('long Azure sentences are split at sentence ends only when languages line u
 	assert.equal(splitLong(en, { vi: 'Một câu dài không có dấu chấm' }, 20).length, 1, 'mismatched counts stay whole');
 	assert.equal(splitLong('short one.', { vi: 'ngắn.' }).length, 1);
 });
+
+test('while the speaker keeps going, an unfinished last part is carried to the next result', () => {
+	const heard = 'It gave you an opportunity. To realize what is the.';
+	const two = JSON.stringify({ parts: [{ en: 'It gave you an opportunity.', vi: 'Nó cho bạn một cơ hội.' }, { en: 'To realize what is the', vi: 'Để nhận ra điều gì là' }] });
+	const c = parseCorrection(two, ['vi'], heard, { carry: true });
+	assert.equal(c.rest, 'To realize what is the');
+	assert.equal(c.parts.length, 1);
+	assert.equal(c.tr.vi, 'Nó cho bạn một cơ hội.');
+	const whole = parseCorrection(JSON.stringify({ parts: [{ en: 'To realize what is the', vi: 'x' }] }), ['vi'], 'To realize what is the.', { carry: true });
+	assert.deepEqual(whole.parts, []);
+	assert.equal(whole.rest, 'To realize what is the');
+	// Not carrying (the speaker paused): the unfinished part is captioned as it is.
+	assert.equal(parseCorrection(two, ['vi'], heard).parts.length, 2);
+	assert.equal(parseCorrection(JSON.stringify({ parts: [{ en: 'Done.', vi: 'Xong.' }] }), ['vi'], 'Done.', { carry: true }).rest, undefined);
+});

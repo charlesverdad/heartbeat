@@ -5,14 +5,14 @@ export const LANG_NAMES = { vi: 'Vietnamese', fa: 'Persian (Farsi)', 'zh-Hant': 
 
 // Heartbeat's translation rules, shared with the offline subtitle pipelines (youtube/zh_subs/TRANSLATION_BRIEF*.md,
 // ASR_RESOLVER_BRIEF.md and the glossaries). Keep them in step.
-const CHURCH_RULES = [
+export const CHURCH_RULES = [
 	'Heartbeat\'s rules for every language:',
 	'- "Pastor" is a title only Pastor Josh holds. Anyone else who leads is a shepherd (a lay leader): never call them pastor in any language, and never promote anyone.',
 	'- The glossary is binding: use its renderings for Bible books, Bible names, theology and church words, the same every week.',
 	'- Quoted or closely paraphrased Scripture uses the wording of that language\'s Bible (named below), not a fresh translation. If unsure of the exact wording, give a faithful plain rendering; never invent scripture-sounding text, references or theology.',
 	'- In the translation, drop verbal filler ("um", "you know") and stumbles; keep deliberate repetition, and keep rhetorical questions as questions. Warm, spoken register: a pastor talking to his congregation.',
 ].join('\n');
-const LANG_RULES = {
+export const LANG_RULES = {
 	vi: [
 		'Vietnamese, for a Vietnamese Protestant congregation:',
 		'- God, Jesus and the Holy Spirit: "Đức Chúa Trời", "Chúa Giê-xu", "Đức Thánh Linh"; the pronoun is "Ngài". "Ngài" is ONLY ever for God: a person is "cô"/"chị"/"bà"/"em" (a woman) or "anh"/"ông"/"em" (a man), by context.',
@@ -67,7 +67,7 @@ export function glossaryText(lang, g) {
 		.join('\n');
 }
 
-export function buildMessages({ en, prev = [], targets = ['vi'], passage = '', names = [], notes = '', glossary = {} }) {
+export function buildMessages({ en, prev = [], targets = ['vi'], passage = '', names = [], notes = '', glossary = {}, carry = false }) {
 	const langs = targets.filter((t) => LANG_NAMES[t]);
 	const system = [
 		'You produce live captions for Heartbeat Church, Sydney. Speech recognition gives you English from a live room: a preacher or someone praying, often speaking English as a second language, sometimes over music or other voices. It mishears words, especially names.',
@@ -98,7 +98,7 @@ export function buildMessages({ en, prev = [], targets = ['vi'], passage = '', n
  * Parse the model's JSON into { en, tr, parts: [{ en, tr }] }. Returns null if it is unusable
  * (the caller keeps Azure's version).
  */
-export function parseCorrection(content, langs, original) {
+export function parseCorrection(content, langs, original, { carry = false } = {}) {
 	let o;
 	try {
 		o = JSON.parse(content);
@@ -119,12 +119,17 @@ export function parseCorrection(content, langs, original) {
 		if (Object.keys(tr).length !== langs.length) return null;
 		parts.push({ en: p.en.trim(), tr });
 	}
-	const en = parts.map((p) => p.en).join(' ');
+	const all = parts.map((p) => p.en).join(' ');
 	// A correction is a light edit: reject answers that wander far from what was said.
-	if (en.length > original.length * 1.6 + 40 || en.length < original.length * 0.4) return null;
+	if (all.length > original.length * 1.6 + 40 || all.length < original.length * 0.4) return null;
+	// While the speaker keeps going, a last part that stops mid-sentence (the prompt leaves it without closing
+	// punctuation) is not captioned yet: its English is handed back as `rest`, to be joined to the next result.
+	let rest = '';
+	if (carry && parts.at(-1).en && !/[.!?…"”'’)\]]$/.test(parts.at(-1).en)) rest = parts.pop().en;
+	const en = parts.map((p) => p.en).join(' ');
 	const tr = {};
 	for (const l of langs) tr[l] = parts.map((p) => p.tr[l]).join(' ');
-	return { en, tr, parts };
+	return rest ? { en, tr, parts, rest } : { en, tr, parts };
 }
 
 export async function correctSentence(env, input, { fetchImpl = fetch, timeoutMs = 8000 } = {}) {
@@ -141,5 +146,5 @@ export async function correctSentence(env, input, { fetchImpl = fetch, timeoutMs
 	});
 	if (!res.ok) throw new Error(`Azure OpenAI ${res.status}`);
 	const j = await res.json();
-	return { result: parseCorrection(j.choices?.[0]?.message?.content || '', langs, input.en), promptTokens: j.usage?.prompt_tokens || 0, completionTokens: j.usage?.completion_tokens || 0 };
+	return { result: parseCorrection(j.choices?.[0]?.message?.content || '', langs, input.en, { carry: !!input.carry }), promptTokens: j.usage?.prompt_tokens || 0, completionTokens: j.usage?.completion_tokens || 0 };
 }

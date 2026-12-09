@@ -59,7 +59,8 @@ async function call(model, messages) {
 	}
 }
 
-const results = {};
+const prevFile = join(dir, `${date}-bench.json`);
+const results = existsSync(prevFile) ? JSON.parse(readFileSync(prevFile, 'utf8')).results || {} : {};
 for (const v of VARIANTS.filter((v) => !only.length || only.includes(v.name))) {
 	const out = [];
 	// Variants can merge fragments into the next line first (what the console would show), so each works on its own units.
@@ -73,11 +74,16 @@ for (const v of VARIANTS.filter((v) => !only.length || only.includes(v.name))) {
 			done.push(u.heard);
 			continue;
 		}
-		const { messages, langs } = (v.build || buildMessages)(ctx);
 		try {
-			const { content, ms } = await call(v.model, messages);
-			const parsed = (v.parse || parseCorrection)(content, langs, u.heard);
-			out.push({ heard: u.heard, ms, en: parsed?.en ?? null, vi: parsed?.tr?.vi ?? null, drop: parsed?.drop || false, raw: parsed ? undefined : content.slice(0, 300) });
+			let parsed, ms;
+			if (v.run) ({ parsed, ms } = await v.run(ctx, (messages) => call(v.model, messages)));
+			else {
+				const { messages, langs } = (v.build || buildMessages)(ctx);
+				const r = await call(v.model, messages);
+				ms = r.ms;
+				parsed = (v.parse || parseCorrection)(r.content, langs, u.heard);
+			}
+			out.push({ heard: u.heard, ms, en: parsed?.en ?? null, vi: parsed?.tr?.vi ?? null, drop: parsed?.drop || false, parts: parsed?.parts?.map((p) => p.en) });
 			done.push(parsed?.en || u.heard);
 		} catch (e) {
 			out.push({ heard: u.heard, error: String(e.message || e) });

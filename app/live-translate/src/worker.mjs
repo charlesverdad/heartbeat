@@ -24,7 +24,7 @@
 import { verifyAccess } from './access.mjs';
 import { budgetStub } from './budget.mjs';
 import { correctSentence, PREV_COUNT, worthCorrecting } from './correct.mjs';
-import { isRoom, LANGS, MAX_TEXT, parseRooms, zoomCaptionUrl } from './protocol.mjs';
+import { checkZoomLink, isRoom, LANGS, MAX_TEXT, parseRooms, zoomCaptionUrl } from './protocol.mjs';
 import vocab from './vocab.json';
 import glossary from './glossary.json';
 
@@ -125,6 +125,11 @@ export default {
 			if (!isRoom(parts[1], rooms)) return new Response('Not found', { status: 404 });
 			return asset(env, request, parts[0] === 'c' ? '/view.html' : '/overlay.html', { frameable: parts[0] === 'o' });
 		}
+		// Camera with captions: a webcam picture with the room's captions on top, to share as a window in Zoom.
+		if (parts[0] === 'cam' && parts.length === 2) {
+			if (!isRoom(parts[1], rooms)) return new Response('Not found', { status: 404 });
+			return asset(env, request, '/cam.html');
+		}
 		// A FreeShow overlay file for the room: Import → FreeShow Overlay File. Same options as /o/<room>.
 		if (parts[0] === 'freeshow' && parts.length === 2 && parts[1].endsWith('.fsoverlay')) {
 			const room = parts[1].slice(0, -'.fsoverlay'.length);
@@ -195,6 +200,7 @@ export default {
 					targets: Array.isArray(body.targets) ? [...new Set(body.targets.filter((t) => LANGS.includes(t)))].slice(0, 2) : ['vi'],
 					passage: str(body.passage, 120),
 					notes: str(body.notes, 500),
+					carry: body.carry === true,
 					// The operator's names for tonight first: the prompt keeps the first 120.
 					names: [...new Set([...(Array.isArray(body.names) ? body.names.filter((n) => typeof n === 'string').map((n) => n.trim().slice(0, 60)).filter(Boolean).slice(0, 60) : []), ...vocab.phrases])],
 					glossary,
@@ -203,7 +209,7 @@ export default {
 					const { result, promptTokens, completionTokens } = await correctSentence(env, input);
 					await budgetStub(env).llmDone({ session, promptTokens, completionTokens, failed: !result });
 					const model = env.AZURE_OPENAI_DEPLOYMENT || 'gpt-5.4-mini';
-					await log(result ? { en: result.en, tr: result.tr, parts: result.parts, prev: input.prev, outcome: result.drop ? 'dropped' : 'corrected', model } : { prev: input.prev, outcome: 'unusable answer', model });
+					await log(result ? { en: result.en, tr: result.tr, parts: result.parts, prev: input.prev, outcome: result.drop ? 'dropped' : result.rest ? (result.parts.length ? 'corrected, end carried' : 'carried') : 'corrected', model } : { prev: input.prev, outcome: 'unusable answer', model });
 					return json(result ? { ...result, model } : { skipped: 'unusable answer' });
 				} catch (e) {
 					await budgetStub(env).llmDone({ session, failed: true });
@@ -216,8 +222,9 @@ export default {
 				const b = await request.json().catch(() => null);
 				const target = zoomCaptionUrl(b?.url, b?.seq, b?.lang);
 				const text = typeof b?.text === 'string' ? b.text.trim().slice(0, 1000) : '';
-				if (!target || !text) return json({ error: 'not a Zoom caption link' }, 400);
-				const res = await fetch(target, { method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: text, signal: AbortSignal.timeout(8000) }).catch((e) => ({ ok: false, status: 0, text: async () => String(e.message || e) }));
+				if (!text) return json({ error: 'no caption text' }, 400);
+				if (!target) return json({ error: `link refused: ${checkZoomLink(b?.url, b?.seq).problem}` }, 400);
+				const res = await fetch(target, { method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: text, redirect: 'manual', signal: AbortSignal.timeout(8000) }).catch((e) => ({ ok: false, status: 0, text: async () => String(e.message || e) }));
 				if (!res.ok) return json({ error: `Zoom ${res.status}: ${(await res.text()).slice(0, 120)}` }, 502);
 				return json({ ok: true });
 			}
