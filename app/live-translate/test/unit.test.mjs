@@ -137,3 +137,16 @@ test('only Zoom caption links are relayed, with seq and lang added', () => {
 	assert.ok(zoomCaptionUrl(' "https://us02wmcc.zoom.us/closedcaption/?id=1&signature=x" ', 2, 'vi-VN'));
 	assert.ok(zoomCaptionUrl('https://wmcc.zoom.com/closedcaption?id=1', 2, 'vi-VN'));
 });
+
+test('language on demand: offer, viewer language messages and per-language counts', async () => {
+	const { parsePublisherMessage: pub, parseViewerMessage, countLangs, viewerLang } = await import('../src/protocol.mjs');
+	assert.deepEqual(pub(JSON.stringify({ t: 'offer', langs: ['fa', 'vi', 'xx', 'en'] })), { t: 'offer', langs: ['vi', 'fa'] });
+	assert.deepEqual(pub(JSON.stringify({ t: 'offer', langs: 'vi' })), { t: 'offer', langs: [] });
+	assert.deepEqual(parseViewerMessage(JSON.stringify({ t: 'lang', lang: 'fa' })), { t: 'lang', lang: 'fa' });
+	assert.equal(parseViewerMessage(JSON.stringify({ t: 'lang', lang: 'xx' })), null);
+	assert.equal(parseViewerMessage(JSON.stringify({ t: 'final', en: 'x' })), null);
+	assert.equal(parseViewerMessage('x'.repeat(300)), null);
+	assert.equal(viewerLang('zh-Hant'), 'zh-Hant');
+	assert.equal(viewerLang('<b>'), '');
+	assert.deepEqual(countLangs(['vi', 'vi', 'fa', '', 'en']), { vi: 2, fa: 1, en: 1 });
+});

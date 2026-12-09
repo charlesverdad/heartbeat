@@ -4,7 +4,7 @@
 // https://developers.cloudflare.com/durable-objects/best-practices/websockets/
 
 import { DurableObject } from 'cloudflare:workers';
-import { parsePublisherMessage } from './protocol.mjs';
+import { countLangs, parsePublisherMessage, parseViewerMessage, viewerLang } from './protocol.mjs';
 
 const KEEP_CUES = 300; // history kept per channel (about an hour of sermon)
 const SNAPSHOT_CUES = 40; // sent to a viewer when it (re)connects
@@ -31,7 +31,7 @@ export class ChannelRoom extends DurableObject {
 
 	status() {
 		const s = this.getMeta('status', { live: false, hidden: false });
-		return { t: 'status', live: s.live, hidden: s.hidden, pub: this.ctx.getWebSockets('pub').length > 0 };
+		return { t: 'status', live: s.live, hidden: s.hidden, pub: this.ctx.getWebSockets('pub').length > 0, offer: this.getMeta('offer', null) };
 	}
 
 	snapshot() {
@@ -52,9 +52,18 @@ export class ChannelRoom extends DurableObject {
 		return this.ctx.getWebSockets('sub').filter((s) => s !== except && !this.ctx.getTags(s).includes('preview')).length;
 	}
 
-	/** Tell the operator how many are watching: with nobody watching it pauses Azure. */
+	/** Languages the viewers (not the operator's preview) are showing, one entry each. */
+	viewerLangs(except) {
+		return this.ctx
+			.getWebSockets('sub')
+			.filter((s) => s !== except && !this.ctx.getTags(s).includes('preview'))
+			.map((s) => s.deserializeAttachment()?.lang || '');
+	}
+
+	/** Tell the operator how many are watching, and in which languages: with nobody watching it pauses Azure, and it
+	 * translates only the languages someone is reading. */
 	tellViewers(except) {
-		const data = JSON.stringify({ t: 'viewers', n: this.viewers(except) });
+		const data = JSON.stringify({ t: 'viewers', n: this.viewers(except), langs: countLangs(this.viewerLangs(except)) });
 		for (const ws of this.ctx.getWebSockets('pub')) {
 			try {
 				ws.send(data);
@@ -88,6 +97,7 @@ export class ChannelRoom extends DurableObject {
 		}
 		const preview = role === 'sub' && params.get('preview') === '1';
 		this.ctx.acceptWebSocket(server, preview ? [role, 'preview'] : [role]);
+		if (role === 'sub') server.serializeAttachment({ lang: viewerLang(params.get('lang')) });
 		if (role === 'sub') {
 			server.send(JSON.stringify(this.snapshot()));
 			if (!preview) this.tellViewers();
@@ -99,7 +109,15 @@ export class ChannelRoom extends DurableObject {
 	}
 
 	async webSocketMessage(ws, raw) {
-		if (!this.ctx.getTags(ws).includes('pub')) return; // viewers only listen
+		if (!this.ctx.getTags(ws).includes('pub')) {
+			// A viewer only says which language it is showing now.
+			const m = parseViewerMessage(typeof raw === 'string' ? raw : '');
+			if (m) {
+				ws.serializeAttachment({ lang: m.lang });
+				if (!this.ctx.getTags(ws).includes('preview')) this.tellViewers();
+			}
+			return;
+		}
 		const msg = parsePublisherMessage(typeof raw === 'string' ? raw : new TextDecoder().decode(raw));
 		if (!msg) return;
 		const status = this.getMeta('status', { live: false, hidden: false });
@@ -107,6 +125,11 @@ export class ChannelRoom extends DurableObject {
 		if (msg.t === 'status') {
 			this.setMeta('status', { live: msg.live, hidden: msg.hidden });
 			if (msg.hidden || !msg.live) this.setMeta('interim', null);
+			this.broadcast(this.status());
+			return;
+		}
+		if (msg.t === 'offer') {
+			this.setMeta('offer', msg.langs);
 			this.broadcast(this.status());
 			return;
 		}

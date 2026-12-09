@@ -47,7 +47,7 @@ export function channelFromPath(pathname) {
  * Connect to a channel. handlers: onSnapshot, onInterim, onFinal, onStatus, onClear, onConn(state).
  * Returns { close() }.
  */
-export function subscribe(channel, handlers, { preview = false } = {}) {
+export function subscribe(channel, handlers, { preview = false, lang = '' } = {}) {
 	let ws = null;
 	let backoff = 500;
 	let closed = false;
@@ -56,7 +56,10 @@ export function subscribe(channel, handlers, { preview = false } = {}) {
 
 	const open = () => {
 		const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-		ws = new WebSocket(`${proto}://${location.host}/ws/sub/${channel}${preview ? '?preview=1' : ''}`);
+		const q = new URLSearchParams();
+		if (preview) q.set('preview', '1');
+		if (lang) q.set('lang', lang); // counted, so the operator translates only languages someone is reading
+		ws = new WebSocket(`${proto}://${location.host}/ws/sub/${channel}${q.size ? `?${q}` : ''}`);
 		handlers.onConn?.('connecting');
 		const alive = () => {
 			clearTimeout(watchdog);
@@ -120,6 +123,11 @@ export function subscribe(channel, handlers, { preview = false } = {}) {
 		close() {
 			closed = true;
 			ws?.close();
+		},
+		/** Switch language: the room counts this viewer under the new one. */
+		setLang(l) {
+			lang = l;
+			if (ws?.readyState === 1) ws.send(JSON.stringify({ t: 'lang', lang: l }));
 		},
 	};
 }

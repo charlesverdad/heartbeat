@@ -73,9 +73,35 @@ export function parsePublisherMessage(raw) {
 			return { t: 'status', live: m.live === true, hidden: m.hidden === true };
 		case 'clear':
 			return { t: 'clear' };
+		case 'offer':
+			// The languages the operator offers; viewers choose among them, and only languages someone watches are translated.
+			return { t: 'offer', langs: Array.isArray(m.langs) ? LANGS.filter((l) => m.langs.includes(l) && l !== 'en') : [] };
 		default:
 			return null;
 	}
+}
+
+/** A language a viewer can ask for (English is the source and always there), or '' if it is not one. */
+export function viewerLang(lang) {
+	return LANGS.includes(lang) ? lang : '';
+}
+
+/** The only message a viewer sends: the language it is showing. */
+export function parseViewerMessage(raw) {
+	if (typeof raw !== 'string' || raw.length > 200) return null;
+	try {
+		const m = JSON.parse(raw);
+		return m?.t === 'lang' && viewerLang(m.lang) ? { t: 'lang', lang: m.lang } : null;
+	} catch {
+		return null;
+	}
+}
+
+/** Viewers per language, from the languages they report. */
+export function countLangs(langs) {
+	const out = {};
+	for (const l of langs) if (l) out[l] = (out[l] || 0) + 1;
+	return out;
 }
 
 /**
