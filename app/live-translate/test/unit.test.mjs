@@ -28,6 +28,15 @@ test('publisher messages are validated and normalised', () => {
 	assert.deepEqual(parsePublisherMessage('{"t":"clear"}'), { t: 'clear' });
 });
 
+test('two-way: a line spoken in another language keeps its src; English or junk does not', () => {
+	const m = (src) => parsePublisherMessage(JSON.stringify({ t: 'final', seg: '3.1', en: 'Thank you.', tr: { vi: 'Cảm ơn anh.' }, src }));
+	assert.equal(m('vi').src, 'vi');
+	assert.equal(m('en').src, undefined);
+	assert.equal(m('xx').src, undefined);
+	assert.equal(m(5).src, undefined);
+	assert.equal(parsePublisherMessage(JSON.stringify({ t: 'interim', seg: '3.2', en: 'Yes', tr: {}, src: 'fa' })).src, 'fa');
+});
+
 test('bad publisher messages are dropped', () => {
 	for (const raw of ['nope', '{}', '{"t":"final"}', '{"t":"final","seg":"bad seg!","en":"x"}', '{"t":"evil"}', 'x'.repeat(30000), null, '[1]']) {
 		assert.equal(parsePublisherMessage(raw), null, String(raw).slice(0, 30));

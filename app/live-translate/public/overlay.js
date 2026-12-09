@@ -20,6 +20,11 @@ const lang = p.get('lang') || 'vi';
 const lines = Math.max(1, Math.min(6, +p.get('lines') || 2));
 const showInterim = p.get('interim') !== '0';
 const showEn = p.get('en') === '1';
+// Two-way Zoom (the camera page's two boxes): show only what the other side said, i.e. skip lines spoken in this
+// box's own language. A line without `src` was spoken in English.
+const others = p.get('others') === '1';
+const mine = (m) => others && (m?.src || 'en') === lang;
+const said = (m) => (mine(m) ? '' : textFor(m, lang));
 const pop = p.get('pop') !== '0' && !matchMedia('(prefers-reduced-motion: reduce)').matches;
 const holdMs = Math.max(0, +(p.get('hold') ?? 12)) * 1000;
 const color = /^[0-9a-f]{6}$/i.test(p.get('color') || '') ? `#${p.get('color')}` : '#ffffff';
@@ -146,8 +151,8 @@ if (p.get('demo') === '1') {
 	subscribe(channel, {
 		onSnapshot: (m) => {
 			flow.reset();
-			for (const c of m.cues.slice(-3)) flow.addFinal(textFor(c, lang));
-			if (showInterim && m.interim) flow.setInterim(textFor(m.interim, lang));
+			for (const c of m.cues.filter((c) => !mine(c)).slice(-3)) flow.addFinal(textFor(c, lang));
+			if (showInterim && m.interim) flow.setInterim(said(m.interim));
 			english = (m.interim || m.cues[m.cues.length - 1])?.en || '';
 			hidden = m.status.hidden;
 			shown = flow.lines(lines); // no animation for what was already there
@@ -155,11 +160,12 @@ if (p.get('demo') === '1') {
 		},
 		onInterim: (m) => {
 			if (!showInterim) return;
-			flow.setInterim(textFor(m, lang));
+			flow.setInterim(said(m));
 			english = m.en;
 			render();
 		},
 		onFinal: (m) => {
+			if (mine(m)) return flow.clearInterim(), render();
 			flow.addFinal(textFor(m, lang));
 			english = m.en;
 			render();

@@ -3,7 +3,7 @@
 //
 // publisher → room
 //   { t: 'interim', seg, en, tr: { vi: '...' } }
-//   { t: 'final',   seg, en, tr: { vi: '...' }, lagMs? }
+//   { t: 'final',   seg, en, tr: { vi: '...' }, lagMs?, src? }   src: language spoken, if not English (two-way)
 //   { t: 'status',  live: bool, hidden: bool }
 //   { t: 'clear' }
 // room → viewer
@@ -66,6 +66,8 @@ export function parsePublisherMessage(raw) {
 			const en = cleanText(m.en);
 			if (!seg || en === null) return null;
 			const msg = { t: m.t, seg, en, tr: cleanTr(m.tr) };
+			// Two-way Zoom: the language spoken, when it was not English (en then holds the English translation).
+			if (typeof m.src === 'string' && m.src !== 'en' && LANGS.includes(m.src)) msg.src = m.src;
 			if (m.t === 'final' && Number.isFinite(m.lagMs)) msg.lagMs = Math.max(0, Math.min(600000, Math.round(m.lagMs)));
 			return msg;
 		}
