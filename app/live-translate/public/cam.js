@@ -5,9 +5,62 @@
 const $ = (id) => document.getElementById(id);
 const body = document.body;
 const room = location.pathname.split('/').filter(Boolean)[1];
+// Caption settings live in the link, as on the Heartbeat screens: change them in the card, then Copy link.
+const DEFAULTS = { lang: 'vi', lang2: '', lines: '2', size: '46', bg: '1', en: '0', hold: '10' };
 const q = new URLSearchParams(location.search);
-for (const [k, v] of Object.entries({ lines: '2', size: '46', bg: '1', hold: '10' })) if (!q.has(k)) q.set(k, v);
-$('captions').src = `/o/${encodeURIComponent(room)}?${q}`;
+for (const [k, v] of Object.entries(DEFAULTS)) if (!q.has(k)) q.set(k, v);
+// A hand-edited link can't put values the controls can't show.
+const LANGS = ['vi', 'fa', 'zh-Hant', 'en'];
+if (!LANGS.includes(q.get('lang'))) q.set('lang', DEFAULTS.lang);
+if (!LANGS.includes(q.get('lang2')) || q.get('lang2') === q.get('lang')) q.set('lang2', '');
+for (const [k, lo, hi] of [['lines', 1, 6], ['size', 12, 200]]) {
+	const n = Math.round(+q.get(k));
+	q.set(k, Number.isFinite(n) && n >= lo && n <= hi ? String(n) : DEFAULTS[k]);
+}
+let ready = false; // place() needs the saved settings, read further down
+// Up to two languages, each in its own caption frame, the second underneath; the English line (if wanted) goes
+// under the last one only.
+function captions() {
+	const src = (lang, en) => {
+		const o = new URLSearchParams(q);
+		o.delete('lang2');
+		o.set('lang', lang);
+		o.set('en', en);
+		return `/o/${encodeURIComponent(room)}?${o}`;
+	};
+	const two = !!q.get('lang2');
+	$('captions').src = src(q.get('lang'), two ? '0' : q.get('en'));
+	$('captions2').hidden = !two;
+	if (two) $('captions2').src = src(q.get('lang2'), q.get('en'));
+	else $('captions2').removeAttribute('src');
+	if (ready) place();
+	// The address bar keeps only what differs from the defaults, so a copied link stays short.
+	const link = new URLSearchParams([...q].filter(([k, v]) => DEFAULTS[k] !== v));
+	history.replaceState(null, '', `${location.pathname}${link.size ? `?${link}` : ''}`);
+}
+captions();
+const fields = { 'c-lang': 'lang', 'c-lang2': 'lang2', 'c-lines': 'lines', 'c-size': 'size' };
+for (const [id, k] of Object.entries(fields)) {
+	$(id).value = q.get(k);
+	$(id).onchange = (e) => {
+		if (k !== 'lang2' && (!e.target.checkValidity() || !e.target.value)) return (e.target.value = q.get(k));
+		q.set(k, e.target.value);
+		if (q.get('lang2') === q.get('lang')) $('c-lang2').value = q.set('lang2', '') ?? '';
+		captions();
+	};
+}
+for (const [id, k] of Object.entries({ 'c-bg': 'bg', 'c-en': 'en' })) {
+	$(id).checked = q.get(k) === '1';
+	$(id).onchange = (e) => {
+		q.set(k, e.target.checked ? '1' : '0');
+		captions();
+	};
+}
+$('copy').onclick = async () => {
+	await navigator.clipboard.writeText(location.href).catch(() => {});
+	$('copy').textContent = 'Copied';
+	setTimeout(() => ($('copy').textContent = 'Copy link'), 1500);
+};
 
 const saved = JSON.parse(localStorage.getItem('lt.cam') || '{}');
 const save = () => localStorage.setItem('lt.cam', JSON.stringify(saved));
@@ -160,14 +213,31 @@ function place() {
 	body.style.setProperty('--x', `${x * 100}vw`);
 	body.style.setProperty('--y', `${y * 100}vh`);
 	body.style.setProperty('--w', `${w * 100}vw`);
-	// While the camera sits in the caption band, the captions stop short of it instead of running over it.
 	const r = cam.getBoundingClientRect();
-	const inBand = body.classList.contains('slides') && !body.classList.contains('nocam') && r.bottom > innerHeight * 0.78;
-	const onRight = r.left + r.width / 2 > innerWidth / 2;
-	const left = inBand && !onRight ? r.right + 8 : 0;
-	const right = inBand && onRight ? r.left - 8 : innerWidth;
-	Object.assign($('captions').style, { left: `${left}px`, width: `${right - left}px` });
-	if (inBand || body.classList.contains('slides')) Object.assign($('grip').style, { left: `${r.right - 24}px`, top: `${r.bottom - 24}px` });
+	if (body.classList.contains('slides')) Object.assign($('grip').style, { left: `${r.right - 24}px`, top: `${r.bottom - 24}px` });
+	// The caption box: each frame is as tall as its lines (the overlay keeps its text at the bottom of its frame).
+	const size = +q.get('size');
+	const two = !!q.get('lang2');
+	const frameH = (en) => Math.ceil(size * (+q.get('lines') * 1.25 + (en ? 0.86 : 0) + 1.5));
+	$('captions').style.height = `${frameH(!two && q.get('en') === '1')}px`;
+	$('captions2').style.height = `${frameH(q.get('en') === '1')}px`;
+	const boxH = $('capbox').offsetHeight;
+	let c = saved.cap;
+	if (!c) {
+		// Not moved yet: along the bottom; beside the small camera when it sits down there with slides.
+		const inBand = body.classList.contains('slides') && !body.classList.contains('nocam') && r.bottom > innerHeight * 0.78;
+		const onRight = r.left + r.width / 2 > innerWidth / 2;
+		const left = inBand && !onRight ? r.right + 8 : 0;
+		const right = inBand && onRight ? r.left - 8 : innerWidth;
+		c = { x: left / innerWidth, w: (right - left) / innerWidth, y: 1 };
+	}
+	const cw = Math.min(Math.max(c.w, 0.2), 1);
+	const cx = Math.min(Math.max(c.x, 0), 1 - cw);
+	const cy = Math.min(Math.max(c.y, 0), Math.max(0, (innerHeight - boxH) / innerHeight));
+	if (saved.cap) Object.assign(saved.cap, { x: cx, y: cy, w: cw });
+	body.style.setProperty('--cx', `${cx * innerWidth}px`);
+	body.style.setProperty('--cy', `${cy * innerHeight}px`);
+	body.style.setProperty('--cw', `${cw * innerWidth}px`);
 }
 function drag(e, resize) {
 	if (!body.classList.contains('slides')) return;
@@ -194,6 +264,38 @@ function drag(e, resize) {
 	addEventListener('pointerup', up);
 }
 cam.addEventListener('pointerdown', (e) => drag(e, false));
+// The caption box: drag to move, drag its corner to change the width. Remembered on this computer.
+function capDrag(e, resize) {
+	e.preventDefault();
+	e.stopPropagation();
+	const r = $('capbox').getBoundingClientRect();
+	const start = { x: e.clientX, y: e.clientY };
+	body.classList.add('dragging');
+	const move = (ev) => {
+		const dx = ev.clientX - start.x;
+		const dy = ev.clientY - start.y;
+		saved.cap = resize
+			? { x: r.left / innerWidth, y: r.top / innerHeight, w: (r.width + dx) / innerWidth }
+			: { x: (r.left + dx) / innerWidth, y: (r.top + dy) / innerHeight, w: r.width / innerWidth };
+		place();
+	};
+	const up = () => {
+		removeEventListener('pointermove', move);
+		removeEventListener('pointerup', up);
+		body.classList.remove('dragging');
+		save();
+		focusDeck();
+	};
+	addEventListener('pointermove', move);
+	addEventListener('pointerup', up);
+}
+$('caphit').addEventListener('pointerdown', (e) => capDrag(e, false));
+$('capgrip').addEventListener('pointerdown', (e) => capDrag(e, true));
+$('cap-reset').onclick = () => {
+	delete saved.cap;
+	save();
+	place();
+};
 $('grip').addEventListener('pointerdown', (e) => drag(e, true));
 addEventListener('resize', place);
 
@@ -212,7 +314,7 @@ addEventListener('keydown', (e) => {
 	if (e.metaKey || e.ctrlKey || e.altKey) return;
 	const k = e.key.toLowerCase();
 	const t = e.target instanceof Element ? e.target : body;
-	if (t.matches('input[type=text], select') && k !== 'escape') return;
+	if (t.matches('input:not([type=checkbox]), select') && k !== 'escape') return;
 	if (k === 'h') panel($('panel').classList.contains('hide'));
 	else if (k === 'escape') panel(false);
 	else if (k === 'f') full();
@@ -227,5 +329,6 @@ const wake = () => {
 };
 for (const ev of ['mousemove', 'pointerdown', 'keydown', 'touchstart']) addEventListener(ev, wake);
 wake();
+ready = true;
 place();
 open(saved.camera);

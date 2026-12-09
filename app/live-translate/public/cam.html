@@ -16,7 +16,14 @@
 		#video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
 		#video.mirror { transform: scaleX(-1); }
 		.slide { position: fixed; left: 0; top: 0; width: 100%; height: 78vh; border: 0; object-fit: contain; background: #000; display: none; }
-		#captions { position: fixed; left: 0; top: 0; width: 100%; height: 100%; border: 0; background: transparent; pointer-events: none; z-index: 2; }
+		/* The caption box: one or two caption frames stacked; drag it anywhere, drag its corner to change its width. */
+		#capbox { position: fixed; left: var(--cx, 0px); top: var(--cy, 70vh); width: var(--cw, 100vw); z-index: 2; touch-action: none; }
+		#capbox iframe { display: block; width: 100%; border: 0; background: transparent; pointer-events: none; }
+		#caphit { position: absolute; inset: 0; cursor: move; border: 2px dashed rgba(255, 255, 255, 0.45); border-radius: 10px; }
+		#capgrip { position: absolute; right: -2px; bottom: -2px; width: 22px; height: 22px; cursor: ew-resize;
+			border-right: 3px solid rgba(255, 255, 255, 0.85); border-bottom: 3px solid rgba(255, 255, 255, 0.85); border-radius: 0 0 6px 0; }
+		body.idle #caphit { border-color: transparent; }
+		body.idle #capgrip { display: none; }
 		#msg { position: fixed; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; opacity: 0.85; pointer-events: none; z-index: 2; }
 
 		/* Slides mode: the slides (a Google Slides deck or a shared window) sit above a band for the captions, and the
@@ -45,6 +52,7 @@
 		#panel select, #panel input[type='text'], #panel button, #open { font: inherit; color: #fff; background: transparent; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
 		#panel select { background: #222; max-width: 100%; }
 		#panel input[type='text'] { flex: 1 1 14em; min-width: 0; }
+		#panel input[type='number'] { font: inherit; color: #fff; background: transparent; border: 1px solid var(--line); border-radius: 8px; padding: 5px 6px; width: 4em; }
 		#panel button, #open { font-weight: 700; cursor: pointer; }
 		#panel button:focus-visible, #panel input:focus-visible, #panel select:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 		#panel .foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 14px; border-top: 1px solid var(--line); }
@@ -60,7 +68,12 @@
 	<iframe id="deck" class="slide" title="Slides" allow="fullscreen"></iframe>
 	<video id="video" autoplay playsinline muted></video>
 	<div id="grip" title="Drag to resize"></div>
-	<iframe id="captions" title="Live captions" allowtransparency="true"></iframe>
+	<div id="capbox">
+		<iframe id="captions" title="Live captions" allowtransparency="true"></iframe>
+		<iframe id="captions2" title="Live captions, second language" allowtransparency="true" hidden></iframe>
+		<div id="caphit" title="Drag to move the captions"></div>
+		<div id="capgrip" title="Drag to change the width"></div>
+	</div>
 	<div id="msg">Allow the camera to start.</div>
 
 	<button id="open" hidden>Settings</button>
@@ -73,6 +86,15 @@
 				<label class="check"><input id="mirror" type="checkbox" /> Mirror</label>
 				<label class="check" id="camwrap" hidden><input id="corner" type="checkbox" /> Show with slides</label>
 			</div>
+			<span class="k">Captions</span>
+			<div class="v">
+				<select id="c-lang" title="Language"><option value="vi">Tiếng Việt</option><option value="fa">فارسی</option><option value="zh-Hant">繁體中文</option><option value="en">English</option></select>
+				<select id="c-lang2" title="A second language underneath"><option value="">+ second language</option><option value="vi">Tiếng Việt</option><option value="fa">فارسی</option><option value="zh-Hant">繁體中文</option><option value="en">English</option></select>
+				<label class="check">Lines <input id="c-lines" type="number" min="1" max="6" /></label>
+				<label class="check">Size <input id="c-size" type="number" min="12" max="200" step="2" /></label>
+				<label class="check"><input id="c-bg" type="checkbox" /> Box</label>
+				<label class="check"><input id="c-en" type="checkbox" /> English too</label>
+			</div>
 			<span class="k">Slides</span>
 			<div class="v">
 				<input id="deckurl" type="text" placeholder="Google Slides link" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" />
@@ -82,9 +104,10 @@
 			</div>
 		</div>
 		<p class="note" id="deck-note" hidden>Google's own player runs the deck, animations included: click the slide to go on, or use the arrow keys or a clicker (the slide needs to have been clicked once). While the slide has the keys, click outside it to use H or F.</p>
-		<p class="note">In Zoom: <b>Share Screen</b> → this window, and tick <b>Optimize for video clip</b>. A Google Slides deck must be shared as “anyone with the link”. For PowerPoint or Keynote, play the slideshow in a window (or on a second screen) and pick it with <b>Share a window</b>. Drag the camera to move it, and its corner to resize it.</p>
+		<p class="note">In Zoom: <b>Share Screen</b> → this window, and tick <b>Optimize for video clip</b>. A Google Slides deck must be shared as “anyone with the link”. For PowerPoint or Keynote, play the slideshow in a window (or on a second screen) and pick it with <b>Share a window</b>. Drag the camera or the caption box to move them, and their corners to resize them. <button id="cap-reset" type="button">Reset caption position</button></p>
 		<div class="foot">
 			<button id="full" title="F">Full screen</button>
+			<button id="copy" title="The link keeps these caption settings: bookmark it or send it">Copy link</button>
 			<span class="grow"></span>
 			<span class="note"><kbd>H</kbd> hide / show · <kbd>F</kbd> full screen</span>
 		</div>
