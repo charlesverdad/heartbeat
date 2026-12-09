@@ -265,6 +265,7 @@ function renderLinks() {
 	// The same options, as a FreeShow overlay file (Import → More options → Overlay).
 	const q = new URL(overlayUrl()).search;
 	$('fs-file').href = `/freeshow/${settings.room}.fsoverlay${q}`;
+	$('cam-link').href = `/cam/${settings.room}${q}`;
 	const qr = qrcode(0, 'M');
 	qr.addData(phone);
 	qr.make();

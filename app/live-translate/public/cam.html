@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8" />
+	<meta name="viewport" content="width=device-width, initial-scale=1" />
+	<title>Camera with captions</title>
+	<link rel="icon" href="/brand/favicon.svg" type="image/svg+xml" />
+	<style>
+		html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font: 15px system-ui, sans-serif; color: #fff; }
+		video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
+		video.mirror { transform: scaleX(-1); }
+		iframe { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; background: transparent; pointer-events: none; }
+		#bar { position: fixed; top: 12px; left: 12px; right: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+			background: rgba(0, 0, 0, 0.72); padding: 10px 12px; border-radius: 10px; transition: opacity 0.4s; z-index: 2; }
+		#bar.hidden { opacity: 0; pointer-events: none; }
+		#bar select, #bar button { font: inherit; padding: 5px 8px; border-radius: 6px; border: 1px solid #666; background: #222; color: #fff; }
+		#bar .hint { opacity: 0.8; flex: 1 1 260px; }
+		#msg { position: fixed; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; opacity: 0.85; }
+	</style>
+</head>
+<body>
+	<video id="video" autoplay playsinline muted></video>
+	<div id="msg">Allow the camera to start.</div>
+	<iframe id="captions" title="Live captions" allowtransparency="true"></iframe>
+	<div id="bar">
+		<select id="camera" title="Camera"></select>
+		<label><input id="mirror" type="checkbox" /> Mirror</label>
+		<button id="full">Full screen</button>
+		<span class="hint">In Zoom: <b>Share Screen</b> → this window, and tick <b>Optimize for video clip</b>. Move the mouse to show these controls again.</span>
+	</div>
+	<script type="module" src="/cam.js"></script>
+</body>
+</html>

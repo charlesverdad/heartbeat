@@ -125,6 +125,11 @@ export default {
 			if (!isRoom(parts[1], rooms)) return new Response('Not found', { status: 404 });
 			return asset(env, request, parts[0] === 'c' ? '/view.html' : '/overlay.html', { frameable: parts[0] === 'o' });
 		}
+		// Camera with captions: a webcam picture with the room's captions on top, to share as a window in Zoom.
+		if (parts[0] === 'cam' && parts.length === 2) {
+			if (!isRoom(parts[1], rooms)) return new Response('Not found', { status: 404 });
+			return asset(env, request, '/cam.html');
+		}
 		// A FreeShow overlay file for the room: Import → FreeShow Overlay File. Same options as /o/<room>.
 		if (parts[0] === 'freeshow' && parts.length === 2 && parts[1].endsWith('.fsoverlay')) {
 			const room = parts[1].slice(0, -'.fsoverlay'.length);
