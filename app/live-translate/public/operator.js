@@ -6,6 +6,8 @@ import qrcode from '/vendor/qrcode.mjs';
 import { finalLagMs, percentile } from '/lag.mjs';
 import { RTL } from '/viewer.mjs';
 import { duration, FinalQueue, splitLong, usd, worthCorrecting } from '/pipeline.mjs';
+import { initSetup } from '/setup-flow.js';
+import { normalizeDest } from '/setup.mjs';
 
 const SDK = window.SpeechSDK;
 const $ = (id) => document.getElementById(id);
@@ -35,6 +37,7 @@ const DEFAULTS = {
 	notes: '', // tonight's context for the AI (e.g. who is being remembered), sent with each correction
 	agc: true, // Chrome's automatic gain: a quiet desk feed otherwise reaches Azure as silence (Sydney, 2026-12-08)
 	overlay: { lines: '2', size: '54', pos: 'bottom', bg: '0', en: false },
+	setup: null, // { v, dest: [...] } once the guided setup has been finished (or skipped); null opens it
 };
 const stored = JSON.parse(localStorage.getItem('lt.settings') || '{}');
 delete stored.channel; // pre-rooms versions kept a random channel id
@@ -997,7 +1000,7 @@ async function start() {
 		$('fixed').textContent = settings.correct ? '0/0' : 'off';
 		$('lag50').textContent = '–';
 		$('summary').innerHTML = '';
-		$('mic').disabled = $('room').disabled = true;
+		$('mic').disabled = $('room').disabled = $('setup-open').disabled = true;
 		// Nobody watching yet: wait for the first phone or overlay instead of paying for an empty room.
 		if (wantsAudio()) await openRecognizer();
 		else {
@@ -1017,7 +1020,7 @@ async function start() {
 		running = false;
 		paused = false;
 		await closeRecognizer();
-		$('mic').disabled = $('room').disabled = false;
+		$('mic').disabled = $('room').disabled = $('setup-open').disabled = false;
 		setState(e instanceof LimitError ? e.message : `Could not start: ${e.message || e}`);
 	} finally {
 		$('start').disabled = false;
@@ -1047,7 +1050,7 @@ async function stop(message, reason) {
 	hidden = false;
 	$('hide').textContent = 'Hide from screens';
 	$('hide').classList.remove('hiding');
-	$('mic').disabled = $('room').disabled = false;
+	$('mic').disabled = $('room').disabled = $('setup-open').disabled = false;
 	$('headline').textContent = 'Ready when you are';
 	setState(message);
 	showNow();
@@ -1141,6 +1144,9 @@ async function loadUsage() {
 	new ResizeObserver(fitPreview).observe($('preview'));
 	connectPublisher();
 	loadUsage();
+	// The guided setup: no saved setup opens it; otherwise the console shows only the chosen destinations.
+	const setup = initSetup({ $, settings, save, isRunning: () => running });
+	if (!normalizeDest(settings.setup?.dest)) setup.open();
 	await listMics();
 	// Chrome may start an AudioContext suspended until the first click; the meter must not look dead.
 	document.addEventListener('pointerdown', () => audioCtx?.state === 'suspended' && audioCtx.resume());

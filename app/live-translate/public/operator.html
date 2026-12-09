@@ -13,6 +13,7 @@
 		<img class="logo" src="/brand/heartbeat-lockup-black.svg" alt="Heartbeat" />
 		<span class="app">Live translation</span>
 		<span class="spacer"></span>
+		<button id="setup-open" class="link" title="Walk through the room, captions, languages, audio and today's details">Set up</button>
 		<nav><a href="/guide" target="_blank" rel="noopener">FreeShow guide</a></nav>
 		<span id="who" class="small muted"></span>
 		<span id="conn" class="pill">offline</span>
@@ -38,12 +39,15 @@
 		<aside class="side">
 			<section class="section">
 				<h2>Audio input</h2>
+				<div id="mic-block">
 				<p class="hint">The desk feed (USB interface or aux-in), a webcam's microphone, or <strong>another app or tab</strong> such as a Zoom meeting (Chrome asks which window or tab, then tick its audio). Remembered on this computer.</p>
 				<label>Input
 					<div class="copyrow"><select id="mic"></select><button id="mic-refresh" class="icon" title="Look for inputs again" aria-label="Look for inputs again">↻</button></div>
 				</label>
 				<div class="meter" aria-label="Input level"><div id="level"></div></div>
 				<p id="mic-note" class="hint"></p>
+				</div>
+				<div id="today-block">
 				<label>Today's passage <span class="muted">(optional, helps Bible quotes)</span>
 					<input id="passage" placeholder="e.g. John 11:28-44" maxlength="120" />
 				</label>
@@ -54,6 +58,7 @@
 					<textarea id="extra" rows="4" placeholder="e.g. Pastor Josh&#10;Practicing the Way"></textarea>
 				</label>
 				<p class="hint">Both go to the AI straight away. Names also help the speech recogniser from the next Start.</p>
+				</div>
 				<dl class="stats">
 					<div><dt>Delay</dt><dd id="lag50">–</dd></div>
 					<div><dt>Sentences</dt><dd id="segs">0</dd></div>
@@ -62,7 +67,7 @@
 				</dl>
 			</section>
 
-			<section class="section">
+			<section class="section" id="sec-phones">
 				<h2>Phones</h2>
 				<p class="hint">Put this QR code on a welcome slide. The link never changes.</p>
 				<div class="qrrow">
@@ -75,9 +80,10 @@
 				</div>
 			</section>
 
-			<section class="section">
-				<h2>FreeShow overlay <a class="small muted" href="/guide" target="_blank" rel="noopener" style="font-weight:400">how to</a></h2>
-				<p class="hint">Download the overlay file and import it into FreeShow once (Import → More options → Overlay). The link inside stays the same every week.</p>
+			<section class="section" id="sec-freeshow">
+				<h2><span id="fs-title">FreeShow overlay</span> <a id="fs-howto" class="small muted" href="/guide" target="_blank" rel="noopener" style="font-weight:400">how to</a></h2>
+				<p id="fs-hint" class="hint">Download the overlay file and import it into FreeShow once (Import → More options → Overlay). The link inside stays the same every week.</p>
+				<p id="ls-hint" class="hint" hidden><strong>Livestream:</strong> in your stream software (OBS, or FreeShow's own output), add this link as a <em>Browser source</em> over the picture, 1920 × 1080. The captions are then burned into the stream.</p>
 				<div class="opts">
 					<label>Lines <select id="o-lines"><option>1</option><option selected>2</option><option>3</option></select></label>
 					<label>Text size <select id="o-size"><option value="40">Small</option><option value="54" selected>Medium</option><option value="68">Large</option><option value="84">Huge</option></select></label>
@@ -88,18 +94,20 @@
 				<label>Link
 					<div class="copyrow"><input id="overlay-url" readonly /><button data-copy="overlay-url">Copy</button></div>
 				</label>
-				<p style="margin:12px 0 0"><a id="fs-file" class="button primary" download>Download FreeShow overlay</a></p>
+				<p id="fs-file-row" style="margin:12px 0 0"><a id="fs-file" class="button primary" download>Download FreeShow overlay</a></p>
 				<div class="preview" id="preview"><iframe id="preview-frame" title="Overlay preview" tabindex="-1"></iframe></div>
 			</section>
 
-			<section class="section">
+			<section class="section" id="sec-zoom">
 				<h2>Zoom captions <a class="small muted" href="/guide#zoom" target="_blank" rel="noopener" style="font-weight:400">how to</a></h2>
 				<p class="hint">Show the captions inside a Zoom meeting, for everyone including phones. In Zoom: <em>Captions → Set up manual captioner → Copy the API token</em>, and paste it here.</p>
+				<div id="zoom-fields">
 				<label>Zoom caption link
 					<div class="copyrow"><input id="zoom-url" type="text" style="-webkit-text-security: disc" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" placeholder="https://wmcc.zoom.us/closedcaption?id=…" /><button id="zoom-clear" title="Stop sending to Zoom">Clear</button></div>
 				</label>
 				<p id="zoom-note" class="hint"></p>
-				<p class="hint"><a id="cam-link" href="#" target="_blank" rel="noopener">Camera with captions</a>: opens the webcam with the captions burned in. In Zoom, <em>Share Screen</em> → that window, with <em>Optimize for video clip</em> ticked; viewers see the captions with no delay and no Zoom setting. Uses the overlay look below.</p>
+				</div>
+				<p class="hint"><a id="cam-link" href="#" target="_blank" rel="noopener">Camera with captions</a>: opens the webcam with the captions burned in. In Zoom, <em>Share Screen</em> → that window, with <em>Optimize for video clip</em> ticked; viewers see the captions with no delay and no Zoom setting. Uses the caption look set in the overlay options.</p>
 			</section>
 
 			<details class="section">
@@ -153,6 +161,71 @@
 			</div>
 			<ol id="log" class="log"><li class="log-empty">Captions will appear here.</li></ol>
 		</main>
+	</div>
+
+	<div id="setup" class="setup" role="dialog" aria-modal="true" aria-labelledby="setup-title" hidden>
+		<div class="setup-card">
+			<header class="setup-head">
+				<p class="eyebrow" id="setup-count">Step 1 of 5</p>
+				<ol class="stepper" id="stepper" aria-hidden="true"></ol>
+			</header>
+
+			<div class="setup-body">
+				<section class="step" data-step="room" hidden>
+					<h1 id="setup-title" tabindex="-1">Which room?</h1>
+					<p class="lede">Captions are published to one room. Phones and screens in that room follow it.</p>
+					<div id="room-choices" class="choices cols" role="radiogroup" aria-label="Room"></div>
+				</section>
+
+				<section class="step" data-step="dest" hidden>
+					<h1 tabindex="-1">Where should captions go?</h1>
+					<p class="lede">Pick every place that needs them. You can change this later with <strong>Set up again</strong>.</p>
+					<div id="dest-choices" class="choices" role="group" aria-label="Where captions go"></div>
+					<div id="setup-zoom-slot" class="setup-panel" hidden>
+						<h2>Zoom</h2>
+						<p class="hint">In Zoom: <em>Captions → Set up manual captioner → Copy the API token</em>, and paste it here. Leave it empty if you will only share the camera page.</p>
+						<p class="hint">The <a id="setup-cam" href="#" target="_blank" rel="noopener">camera page</a> shows the webcam with the captions burned in. Share that window in Zoom; it stays in the console under Zoom captions.</p>
+					</div>
+				</section>
+
+				<section class="step" data-step="lang" hidden>
+					<h1 tabindex="-1">Which languages?</h1>
+					<p class="lede">English is always the source. Choose up to two translations to offer.</p>
+					<div id="lang-choices" class="choices" role="group" aria-label="Languages"></div>
+					<p id="lang-note" class="hint"></p>
+				</section>
+
+				<section class="step" data-step="audio" hidden>
+					<h1 tabindex="-1">Where does the sound come from?</h1>
+					<p class="lede">Pick the input and check the level bar moves when someone speaks.</p>
+					<div id="setup-mic-slot" class="setup-panel"></div>
+					<div id="setup-zoom-audio" class="setup-panel" hidden>
+						<h2>Captioning a Zoom meeting</h2>
+						<p>The sound comes from the Zoom window. Choose <strong>Another app or tab</strong> in the list above, then in Chrome's picker choose the <strong>Zoom window</strong> and tick <em>Share audio</em>. Or share the <strong>whole screen</strong> with <em>Share system audio</em> ticked.</p>
+						<p><button id="setup-pick-share" type="button">Choose the Zoom window now</button></p>
+					</div>
+				</section>
+
+				<section class="step" data-step="today" hidden>
+					<h1 tabindex="-1">What is today about?</h1>
+					<p class="lede">All optional, but a passage and a few names make the Bible quotes and names come out right.</p>
+					<div id="setup-today-slot" class="setup-panel"></div>
+				</section>
+
+				<section class="step" data-step="done" hidden>
+					<h1 tabindex="-1">Ready</h1>
+					<p class="lede">This is your setup. Open the console, then press <strong>Start captions</strong> when the service begins.</p>
+					<dl id="setup-summary" class="summary"></dl>
+				</section>
+			</div>
+
+			<footer class="setup-foot">
+				<button id="setup-skip" class="link" type="button">Skip, show everything</button>
+				<span class="spacer"></span>
+				<button id="setup-back" type="button">Back</button>
+				<button id="setup-next" class="primary" type="button">Next</button>
+			</footer>
+		</div>
 	</div>
 
 	<script src="/vendor/speech-sdk.min.js"></script>
