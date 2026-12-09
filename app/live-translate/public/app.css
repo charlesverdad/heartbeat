@@ -5,6 +5,10 @@
 @font-face { font-family: 'Inter Tight'; font-weight: 500; font-display: swap; src: url('/fonts/InterTight-Medium.woff2') format('woff2'); }
 @font-face { font-family: 'Inter Tight'; font-weight: 600; font-display: swap; src: url('/fonts/InterTight-SemiBold.woff2') format('woff2'); }
 @font-face { font-family: 'Inter Tight'; font-weight: 700; font-display: swap; src: url('/fonts/InterTight-Bold.woff2') format('woff2'); }
+/* Three-glyph subsets for the loading animation (Noto Sans JP, Vazirmatn, Noto Sans TC; OFL). */
+@font-face { font-family: 'HB Loader JA'; font-weight: 700; font-display: block; src: url('/fonts/loader-ja.woff2') format('woff2'); }
+@font-face { font-family: 'HB Loader FA'; font-weight: 700; font-display: block; src: url('/fonts/loader-fa.woff2') format('woff2'); }
+@font-face { font-family: 'HB Loader TC'; font-weight: 700; font-display: block; src: url('/fonts/loader-zh.woff2') format('woff2'); }
 
 :root {
 	--surface: #fff;
@@ -183,6 +187,14 @@ table.usage td { padding: 6px 6px 6px 0; border-bottom: 1px solid var(--line); w
 .cue.interim p:first-child { color: var(--on-ink-muted); }
 .empty { color: var(--on-ink-muted); font-family: var(--ui); font-size: 16px; text-align: center; padding-top: 22vh; line-height: 1.5; }
 .empty img { height: 52px; display: block; margin: 0 auto 20px; }
+.loader { position: relative; height: 64px; aspect-ratio: 93.43 / 111.27; margin: 0 auto 22px; color: #fff; }
+.loader .slot { position: absolute; container-type: size; }
+.loader .face { position: absolute; inset: 0; display: grid; place-items: center; will-change: transform, opacity; }
+.loader svg { width: 100%; height: 100%; display: block; fill: currentColor; overflow: visible; }
+.loader .g { font-weight: 700; line-height: 1; white-space: nowrap; font-size: 80cqh; }
+.loader .g-ja { font-family: 'HB Loader JA', 'Hiragino Sans', 'Yu Gothic', sans-serif; }
+.loader .g-fa { font-family: 'HB Loader FA', 'Noto Sans Arabic', 'Geeza Pro', Tahoma, sans-serif; font-size: 104cqh; translate: 0 -12cqh; }
+.loader .g-zh-Hant { font-family: 'HB Loader TC', 'PingFang TC', 'Microsoft JhengHei', sans-serif; }
 .latest { position: fixed; right: 16px; bottom: max(16px, env(safe-area-inset-bottom)); border-radius: 99px; background: #fff; color: #000; border: 0; font-size: 18px; width: 46px; height: 46px; }
 
 /* ---------------- FreeShow overlay */
