@@ -873,3 +873,8 @@ Decided by Opus 5.5, for Charles's request to "only correct a few" lines:
 - `bin/tf ... import` does not add `-var-file`: pass `-var-file=prod.tfvars` yourself.
 - An apply interrupted mid-create leaves both a stale state lock and a real Azure resource: unlock, then `import` it instead of re-applying.
 - Live translation: one AI call (fix + translate) beat both two-step variants on the 2026-12-08 prayer night; Azure Translator ignores the church register (Catholic spellings, "bạn" for God).
+
+## Browser pages with frames (2026-12-09)
+- A transparent iframe turns opaque white if the parent page's `color-scheme` differs from the framed page's. Put `color-scheme: dark` on a panel, not on `:root`.
+- Google Slides `/embed` (link-shared deck) can be framed. `#slide=N` works on load, but changing the hash later does nothing, and the frame can't be steered from outside. For your own controls, preload neighbouring slides in hidden frames and swap.
+- Secrets: `env NAME=value cmd` puts the value in `ps` output. Export the variable instead, and store keychain items by piping to `security -i` on stdin. Don't check for a leak with `grep "$key"`: the key is then in grep's own argv.
