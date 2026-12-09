@@ -137,3 +137,15 @@ test('only Zoom caption links are relayed, with seq and lang added', () => {
 	assert.ok(zoomCaptionUrl(' "https://us02wmcc.zoom.us/closedcaption/?id=1&signature=x" ', 2, 'vi-VN'));
 	assert.ok(zoomCaptionUrl('https://wmcc.zoom.com/closedcaption?id=1', 2, 'vi-VN'));
 });
+
+test('setup: destinations decide which console sections show', async () => {
+	const { normalizeDest, sectionsFor } = await import('../public/setup.mjs');
+	assert.deepEqual(normalizeDest(['zoom', 'phones', 'phones', 'bogus']), ['phones', 'zoom']);
+	assert.equal(normalizeDest([]), null);
+	assert.equal(normalizeDest('phones'), null);
+	assert.deepEqual(sectionsFor(['phones']), { phones: true, freeshow: false, zoom: false });
+	assert.deepEqual(sectionsFor(['livestream']), { phones: false, freeshow: true, zoom: false });
+	assert.deepEqual(sectionsFor(['projector', 'zoom']), { phones: false, freeshow: true, zoom: true });
+	assert.deepEqual(sectionsFor(['zoom']), { phones: false, freeshow: true, zoom: true }); // look options style the camera page
+	assert.deepEqual(sectionsFor(undefined), { phones: true, freeshow: true, zoom: true }); // no setup: everything
+});

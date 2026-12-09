@@ -211,3 +211,44 @@ a.button.primary { background: var(--ink, #000); color: #fff; border-color: tran
 
 /* A line the AI left out (unclear audio): in the operator's transcript only. */
 .log li.dropped .en { color: var(--text-3); font-style: italic; }
+
+/* ---------------- operator setup flow */
+.setup { position: fixed; inset: 0; z-index: 10; background: var(--subtle); overflow-y: auto; }
+.setup-card { max-width: 760px; margin: 0 auto; min-height: 100%; display: flex; flex-direction: column; padding: 0 28px; }
+.setup-head { padding: 28px 0 16px; }
+.stepper { list-style: none; display: flex; gap: 6px; margin: 10px 0 0; padding: 0; }
+.stepper li { flex: 1; height: 6px; border-radius: 99px; background: var(--line-strong); }
+.stepper li.done { background: var(--ink); }
+.stepper li.here { background: var(--accent); }
+.setup-body { flex: 1; padding: 12px 0 28px; }
+.step h1 { font-size: 40px; line-height: 1.05; letter-spacing: -0.04em; font-weight: 700; margin: 0 0 8px; outline: 0; }
+.step .lede { font-size: 16px; line-height: 1.45; color: var(--text-2); margin: 0 0 22px; }
+.choices { display: grid; gap: 10px; }
+.choices.cols { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+button.choice { display: block; width: 100%; text-align: left; border-radius: 14px; padding: 16px 18px 16px 52px; position: relative; background: var(--surface); border-color: var(--line-strong); font-size: 18px; font-weight: 600; letter-spacing: -0.02em; line-height: 1.25; }
+button.choice:hover { background: var(--surface); border-color: var(--ink); }
+button.choice::before { content: ''; position: absolute; left: 18px; top: 19px; width: 20px; height: 20px; border: 2px solid var(--line-strong); background: var(--surface); }
+.choices[role='radiogroup'] button.choice::before { border-radius: 50%; }
+.choices[role='group'] button.choice::before { border-radius: 6px; }
+button.choice[aria-checked='true'] { border-color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); }
+button.choice[aria-checked='true']::before { background: var(--ink); border-color: var(--ink); box-shadow: inset 0 0 0 3px var(--surface); }
+.choices[role='group'] button.choice[aria-checked='true']::before { box-shadow: none; background: var(--ink) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M5 10.5l3.2 3.2L15 6.8' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 100% no-repeat; }
+button.choice small { display: block; font-size: 14px; font-weight: 400; letter-spacing: 0; color: var(--text-3); margin-top: 3px; }
+.choices.cols button.choice { padding: 18px 16px 18px 48px; }
+.choices.cols button.choice::before { left: 16px; top: 21px; }
+.setup-panel { margin-top: 20px; padding: 18px 20px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; }
+.setup-panel:empty { display: none; }
+.setup-panel h2 { font-size: 18px; letter-spacing: -0.02em; margin: 0 0 6px; }
+.setup-panel p { font-size: 14px; line-height: 1.5; color: var(--text-2); margin: 6px 0 0; }
+.setup-panel .hint { font-size: 12px; color: var(--text-3); }
+.setup-panel select, .setup-panel textarea, .setup-panel input { font-size: 16px; }
+.setup-foot { position: sticky; bottom: 0; display: flex; gap: 10px; align-items: center; padding: 16px 0 24px; background: linear-gradient(to top, var(--subtle) 70%, transparent); }
+.setup-foot .spacer { flex: 1; }
+.setup-foot button:not(.link) { font-size: 16px; padding: 12px 26px; }
+.summary { margin: 0; display: grid; gap: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; }
+.summary div { display: grid; grid-template-columns: 140px 1fr; gap: 12px; padding: 12px 18px; border-bottom: 1px solid var(--line); }
+.summary div:last-child { border-bottom: 0; }
+.summary dt { font-size: 13px; color: var(--text-3); font-weight: 500; }
+.summary dd { margin: 0; font-size: 15px; font-weight: 500; overflow-wrap: anywhere; }
+.summary dd.warn { color: var(--accent-text); }
+@media (max-width: 600px) { .step h1 { font-size: 30px; } .setup-card { padding: 0 16px; } .summary div { grid-template-columns: 1fr; gap: 2px; } }
