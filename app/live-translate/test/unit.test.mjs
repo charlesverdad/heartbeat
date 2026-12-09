@@ -149,4 +149,14 @@ test('language on demand: offer, viewer language messages and per-language count
 	assert.equal(viewerLang('zh-Hant'), 'zh-Hant');
 	assert.equal(viewerLang('<b>'), '');
 	assert.deepEqual(countLangs(['vi', 'vi', 'fa', '', 'en']), { vi: 2, fa: 1, en: 1 });
+test('setup: destinations decide which console sections show', async () => {
+	const { normalizeDest, sectionsFor } = await import('../public/setup.mjs');
+	assert.deepEqual(normalizeDest(['zoom', 'phones', 'phones', 'bogus']), ['phones', 'zoom']);
+	assert.equal(normalizeDest([]), null);
+	assert.equal(normalizeDest('phones'), null);
+	assert.deepEqual(sectionsFor(['phones']), { phones: true, freeshow: false, zoom: false });
+	assert.deepEqual(sectionsFor(['livestream']), { phones: false, freeshow: true, zoom: false });
+	assert.deepEqual(sectionsFor(['projector', 'zoom']), { phones: false, freeshow: true, zoom: true });
+	assert.deepEqual(sectionsFor(['zoom']), { phones: false, freeshow: true, zoom: true }); // look options style the camera page
+	assert.deepEqual(sectionsFor(undefined), { phones: true, freeshow: true, zoom: true }); // no setup: everything
 });
