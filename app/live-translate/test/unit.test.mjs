@@ -149,6 +149,8 @@ test('language on demand: offer, viewer language messages and per-language count
 	assert.equal(viewerLang('zh-Hant'), 'zh-Hant');
 	assert.equal(viewerLang('<b>'), '');
 	assert.deepEqual(countLangs(['vi', 'vi', 'fa', '', 'en']), { vi: 2, fa: 1, en: 1 });
+});
+
 test('setup: destinations decide which console sections show', async () => {
 	const { normalizeDest, sectionsFor } = await import('../public/setup.mjs');
 	assert.deepEqual(normalizeDest(['zoom', 'phones', 'phones', 'bogus']), ['phones', 'zoom']);
