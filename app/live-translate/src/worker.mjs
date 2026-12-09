@@ -24,7 +24,7 @@
 import { verifyAccess } from './access.mjs';
 import { budgetStub } from './budget.mjs';
 import { correctSentence, PREV_COUNT, worthCorrecting } from './correct.mjs';
-import { checkZoomLink, isRoom, LANGS, MAX_TEXT, parseRooms, zoomCaptionUrl } from './protocol.mjs';
+import { checkZoomLink, isRoom, LANGS, MAX_TEXT, parseRooms, viewerLang, zoomCaptionUrl } from './protocol.mjs';
 import vocab from './vocab.json';
 import glossary from './glossary.json';
 
@@ -141,7 +141,11 @@ export default {
 			if (request.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket', { status: 426 });
 			const u = new URL(request.url);
 			// The operator's own preview frame says so: it must not count as someone watching.
-			u.search = new URL(request.url).searchParams.get('preview') === '1' ? '?role=sub&preview=1' : '?role=sub';
+			const sp = new URL(request.url).searchParams;
+			const fwd = new URLSearchParams({ role: 'sub' });
+			if (sp.get('preview') === '1') fwd.set('preview', '1');
+			if (viewerLang(sp.get('lang'))) fwd.set('lang', sp.get('lang')); // counted per language
+			u.search = `?${fwd}`;
 			return roomStub(env, parts[2]).fetch(new Request(u, request));
 		}
 
@@ -197,7 +201,7 @@ export default {
 				const input = {
 					en,
 					prev: Array.isArray(body.prev) ? body.prev.slice(-PREV_COUNT).map((s) => str(s, 1000)) : [],
-					targets: Array.isArray(body.targets) ? [...new Set(body.targets.filter((t) => LANGS.includes(t)))].slice(0, 2) : ['vi'],
+					targets: Array.isArray(body.targets) ? [...new Set(body.targets.filter((t) => LANGS.includes(t)))].slice(0, 3) : ['vi'],
 					passage: str(body.passage, 120),
 					notes: str(body.notes, 500),
 					carry: body.carry === true,

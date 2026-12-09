@@ -114,6 +114,7 @@ function connectPublisher() {
 		wsBackoff = 500;
 		setConn('connected', 'ok');
 		sendStatus();
+		sendOffer();
 		while (pendingFinals.length && sock.readyState === 1) sock.send(pendingFinals.shift());
 		clearInterval(pingTimer);
 		pingTimer = setInterval(() => sock.readyState === 1 && sock.send('ping'), 25000);
@@ -150,9 +151,52 @@ function connectPublisher() {
 		}
 		if (m.t === 'viewers' && Number.isInteger(m.n)) {
 			viewers = m.n;
+			langCounts = m.langs && typeof m.langs === 'object' ? m.langs : null;
 			onViewers();
 		}
 	};
+}
+
+// ---------------------------------------------------------------- translate only what someone is reading
+// The ticked languages are offered; each viewer says which one it shows, and only those are translated (Azure and the
+// AI both cost per language). Zoom's language always counts; so does everything while a viewer hasn't said (an old
+// page), with "always" on, or before the room has told us.
+let langCounts = null;
+let liveTargets = null; // the languages the running recognizer translates
+let langTimer = null;
+let langRestartAt = 0;
+const LANG_RESTART_GAP_MS = 15000; // a viewer flipping languages must not keep restarting the recogniser
+function activeTargets() {
+	const offered = settings.targets;
+	if (!langCounts || force || settings.always) return offered;
+	const said = Object.values(langCounts).reduce((a, b) => a + b, 0);
+	if ((viewers || 0) > said) return offered;
+	const want = offered.filter((l) => langCounts[l] > 0 || (settings.zoomUrl && l === offered[0]));
+	return want.length ? want : offered.slice(0, 1); // English readers only: one language keeps the recogniser simple
+}
+const targets = () => liveTargets || settings.targets;
+const sameSet = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
+function onLangs() {
+	$('langs-watched').textContent = settings.targets.map((l) => `${LANG_NAMES[l]} ${langCounts ? langCounts[l] || 0 : '–'}`).join(' · ');
+	if (!running || paused || !liveTargets) return;
+	const want = activeTargets();
+	clearTimeout(langTimer);
+	langTimer = null;
+	if (sameSet(want, liveTargets)) return;
+	// Someone new: start their language at once. Someone left: wait, a phone reloading is not leaving.
+	const adds = want.some((l) => !liveTargets.includes(l));
+	const wait = Math.max(adds ? 0 : PAUSE_GRACE_MS, langRestartAt + LANG_RESTART_GAP_MS - performance.now());
+	langTimer = setTimeout(() => {
+		langTimer = null;
+		if (!running || paused || !liveTargets || sameSet(activeTargets(), liveTargets)) return;
+		langRestartAt = performance.now();
+		current = null; // the half-heard line belongs to the old recogniser
+		showNow();
+		scheduleRestart();
+	}, wait);
+}
+function sendOffer() {
+	publish({ t: 'offer', langs: settings.targets });
 }
 
 // ---------------------------------------------------------------- pause when nobody is watching
@@ -161,6 +205,7 @@ const wantsAudio = () => force || settings.always || !!settings.zoomUrl || viewe
 
 function onViewers() {
 	$('viewers').textContent = viewers === null ? '–' : String(viewers);
+	onLangs(); // the Zoom link, "always" and the count all change which languages are needed
 	if (!running) return;
 	if (wantsAudio()) {
 		clearTimeout(pauseTimer);
@@ -206,6 +251,7 @@ function forceOn() {
 	pauseTimer = null;
 	if (paused) resume();
 	showPaused();
+	onLangs();
 }
 
 function showPaused() {
@@ -274,8 +320,8 @@ function renderLinks() {
 	qr.addData(phone);
 	qr.make();
 	$('qr').innerHTML = qr.createSvgTag({ cellSize: 5, margin: 2, scalable: true });
-	$('now-tr').lang = settings.targets[0] || 'vi';
-	$('now-tr').dir = RTL.has(settings.targets[0]) ? 'rtl' : 'ltr';
+	$('now-tr').lang = targets()[0] || 'vi';
+	$('now-tr').dir = RTL.has(targets()[0]) ? 'rtl' : 'ltr';
 	// The preview shows sample captions while nothing is live, so the look can be set up any time.
 	const src = overlayUrl({ demo: !running, preview: true });
 	if ($('preview-frame').dataset.src !== src) {
@@ -380,7 +426,7 @@ function bindSettings() {
 	for (const cb of document.querySelectorAll('input[name=target]')) {
 		cb.onchange = () => {
 			let t = [...document.querySelectorAll('input[name=target]:checked')].map((c) => c.value);
-			if (t.length > 2) {
+			if (t.length > 3) {
 				cb.checked = false;
 				t = t.filter((x) => x !== cb.value);
 			}
@@ -391,6 +437,8 @@ function bindSettings() {
 			settings.targets = t;
 			save();
 			renderLinks();
+			sendOffer();
+			onLangs();
 		};
 	}
 	for (const b of document.querySelectorAll('[data-copy]')) {
@@ -566,7 +614,7 @@ async function fetchToken() {
 
 function trOf(result) {
 	const tr = {};
-	for (const lang of settings.targets) {
+	for (const lang of targets()) {
 		const s = result.translations?.get(lang, '');
 		if (s) tr[lang] = s;
 	}
@@ -583,7 +631,8 @@ async function openRecognizer() {
 	if (stale()) return;
 	const cfg = SDK.SpeechTranslationConfig.fromAuthorizationToken(token, region);
 	cfg.speechRecognitionLanguage = settings.source;
-	for (const lang of settings.targets) cfg.addTargetLanguage(lang);
+	liveTargets = activeTargets();
+	for (const lang of liveTargets) cfg.addTargetLanguage(lang);
 	if (config.customSpeechEndpointId) cfg.endpointId = config.customSpeechEndpointId;
 	if (settings.strategy !== 'Default') cfg.setProperty(SDK.PropertyId.Speech_SegmentationStrategy, settings.strategy);
 	if (settings.strategy === 'Time') {
@@ -606,7 +655,7 @@ async function openRecognizer() {
 	rec.sessionStarted = () => {
 		streamStartMs = performance.now();
 		privateBefore = 0; // offsets restart with each recognizer (while hidden, everything is private anyway)
-		setState(`Listening: ${settings.source} → ${settings.targets.map((t) => LANG_NAMES[t]).join(', ')}${settings.correct ? ', with AI correction' : ''}.`);
+		setState(`Listening: ${settings.source} → ${targets().map((t) => LANG_NAMES[t]).join(', ')}${settings.correct ? ', with AI correction' : ''}.`);
 	};
 	rec.recognizing = (_s, e) => {
 		if (!running || mine !== recSession) return;
@@ -762,7 +811,7 @@ async function correctItem(item, carry = false) {
 				en: item.en,
 				tr: item.tr, // Azure's own translation, logged on the server for accuracy review
 				prev: FinalQueue.context(published, queue.items, item),
-				targets: settings.targets,
+				targets: targets(),
 				passage: settings.passage,
 				notes: settings.notes,
 				names: extraNames(),
@@ -839,7 +888,7 @@ function publishFinal(item) {
 	if (out.drop) {
 		// The AI could not make sense of it (music, crowd, noise): kept in the transcript, never shown.
 		addLog('', {}, out.asr, true);
-		if (!hidden) publish({ t: 'interim', seg: `${item.seg}x`.replace(/[^\w.-]/g, '').slice(0, 64), ...queue.compose(current, settings.targets) });
+		if (!hidden) publish({ t: 'interim', seg: `${item.seg}x`.replace(/[^\w.-]/g, '').slice(0, 64), ...queue.compose(current, targets()) });
 		showNow();
 		return;
 	}
@@ -867,7 +916,7 @@ function publishInterim(seg) {
 	if (hidden) return;
 	// A private sentence is still being spoken or corrected: say nothing until it has gone by.
 	if ((current && current.offset < privateBefore) || queue.items.some((i) => i.private)) return;
-	const c = queue.compose(current, settings.targets);
+	const c = queue.compose(current, targets());
 	if (c.en) publish({ t: 'interim', seg: seg.replace(/[^\w.-]/g, '').slice(0, 64), en: tail(c.en, 'en'), tr: Object.fromEntries(Object.entries(c.tr).map(([l, t]) => [l, tail(t, l)])) });
 }
 
@@ -882,7 +931,7 @@ function tail(text, lang) {
 }
 
 function showNow() {
-	const c = queue.compose(current, settings.targets);
+	const c = queue.compose(current, targets());
 	$('now-en').textContent = c.en;
 	$('now-tr').textContent = Object.values(c.tr)[0] || '';
 }
@@ -1036,6 +1085,9 @@ async function stop(message, reason) {
 	paused = false;
 	clearTimeout(pauseTimer);
 	pauseTimer = null;
+	clearTimeout(langTimer);
+	langTimer = null;
+	liveTargets = null;
 	$('force').hidden = true;
 	clearTimeout(restartTimer);
 	clearInterval(guardTimer);

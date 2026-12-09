@@ -14,8 +14,10 @@ let status = { live: false, hidden: false, pub: false };
 const savePrefs = () => localStorage.setItem('lt.view', JSON.stringify({ lang, size, showEn }));
 
 function langs() {
-	const set = new Set(['vi', 'en', lang]);
-	for (const c of cues.values()) Object.keys(c.tr || {}).forEach((l) => set.add(l));
+	// The operator's offer when it has sent one; before that, whatever the captions so far contain.
+	const set = new Set(['en', lang]);
+	if (Array.isArray(status?.offer)) status.offer.forEach((l) => set.add(l));
+	else ['vi', ...[...cues.values()].flatMap((c) => Object.keys(c.tr || {}))].forEach((l) => set.add(l));
 	return [...set].filter((l) => LANG_LABEL[l]);
 }
 
@@ -128,7 +130,24 @@ function statusText() {
 	return setStatus(msg('wait'));
 }
 
-$('lang').onchange = (e) => ((lang = e.target.value), (document.documentElement.lang = lang), savePrefs(), statusText(), render());
+let sub = null;
+// A language the operator doesn't offer (an old saved choice, a link) would never be translated: switch to one it does.
+function fitOffer() {
+	const offer = Array.isArray(status?.offer) ? status.offer : null;
+	if (!offer?.length || lang === 'en' || offer.includes(lang)) return;
+	lang = offer[0];
+	document.documentElement.lang = lang;
+	sub?.setLang(lang);
+	savePrefs();
+}
+$('lang').onchange = (e) => {
+	lang = e.target.value;
+	document.documentElement.lang = lang;
+	sub?.setLang(lang);
+	savePrefs();
+	statusText();
+	render();
+};
 $('smaller').onclick = () => ((size = Math.max(14, size - 2)), savePrefs(), render());
 $('bigger').onclick = () => ((size = Math.min(44, size + 2)), savePrefs(), render());
 $('show-en').checked = showEn;
@@ -149,13 +168,14 @@ keepAwake();
 if (!channel) {
 	setStatus('bad link', 'bad');
 } else {
-	subscribe(channel, {
+	sub = subscribe(channel, {
 		onConn: (s) => (s === 'open' ? statusText() : setStatus(s === 'connecting' ? 'connecting…' : 'reconnecting…', 'warn')),
 		onSnapshot: (m) => {
 			cues.clear();
 			for (const c of m.cues) cues.set(c.id, c);
 			interim = m.interim?.en ? m.interim : null;
 			status = m.status;
+			fitOffer();
 			statusText();
 			render();
 		},
@@ -175,11 +195,12 @@ if (!channel) {
 		},
 		onStatus: (m) => {
 			status = m;
+			fitOffer();
 			if (m.hidden || !m.live) interim = null;
 			statusText();
 			render();
 		},
 		onClear: () => (cues.clear(), (interim = null), render()),
-	});
+	}, { lang });
 }
 document.documentElement.lang = lang;
