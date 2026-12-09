@@ -88,6 +88,7 @@ function slidesEmbed(text) {
 $('deckurl').value = saved.deck || '';
 function focusDeck() {
 	if (!body.classList.contains('deck')) return false;
+	if (document.activeElement?.closest('#panel:not(.hide)')) return true; // typing in the open settings card
 	$('deck').focus();
 	return true;
 }
