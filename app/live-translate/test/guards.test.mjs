@@ -86,9 +86,9 @@ test('correction prompt carries context, rules and only the chosen languages', (
 	assert.match(messages[1].content, /PREVIOUS: a b c/);
 	assert.match(messages[1].content, /John 11/);
 	assert.match(messages[1].content, /Wonki/);
-	const withNotes = buildMessages({ en: 'x', prev: ['1', '2', '3', '4', '5', '6'], notes: 'Memorial for Sarah' });
+	const withNotes = buildMessages({ en: 'x', prev: ['1', '2', '3', '4', '5', '6'], notes: 'Sunday service' });
 	assert.match(withNotes.messages[1].content, /PREVIOUS: 3 4 5 6\n/);
-	assert.match(withNotes.messages[1].content, /Notes from the operator: Memorial for Sarah/);
+	assert.match(withNotes.messages[1].content, /Notes from the operator: Sunday service/);
 });
 
 test('church rules and the target language glossary go in the prompt', () => {

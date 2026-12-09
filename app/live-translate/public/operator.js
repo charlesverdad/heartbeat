@@ -4,6 +4,7 @@
 // correction pass, and publishes captions to the room.
 import qrcode from '/vendor/qrcode.mjs';
 import { finalLagMs, percentile } from '/lag.mjs';
+import { RTL } from '/viewer.mjs';
 import { duration, FinalQueue, splitLong, usd, worthCorrecting } from '/pipeline.mjs';
 
 const SDK = window.SpeechSDK;
@@ -271,6 +272,7 @@ function renderLinks() {
 	qr.make();
 	$('qr').innerHTML = qr.createSvgTag({ cellSize: 5, margin: 2, scalable: true });
 	$('now-tr').lang = settings.targets[0] || 'vi';
+	$('now-tr').dir = RTL.has(settings.targets[0]) ? 'rtl' : 'ltr';
 	// The preview shows sample captions while nothing is live, so the look can be set up any time.
 	const src = overlayUrl({ demo: !running, preview: true });
 	if ($('preview-frame').dataset.src !== src) {
@@ -922,7 +924,7 @@ function addLog(en, tr, asr, dropped = false) {
 		const p = document.createElement('p');
 		p.className = 'tr';
 		p.lang = lang;
-		p.dir = 'auto';
+		p.dir = RTL.has(lang) ? 'rtl' : 'auto';
 		p.textContent = s;
 		li.append(p);
 	}
