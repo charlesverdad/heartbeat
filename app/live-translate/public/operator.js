@@ -32,7 +32,7 @@ const DEFAULTS = {
 	extra: '',
 	passage: '',
 	zoomUrl: '', // a Zoom meeting's caption API link (per meeting; it expires)
-	notes: '', // tonight's context for the AI (e.g. who is being remembered), sent with each correction
+	notes: '', // tonight's context for the AI (the occasion, the speaker, the topic), sent with each correction
 	agc: true, // Chrome's automatic gain: a quiet desk feed otherwise reaches Azure as silence (Sydney, 2026-12-08)
 	overlay: { lines: '2', size: '54', pos: 'bottom', bg: '0', en: false },
 };

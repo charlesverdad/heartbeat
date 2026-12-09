@@ -5,9 +5,44 @@
 const $ = (id) => document.getElementById(id);
 const body = document.body;
 const room = location.pathname.split('/').filter(Boolean)[1];
+// Caption settings live in the link, as on the Heartbeat screens: change them in the card, then Copy link.
+const DEFAULTS = { lang: 'vi', lines: '2', size: '46', bg: '1', en: '0', hold: '10' };
 const q = new URLSearchParams(location.search);
-for (const [k, v] of Object.entries({ lines: '2', size: '46', bg: '1', hold: '10' })) if (!q.has(k)) q.set(k, v);
-$('captions').src = `/o/${encodeURIComponent(room)}?${q}`;
+for (const [k, v] of Object.entries(DEFAULTS)) if (!q.has(k)) q.set(k, v);
+// A hand-edited link can't put values the controls can't show.
+if (!['vi', 'fa', 'zh-Hant', 'en'].includes(q.get('lang'))) q.set('lang', DEFAULTS.lang);
+for (const [k, lo, hi] of [['lines', 1, 6], ['size', 12, 200]]) {
+	const n = Math.round(+q.get(k));
+	q.set(k, Number.isFinite(n) && n >= lo && n <= hi ? String(n) : DEFAULTS[k]);
+}
+function captions() {
+	$('captions').src = `/o/${encodeURIComponent(room)}?${q}`;
+	// The address bar keeps only what differs from the defaults, so a copied link stays short.
+	const link = new URLSearchParams([...q].filter(([k, v]) => DEFAULTS[k] !== v));
+	history.replaceState(null, '', `${location.pathname}${link.size ? `?${link}` : ''}`);
+}
+captions();
+const fields = { 'c-lang': 'lang', 'c-lines': 'lines', 'c-size': 'size' };
+for (const [id, k] of Object.entries(fields)) {
+	$(id).value = q.get(k);
+	$(id).onchange = (e) => {
+		if (!e.target.checkValidity() || !e.target.value) return (e.target.value = q.get(k));
+		q.set(k, e.target.value);
+		captions();
+	};
+}
+for (const [id, k] of Object.entries({ 'c-bg': 'bg', 'c-en': 'en' })) {
+	$(id).checked = q.get(k) === '1';
+	$(id).onchange = (e) => {
+		q.set(k, e.target.checked ? '1' : '0');
+		captions();
+	};
+}
+$('copy').onclick = async () => {
+	await navigator.clipboard.writeText(location.href).catch(() => {});
+	$('copy').textContent = 'Copied';
+	setTimeout(() => ($('copy').textContent = 'Copy link'), 1500);
+};
 
 const saved = JSON.parse(localStorage.getItem('lt.cam') || '{}');
 const save = () => localStorage.setItem('lt.cam', JSON.stringify(saved));
@@ -212,7 +247,7 @@ addEventListener('keydown', (e) => {
 	if (e.metaKey || e.ctrlKey || e.altKey) return;
 	const k = e.key.toLowerCase();
 	const t = e.target instanceof Element ? e.target : body;
-	if (t.matches('input[type=text], select') && k !== 'escape') return;
+	if (t.matches('input:not([type=checkbox]), select') && k !== 'escape') return;
 	if (k === 'h') panel($('panel').classList.contains('hide'));
 	else if (k === 'escape') panel(false);
 	else if (k === 'f') full();
