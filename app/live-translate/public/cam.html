@@ -28,7 +28,11 @@
 		#grip { position: fixed; width: 22px; height: 22px; z-index: 3; cursor: nwse-resize; display: none;
 			border-right: 3px solid rgba(255, 255, 255, 0.85); border-bottom: 3px solid rgba(255, 255, 255, 0.85); border-radius: 0 0 6px 0; }
 		body.slides:not(.nocam):not(.idle) #grip { display: block; }
-		body.dragging iframe { pointer-events: none; } /* or the deck swallows the drag */
+		body.dragging iframe { pointer-events: none; } /* or a frame swallows the drag */
+		/* Three frames hold the current, next and previous slides; only the current one shows. Clicks land on #deck-hit. */
+		#deck iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; opacity: 0; pointer-events: none; background: #000; }
+		#deck iframe.on { opacity: 1; }
+		#deck-hit { position: absolute; inset: 0; cursor: pointer; }
 
 		/* Settings card (as on the Heartbeat screens): open on load, minimised with its button or H / Esc, back with
 		   the small Settings button, which only shows while the mouse moves. */
@@ -57,7 +61,10 @@
 </head>
 <body>
 	<video id="screen" class="slide" autoplay playsinline muted></video>
-	<iframe id="deck" class="slide" title="Slides" allow="fullscreen" allowfullscreen></iframe>
+	<div id="deck" class="slide">
+		<iframe title="Slides" tabindex="-1"></iframe><iframe title="Slides" tabindex="-1"></iframe><iframe title="Slides" tabindex="-1"></iframe>
+		<div id="deck-hit" title="Click the left half to go back, the right half to go on"></div>
+	</div>
 	<video id="video" autoplay playsinline muted></video>
 	<div id="grip" title="Drag to resize"></div>
 	<iframe id="captions" title="Live captions" allowtransparency="true"></iframe>
@@ -79,9 +86,10 @@
 				<button id="gslides">Show</button>
 				<button id="window" title="PowerPoint, Keynote, a PDF…">Share a window</button>
 				<button id="stop" hidden>Stop slides</button>
+				<span class="note" id="slide-no"></span>
 			</div>
 		</div>
-		<p class="note" id="deck-note" hidden>To change slides, click the slide once; then the arrow keys and a clicker work. Google's own ‹ › buttons appear at the bottom of the slide while the mouse is over it.</p>
+		<p class="note" id="deck-note" hidden>To change slides, click the right half of the slide to go on and the left half to go back, or use the arrow keys or a clicker. Animations within a slide are skipped.</p>
 		<p class="note">In Zoom: <b>Share Screen</b> → this window, and tick <b>Optimize for video clip</b>. A Google Slides deck must be shared as “anyone with the link”. For PowerPoint or Keynote, play the slideshow in a window (or on a second screen) and pick it with <b>Share a window</b>. Drag the camera to move it, and its corner to resize it.</p>
 		<div class="foot">
 			<button id="full" title="F">Full screen</button>
