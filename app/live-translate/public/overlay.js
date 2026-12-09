@@ -26,7 +26,8 @@ const color = /^[0-9a-f]{6}$/i.test(p.get('color') || '') ? `#${p.get('color')}`
 const sizePx = Math.max(12, Math.min(200, +p.get('size') || 48));
 const spaced = !/^(zh|ja)/.test(lang);
 // Average glyph width is about half the font size for Latin/Vietnamese; CJK is about a full em.
-const maxChars = Math.max(12, +p.get('chars') || Math.floor((innerWidth * 0.92) / (sizePx * (spaced ? 0.52 : 1.0))));
+const fitChars = () => Math.max(12, +p.get('chars') || Math.floor((innerWidth * 0.92) / (sizePx * (spaced ? 0.52 : 1.0))));
+const maxChars = fitChars();
 
 const box = document.getElementById('box');
 const root = document.documentElement.style;
@@ -40,6 +41,8 @@ document.body.classList.toggle('boxed', p.get('bg') === '1');
 document.documentElement.lang = lang;
 
 const flow = new CaptionFlow({ maxChars, spaced });
+// The frame can be resized while captions run (the camera page narrows it beside the camera): re-fit the lines.
+addEventListener('resize', () => (flow.maxChars = fitChars()));
 let shown = []; // token lines currently on screen
 let english = '';
 let hidden = false;
