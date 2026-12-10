@@ -264,3 +264,11 @@ button.choice small { display: block; font-size: 14px; font-weight: 400; letter-
 .summary dd { margin: 0; font-size: 15px; font-weight: 500; overflow-wrap: anywhere; }
 .summary dd.warn { color: var(--accent-text); }
 @media (max-width: 600px) { .step h1 { font-size: 30px; } .setup-card { padding: 0 16px; } .summary div { grid-template-columns: 1fr; gap: 2px; } }
+
+/* Zoom: the camera page is the main way in, so it gets a card and a primary button; Zoom's own captions follow. */
+.camcard { border: 1px solid var(--line-strong); border-radius: 14px; padding: 14px 16px; margin-top: 10px; }
+.camcard h3, .section h3.sub { font-size: 15px; font-weight: 700; margin: 0; }
+.section h3.sub { margin-top: 20px; }
+.camopen { margin: 12px 0 4px; }
+.camopen .button { width: 100%; box-sizing: border-box; }
+.moredests { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }

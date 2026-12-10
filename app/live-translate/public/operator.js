@@ -342,6 +342,7 @@ function renderLinks() {
 		cq.delete('en');
 	}
 	$('cam-link').href = `/cam/${settings.room}?${cq}`;
+	$('cam-url').value = `${location.origin}/cam/${settings.room}?${cq}`;
 	const qr = qrcode(0, 'M');
 	qr.addData(phone);
 	qr.make();
