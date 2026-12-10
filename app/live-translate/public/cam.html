@@ -36,6 +36,11 @@
 			border-right: 3px solid rgba(255, 255, 255, 0.85); border-bottom: 3px solid rgba(255, 255, 255, 0.85); border-radius: 0 0 6px 0; }
 		body.slides:not(.nocam):not(.idle) #grip { display: block; }
 		body.dragging iframe { pointer-events: none; } /* or a frame swallows the drag */
+		/* Camera paused: its light goes off; full screen shows the Heartbeat lockup, with slides the small picture goes. */
+		#paused { position: fixed; inset: 0; display: none; place-items: center; background: #000; z-index: 1; }
+		#paused img { width: min(42vw, 520px); opacity: 0.9; }
+		body.campaused:not(.slides) #paused { display: grid; }
+		body.campaused #video, body.campaused #grip { display: none !important; }
 
 		/* Settings card (as on the Heartbeat screens): open on load, minimised with its button or H / Esc, back with
 		   the small Settings button, which only shows while the mouse moves. */
@@ -59,8 +64,10 @@
 		#panel .grow { flex: 1; }
 		#panel .note { color: var(--muted); font-size: 12px; line-height: 1.5; margin: 0; }
 		#panel kbd { font: inherit; font-weight: 700; color: #fff; }
-		#open { position: fixed; top: 12px; left: 12px; z-index: 4; background: var(--panel); transition: opacity 0.3s; }
-		body.idle #open { opacity: 0; pointer-events: none; }
+		#quick { position: fixed; top: 12px; left: 12px; z-index: 4; display: flex; gap: 8px; transition: opacity 0.3s; }
+		#quick button { font: inherit; font-weight: 700; color: #fff; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; cursor: pointer; }
+		#quick button[aria-pressed='true'], #panel button[aria-pressed='true'] { background: #b3261e; border-color: #b3261e; }
+		body.idle #quick { opacity: 0; pointer-events: none; }
 	</style>
 </head>
 <body>
@@ -74,15 +81,21 @@
 		<div id="caphit" title="Drag to move the captions"></div>
 		<div id="capgrip" title="Drag to change the width"></div>
 	</div>
+	<div id="paused"><img src="/brand/heartbeat-lockup-white.svg" alt="" /></div>
 	<div id="msg">Allow the camera to start.</div>
 
-	<button id="open" hidden>Settings</button>
+	<div id="quick" hidden>
+		<button id="open">Settings</button>
+		<button class="campause" title="P" aria-pressed="false">Pause camera</button>
+		<button class="sharepause" aria-pressed="false" hidden>Pause slides</button>
+	</div>
 	<div id="panel" role="dialog" aria-label="Camera with captions settings">
 		<div class="head"><strong>Camera with captions</strong><button id="hide" title="H or Esc">Minimise</button></div>
 		<div class="rows">
 			<span class="k">Camera</span>
 			<div class="v">
 				<select id="camera" title="Camera"></select>
+				<button class="campause" title="P" aria-pressed="false">Pause camera</button>
 				<label class="check"><input id="mirror" type="checkbox" /> Mirror</label>
 				<label class="check" id="camwrap" hidden><input id="corner" type="checkbox" /> Show with slides</label>
 			</div>
@@ -100,6 +113,7 @@
 				<input id="deckurl" type="text" placeholder="Google Slides link" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" />
 				<button id="gslides">Show</button>
 				<button id="window" title="PowerPoint, Keynote, a PDF…">Share a window</button>
+				<button class="sharepause" title="Viewers keep seeing the last picture while you find the next thing" aria-pressed="false" hidden>Pause slides</button>
 				<button id="stop" hidden>Stop slides</button>
 			</div>
 		</div>
@@ -109,7 +123,7 @@
 			<button id="full" title="F">Full screen</button>
 			<button id="copy" title="The link keeps these caption settings: bookmark it or send it">Copy link</button>
 			<span class="grow"></span>
-			<span class="note"><kbd>H</kbd> hide / show · <kbd>F</kbd> full screen</span>
+			<span class="note"><kbd>H</kbd> hide / show · <kbd>P</kbd> pause camera · <kbd>F</kbd> full screen</span>
 		</div>
 	</div>
 	<script type="module" src="/cam.js"></script>
