@@ -1,0 +1,230 @@
+// Home: "Which service?" (Drive recording, upload, or YouTube link) and the recent videos.
+import { api, say, ApiError } from './api.js';
+import { h, icon, fmtSize, fmtDate, toast, progressBar, setProgress, STATE_WORDS } from './ui.js';
+import { startUpload } from './upload.js';
+
+const YT = /(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:.*&)?v=|live\/|embed\/|shorts\/))([A-Za-z0-9_-]{11})/;
+const VIDEO_EXT = /\.(mp4|mov|m4v|mkv)$/i;
+const stripExt = (n) => n.replace(/\.[A-Za-z0-9]{2,4}$/, '');
+const isoDay = (v) => (/^\d{4}-\d{2}-\d{2}/.test(v || '') ? v.slice(0, 10) : '');
+
+export async function mountHome(root, ctx) {
+	root.replaceChildren(h('div', { class: 'intro' }, h('p', { class: 'muted', text: 'Loading…' })));
+	let recs = { items: [] };
+	let runners = [];
+	let jobs = [];
+	let loadError = null;
+	try {
+		[recs, { runners }, { jobs }] = await Promise.all([api('GET', '/recordings'), api('GET', '/runners'), api('GET', '/jobs')]);
+	} catch (e) {
+		loadError = say(e);
+	}
+	const online = runners.some((r) => r.online);
+	// Newest first: the runner lists Drive, but don't trust its order.
+	const items = [...recs.items].sort((a, b) => String(b.modified).localeCompare(String(a.modified)));
+
+	let option = items.length ? 'newest' : 'upload';
+	let upload = null;
+	let busy = false;
+
+	const title = h('input', { type: 'text', id: 'title', maxlength: 200, autocomplete: 'off' });
+	const date = h('input', { type: 'date', id: 'date' });
+	const ytUrl = h('input', { type: 'url', id: 'yt', placeholder: 'https://www.youtube.com/watch?v=…', autocomplete: 'off' });
+	const file = h('input', { type: 'file', id: 'file', accept: '.mp4,.mov,.m4v,.mkv,video/mp4,video/quicktime' });
+	const pickSel = h('select', { id: 'other', 'aria-label': 'Recording on Drive' }, items.map((it, i) => h('option', { value: it.id, text: `${it.name}${it.size ? ' · ' + fmtSize(it.size) : ''}` + (i === 0 ? ' (newest)' : '') })));
+	const err = h('p', { class: 'warnline', role: 'alert' });
+	const go = h('button', { type: 'button', class: 'btn primary' }, 'Next: get the English ready', icon('arrow', 18));
+	const upBar = progressBar(0);
+	const upText = h('p', { class: 'hint', 'aria-live': 'polite' });
+	const upCancel = h('button', { type: 'button', class: 'btn small ghost' }, 'Cancel upload');
+	const upBox = h('div', { class: 'opt', hidden: true }, upBar, h('div', { class: 'row' }, upText, upCancel));
+
+	const driveItem = () => (option === 'newest' ? items[0] : items.find((i) => i.id === pickSel.value));
+	function suggest() {
+		const it = driveItem();
+		if (option === 'newest' || option === 'drive') {
+			if (it) {
+				title.value = stripExt(it.name);
+				date.value = isoDay(it.modified);
+			}
+		} else if (option === 'upload') {
+			const f = file.files[0];
+			title.value = f ? stripExt(f.name) : '';
+			date.value = f?.lastModified ? new Date(f.lastModified).toLocaleDateString('en-CA') : '';
+		} else {
+			title.value = title.value || `Sunday service`;
+			date.value = date.value || '';
+		}
+	}
+
+	const opts = {
+		drive: h('div', { class: 'opt', hidden: true }, h('label', { class: 'field', for: 'other' }, 'Recording', pickSel)),
+		upload: h('div', { class: 'opt', hidden: true }, h('label', { class: 'field', for: 'file' }, 'Video file', file), upBox),
+		youtube: h('div', { class: 'opt', hidden: true }, h('label', { class: 'field', for: 'yt' }, 'YouTube link', ytUrl), h('p', { class: 'hint', text: 'It can fail if YouTube refuses the church computer. An upload or a Drive recording is more reliable.' })),
+	};
+
+	const newest = items[0];
+	const cardsDef = [
+		['newest', newest ? newest.name : 'Newest recording on Drive', newest ? `Stream recording on the HBC Media drive${newest.size ? ' · ' + fmtSize(newest.size) : ''}${newest.modified ? ' · ' + fmtDate(isoDay(newest.modified)) : ''}` : 'Nothing found yet. The church computer lists the Drive folder when it is on.', newest ? 'Newest' : null, !newest],
+		['drive', 'Another recording on Drive', items.length > 1 ? 'Pick any video in the shared drive' : 'No other recordings found', null, items.length < 2],
+		['upload', 'Upload a video file', 'MP4 or MOV, for example one downloaded from YouTube Studio', null, false],
+		['youtube', 'A YouTube link from our channel', 'Fetched by the church computer, so it needs to be switched on', null, false],
+	];
+	const cards = cardsDef.map(([id, name, meta, badge, off]) => {
+		const input = h('input', { type: 'radio', name: 'src', value: id, disabled: off || undefined, checked: id === option || undefined });
+		input.addEventListener('change', () => select(id));
+		return h('label', { class: 'card' + (off ? ' off' : '') }, input, h('span', { class: 'dot' }), h('span', { class: 'txt' }, h('b', { text: name }), h('span', { text: meta })), badge ? h('span', { class: 'badge', text: badge }) : null);
+	});
+	function select(id) {
+		option = id;
+		for (const [k, el] of Object.entries(opts)) el.hidden = k !== (id === 'newest' ? 'none' : id);
+		suggest();
+		err.textContent = '';
+	}
+	pickSel.addEventListener('change', suggest);
+	file.addEventListener('change', suggest);
+
+	upCancel.addEventListener('click', () => upload?.cancel());
+
+	go.addEventListener('click', async () => {
+		if (busy) return;
+		err.textContent = '';
+		const t = title.value.trim();
+		const d = date.value || undefined;
+		if (!t) return void (err.textContent = 'Give it a name first, so you can find it again.');
+		let source;
+		if (option === 'newest' || option === 'drive') {
+			const it = driveItem();
+			if (!it) return void (err.textContent = 'Choose a recording.');
+			source = { kind: 'drive', id: it.id };
+		} else if (option === 'youtube') {
+			const m = YT.exec(ytUrl.value.trim()) || (/^[A-Za-z0-9_-]{11}$/.test(ytUrl.value.trim()) ? [0, ytUrl.value.trim()] : null);
+			if (!m) return void (err.textContent = "That doesn't look like a YouTube video link.");
+			source = { kind: 'youtube', id: m[1] };
+		} else {
+			const f = file.files[0];
+			if (!f) return void (err.textContent = 'Choose a video file.');
+			if (!VIDEO_EXT.test(f.name)) return void (err.textContent = 'MP4 or MOV files only.');
+			if (f.size > 8 * 1024 ** 3) return void (err.textContent = 'Files can be up to 8 GB.');
+			return doUpload(f, t, d);
+		}
+		busy = true;
+		go.disabled = true;
+		try {
+			const { job } = await api('POST', '/jobs', { source, title: t, date: d });
+			ctx.go(`#/job/${job.id}`);
+		} catch (e) {
+			err.textContent = say(e);
+			busy = false;
+			go.disabled = false;
+		}
+	});
+
+	const beforeUnload = (e) => {
+		if (upload) e.preventDefault();
+	};
+	window.addEventListener('beforeunload', beforeUnload);
+
+	async function doUpload(f, t, d) {
+		busy = true;
+		go.disabled = true;
+		file.disabled = true;
+		upBox.hidden = false;
+		upText.textContent = 'Starting…';
+		upload = startUpload(f, {
+			title: t,
+			date: d,
+			onProgress: (p, done, parts) => {
+				setProgress(upBar, p);
+				upText.textContent = `${Math.round(p * 100)}% · ${fmtSize(f.size * p)} of ${fmtSize(f.size)}${parts > 1 ? ` · piece ${Math.min(done + 1, parts)} of ${parts}` : ''}. Keep this page open.`;
+			},
+		});
+		try {
+			const job = await upload.done;
+			upload = null;
+			ctx.go(`#/job/${job.id}`);
+		} catch (e) {
+			upload = null;
+			busy = false;
+			go.disabled = false;
+			file.disabled = false;
+			upBox.hidden = true;
+			if (e instanceof ApiError && e.status === -1) toast('Upload cancelled.');
+			else err.textContent = say(e) + ' The upload was cancelled; you can start it again.';
+		}
+	}
+
+	const runnerPill = h(
+		'p',
+		{ class: 'status', role: 'status' },
+		h('span', { class: 'dotlive' + (online ? '' : ' off') }),
+		online ? 'The church computer is on' : 'The church computer is off',
+	);
+	const runnerNote = online
+		? null
+		: h('p', { class: 'hint', text: 'Videos from Drive, uploads and YouTube links all wait for it. Pick one anyway: it starts by itself once the computer is switched on.' });
+
+	const recent = jobs.length
+		? h(
+				'section',
+				{ class: 'panel', 'aria-labelledby': 'recent' },
+				h('h2', { id: 'recent', text: 'Your recent videos' }),
+				h(
+					'ul',
+					{ class: 'recent' },
+					jobs.map((j) => {
+						const href = j.state === 'uploading' ? null : `#/job/${j.id}`;
+						const sub = [j.date ? fmtDate(j.date) : null, STATE_WORDS[j.state] || j.state, typeof j.progress === 'number' && j.progress > 0 && j.progress < 1 ? `${Math.round(j.progress * 100)}%` : null].filter(Boolean).join(' · ');
+						return h(
+							'li',
+							{},
+							h('div', { class: 't' }, h('b', { text: j.title }), h('span', { text: sub })),
+							j.state === 'failed' ? h('span', { class: 'badge red', text: 'Stopped' }) : null,
+							j.state === 'done' ? h('span', { class: 'badge ok', text: 'Done' }) : null,
+							href ? h('a', { class: 'btn small', href, 'aria-label': `Open ${j.title}` }, j.state === 'done' ? 'Open' : 'Continue') : null,
+						);
+					}),
+				),
+			)
+		: null;
+
+	root.replaceChildren(
+		h(
+			'div',
+			{ class: 'view' },
+			h('section', { class: 'intro' }, h('h1', { text: 'Which service?' }), h('p', { text: "Start from the recording the streaming computer saved to Drive: it's sharper than YouTube's copy and there's nothing to download. Subtitles are usually ready within an hour or two, including your checks." })),
+			loadError ? h('div', { class: 'note problem', role: 'alert', text: loadError }) : null,
+			h(
+				'div',
+				{ class: 'cols' },
+				h(
+					'div',
+					{ class: 'main' },
+					h('section', { 'aria-labelledby': 'src' }, h('h2', { id: 'src', text: 'Video', style: { marginBottom: '12px' } }), h('div', { class: 'cards', role: 'radiogroup', 'aria-labelledby': 'src' }, cards[0], cards[1], opts.drive, cards[2], opts.upload, cards[3], opts.youtube)),
+					h(
+						'section',
+						{ class: 'panel', 'aria-labelledby': 'about' },
+						h('h2', { id: 'about', text: 'Name it' }),
+						h('div', { class: 'ends' }, h('label', { class: 'field', for: 'title' }, 'Name', title), h('label', { class: 'field', for: 'date' }, 'Service date (used in the file name)', date)),
+					),
+				),
+				h(
+					'aside',
+					{},
+					h('section', { class: 'well', 'aria-label': 'The church computer' }, runnerPill, runnerNote, h('p', { class: 'hint', text: 'The English transcript is ready in about 5 minutes once it starts. Then you pick where the sermon starts and ends.' })),
+					err,
+					go,
+				),
+			),
+			recent,
+		),
+	);
+	select(option);
+
+	return {
+		destroy() {
+			window.removeEventListener('beforeunload', beforeUnload);
+			upload?.cancel();
+		},
+	};
+}

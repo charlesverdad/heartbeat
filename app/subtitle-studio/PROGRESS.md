@@ -18,7 +18,7 @@
       VideoToolbox q65 19 s / 85 MB / 0.9960 → x264 stays; a 100-min sermon burns in ~7.5 min
 - [x] 2 Worker /video (D1, R2, job/edit/runner API, epochs, Access)
 - [x] 3 Runner daemon (lease, stages, preflight, canary, launchd, failure tests)
-- [ ] 4 UI — WAIT for the design agent's canvas (claude.ai artifact 4r34L8LJDsekkR9H1xD5Bo, boards Video-*) to finish
+- [x] 4 UI (public/video, vanilla JS modules, no build; details below)
 - [x] 5 Delivery via rclone + yt_captions.py with receipts
 - [~] 6 Infra written and `tofu validate`d (terraform/subtitle-studio, deploy.sh); NOT applied — no prod apply/deploy without the user
 - [ ] 7 Acceptance run on a full recording
@@ -36,3 +36,34 @@
   usage reported; wiped the runner's job folder then restyled → re-fetched from R2, re-burned, delivered -r1.
 - Still open: UI (design canvas unchanged since version 1796910819-eea3; Video-Deliver board not drawn),
   provider eval, burn A/B timing, per-job spend cap and job rate limit (usage reported, not capped).
+
+## Step 4: UI (2026-12-11, built by Sonnet-5.5 from boards Video-Pick/English/Look/Deliver)
+Files: `public/video/` index.html, style.css, main.js (hash router, step bar, polling), pick.js, upload.js, video.js
+(progress + sermon span), english.js, look.js (style editor, reused for restyle), send.js, player.js, api.js, ui.js.
+Fonts and logo are copied from live-translate (the Worker is separate, so assets must live here). No CDN, no inline
+scripts, no inline style attributes (CSSOM only), so a strict CSP would work; the Worker sets none today.
+- Pick: Drive newest / another / upload (multipart, progress, cancel = DELETE) / YouTube link; runner on/off; recent jobs
+  list with Continue. Span picker + Play at each end (audio-32k.m4a, 15 s) shows when the job reaches `english`.
+- English: click-to-edit with base_hash, conflicts shown inline, Needs a look (resolver `suggest`/`words`/`options`),
+  "Change it everywhere" (diff of the suggestion, or Find + replace row) via /replace with remember, play a line,
+  No subtitle / Add subtitle (kind), checked-to bar.
+- Languages and style: fa/zh toggles, size/where/behind/colour, presets, live CSS preview over frames/NN.jpg.
+- Check and send: timeline, worth-a-second-look table from data.qa + sentences (fa/zh inline edit with en_hash),
+  every-line toggle, test clip + contact sheets, destinations, Send; progress; done (Drive path, tracks, publish, restyle).
+Decided by Sonnet-5.5:
+- No "Our watch page" option (DESIGN S4). Drive is always on (shown checked, locked). The YouTube tracks row is
+  information, not a choice: the runner uploads draft tracks whenever source_kind is youtube and ignores
+  `data.publish_tracks`, so a checkbox would lie. If a per-job opt-out is wanted, the runner should read it.
+- "Save as house style", "Keep as it is" (dismissed suggestions), the fixed-everywhere list and "checked to" are kept
+  in localStorage (per browser); no API exists.
+- .srt is built in the browser from sentences + translations (one cue per line, times relative to the sermon start);
+  the runner stores no .srt artifact and the Worker serves none.
+- Times in steps 2 and 4 are relative to the sermon start (match the burned video); step 1 uses recording time.
+- Step 2 is the default for an `english` job once the span was confirmed in this browser; otherwise step 1.
+- API.md said `publish?`; the Worker reads `publish_tracks`. Docs fixed, not code.
+Omitted vs boards (no backend): "Ready by about" estimate, emailed links, changing the Drive folder, Church word /
+Bible verse reasons in the check table (only QA reasons and Unsure), a real video player at the span ends (only
+frames + audio exist), Vazirmatn/Noto Sans TC webfonts in the preview (system stack instead).
+The Drive "link" is a path (runner reports `gdrive:folder/file`), shown with a Copy button.
+Verified locally (wrangler dev :8795, seeded D1/R2 in a scratch dir): all screens at 1440 and 820 wide, upload,
+edit conflict, replace, publish, retry display. Not exercised: a real runner end to end with this UI.
