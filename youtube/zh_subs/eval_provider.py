@@ -26,7 +26,8 @@ sys.path.insert(0, str(HERE))
 LINES_PER_WINDOW = 40
 CONTEXT = 3                      # as the runner's CONTEXT
 # USD per 1M tokens (input, output): Azure Global Standard list prices, looked up 2026-12-11.
-PRICES = {"gpt-5.4-mini": (0.75, 4.50), "gpt-4.1-mini": (0.40, 1.60)}
+PRICES = {"gpt-5.4-mini": (0.75, 4.50), "gpt-4.1-mini": (0.40, 1.60),
+          "gpt-6.2-astra": (8.00, 40.00), "gpt-6.2-sol": (2.00, 10.00)}  # astra: OpenAI list; Azure trackers disagree (4/20)
 SECTIONS = ("bible_books", "names", "theology", "church")
 
 

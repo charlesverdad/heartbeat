@@ -293,7 +293,8 @@ Logged per job.
   locked; later English edits re-translate only the edited lines.
 - ☐ **S4:** "Inside YouTube" means native caption tracks, uploaded as drafts.
   There is no overlay watch page, because YouTube's terms forbid it.
-- ☐ **S5:** The translation model is chosen by eval.
+- ☐ **S5:** The translation model is chosen by eval. Eval 2026-12-11 picked Azure
+  gpt-6.2-astra (decided by Opus 5.5); gpt-6.2-sol is the cheaper fallback. See PROGRESS step 0.
 - ☐ **S6:** `/video/*` is a separate Worker on the live-translate host, in
   `app/subtitle-studio`.
 - ☐ **S7:** v1 languages are Farsi and Traditional Chinese, one or both.

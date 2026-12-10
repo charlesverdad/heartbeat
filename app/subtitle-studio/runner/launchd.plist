@@ -20,7 +20,7 @@
 		<key>SUBS_DELIVER_TO</key><string>gdrive:HBC Media/Translated Sermons</string>
 		<key>SUBS_PROVIDER</key><string>azure</string>
 		<key>AZURE_OPENAI_ENDPOINT</key><string>https://hb-live-translate-oai.openai.azure.com/</string>
-		<key>AZURE_OPENAI_DEPLOYMENT</key><string>gpt-5.4-mini</string>
+		<key>AZURE_OPENAI_DEPLOYMENT</key><string>gpt-6.2-astra</string>
 	</dict>
 	<key>RunAtLoad</key><true/>
 	<key>KeepAlive</key><true/>

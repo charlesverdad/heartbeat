@@ -8,7 +8,13 @@
       gpt-4.1-mini unusable for fa (garbled, empty windows). Cost gpt-5.4-mini ≈ $0.07 / 240 lines / lang.
       Found + fixed a line-shift failure (en_head check, 3b19dc1). Verdict (Opus 5.5): gpt-5.4-mini is
       draft quality — fine to ship only through the human check; try a stronger model (Claude, or a full
-      gpt-5.x Azure deployment) before calling the default settled. Needs: Anthropic key, or OK to add a deployment.
+      gpt-5.x Azure deployment) before calling the default settled.
+      2026-12-11 eval3 (same 240 lines; Charles OK'd new deployments, f4dc3f3): Codex judge (shipped / model / tie)
+      fa astra 29/70/141, sol 62/62/116 · zh astra 23/105/112, sol 37/82/121. Second judge GLM-5.2 (partial
+      coverage) still favours shipped in every cell (fa astra 103/28/69, zh astra 76/65/49). Wrong meaning:
+      astra ~1% fa, 0% zh (Codex). Cost per 600-line sermon, both langs: astra ≈ $3.40 (list price unconfirmed,
+      maybe half), sol ≈ $1.00, 5.4-mini ≈ $0.36. DECIDED (Opus 5.5): default gpt-6.2-astra, sol as cheap
+      fallback; human check stays. Codex shares astra's family, so its astra numbers may flatter it.
 - [x] 1a service.py stage library, stable sentence ids, duration/loudness checks
 - [x] 1b language-agnostic cue builder (fa / zh-Hant / both), outputs byte-identical
 - [x] 1c --style JSON for bilingual_ass.py
