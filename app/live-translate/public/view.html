@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="vi">
+<html lang="vi" data-theme="dark">
 <head>
 	<meta charset="utf-8" />
 	<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
@@ -8,19 +8,76 @@
 	<link rel="icon" href="/brand/favicon.svg" type="image/svg+xml" />
 	<link rel="apple-touch-icon" href="/brand/apple-touch-icon.png" />
 	<link rel="stylesheet" href="/app.css" />
+	<link rel="stylesheet" href="/phone.css" />
+	<script>
+		// Before first paint: the saved screen choice (dark unless the reader chose light).
+		try { document.documentElement.dataset.theme = JSON.parse(localStorage.getItem('lt.view') || '{}').theme === 'light' ? 'light' : 'dark'; } catch {}
+	</script>
 </head>
 <body class="phone">
-	<header class="phonebar">
-		<img class="mark" src="/brand/heartbeat-mark-white.svg" alt="Heartbeat" />
-		<select id="lang" aria-label="Language"></select>
-		<span id="status" class="pill">…</span>
-		<span class="spacer"></span>
-		<button id="smaller" aria-label="Smaller text">A−</button>
-		<button id="bigger" aria-label="Bigger text">A+</button>
-		<label class="inline"><input id="show-en" type="checkbox" /> EN</label>
-	</header>
-	<main id="feed" class="feed" aria-live="polite"></main>
-	<button id="latest" class="latest" hidden aria-label="Jump to the latest">↓</button>
+	<!-- choose a language: first visit, or from the header -->
+	<section id="picker" class="picker" hidden>
+		<div class="pk-top">
+			<img class="pk-mark" src="/brand/heartbeat-mark-white.svg" alt="Heartbeat" />
+			<span id="pk-room">Live captions</span>
+		</div>
+		<div class="pk-head">
+			<h1>Choose your language</h1>
+			<p lang="vi">Chọn ngôn ngữ của bạn</p>
+			<p lang="fa" dir="rtl">زبان خود را انتخاب کنید</p>
+			<p lang="zh-Hant">選擇您的語言</p>
+		</div>
+		<nav id="pk-list" class="pk-list" aria-label="Languages"></nav>
+		<p class="pk-note">Captions are made by AI as the pastor speaks, so there may be mistakes. You can change language any time.</p>
+	</section>
+
+	<div id="reader">
+		<header class="phonebar">
+			<img class="mark" src="/brand/heartbeat-mark-white.svg" alt="Heartbeat" />
+			<button id="lang-btn" class="langbtn" aria-haspopup="dialog"><span id="lang-name" lang="vi">Tiếng Việt</span><span aria-hidden="true">▾</span></button>
+			<span id="status" class="pill">…</span>
+			<span class="spacer"></span>
+			<button id="aa" class="aa" aria-label="Text size and display" aria-haspopup="dialog">Aa</button>
+		</header>
+		<main id="feed" class="feed" aria-live="polite"></main>
+		<footer id="a2hs" class="a2hs" hidden>
+			<div class="a2hs-row">
+				<span class="t"><b id="a2hs-t">Coming back next week?</b><span id="a2hs-s">Add this page to your home screen</span></span>
+				<button id="a2hs-how">How</button>
+			</div>
+			<p id="a2hs-help" hidden></p>
+		</footer>
+		<button id="latest" class="latest" hidden>Back to live</button>
+	</div>
+
+	<!-- text and display -->
+	<div id="sheet-bg" class="sheet-bg" hidden></div>
+	<section id="sheet" class="sheet" role="dialog" aria-labelledby="sheet-title" hidden>
+		<span class="grab" aria-hidden="true"></span>
+		<h2 id="sheet-title">Text and display</h2>
+		<div class="s-row">
+			<span class="k" id="k-size">Text size</span>
+			<div class="sizer">
+				<button id="smaller" class="sm" aria-label="Smaller text">A</button>
+				<input id="size" type="range" min="16" max="44" step="2" aria-labelledby="k-size" />
+				<button id="bigger" class="lg" aria-label="Bigger text">A</button>
+			</div>
+		</div>
+		<div class="s-row between">
+			<span class="k"><span id="k-en">English under each line</span><small id="k-en2">Smaller, in grey</small></span>
+			<input id="show-en" type="checkbox" class="switch" aria-labelledby="k-en" />
+		</div>
+		<div class="s-row between">
+			<span class="k" id="k-screen">Screen</span>
+			<div class="seg" role="radiogroup" aria-labelledby="k-screen">
+				<button id="th-dark" role="radio" aria-checked="true">Dark</button>
+				<button id="th-light" role="radio" aria-checked="false">Light</button>
+			</div>
+		</div>
+		<button id="sheet-lang" class="s-link"><span id="k-lang">Language</span><span id="sheet-lang-name" lang="vi">Tiếng Việt</span><span aria-hidden="true">›</span></button>
+		<button id="sheet-done" class="done">Done</button>
+	</section>
+
 	<script type="module" src="/view.js"></script>
 </body>
 </html>
