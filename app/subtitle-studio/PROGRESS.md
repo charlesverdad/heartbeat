@@ -1,7 +1,14 @@
 # Subtitle Studio progress (for the keep-alive / next session)
 
 - [x] Design v1, reviewed by gpt-6-astra (Codex) and GLM-5.4; v2 written (DESIGN.md)
-- [ ] 0 Eval harness (provider.py + eval on past reviewed sermons)
+- [~] 0 Eval (youtube/zh_subs/eval_provider.py; outputs kept out of the repo). 240 lines/lang from two past
+      sermons vs shipped subtitles (Claude Opus + human touch-ups); blind A/B judged by gpt-6-astra:
+      fa: shipped better 140, gpt-5.4-mini better 44, tie 56 · zh: shipped 134, model 47, tie 59.
+      Meaning slips or worse: model ~15% of lines (wrong meaning ~4%) vs shipped ~5-7% (~0%).
+      gpt-4.1-mini unusable for fa (garbled, empty windows). Cost gpt-5.4-mini ≈ $0.07 / 240 lines / lang.
+      Found + fixed a line-shift failure (en_head check, 3b19dc1). Verdict (Opus 5.5): gpt-5.4-mini is
+      draft quality — fine to ship only through the human check; try a stronger model (Claude, or a full
+      gpt-5.x Azure deployment) before calling the default settled. Needs: Anthropic key, or OK to add a deployment.
 - [x] 1a service.py stage library, stable sentence ids, duration/loudness checks
 - [x] 1b language-agnostic cue builder (fa / zh-Hant / both), outputs byte-identical
 - [x] 1c --style JSON for bilingual_ass.py
