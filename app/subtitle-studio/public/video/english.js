@@ -211,8 +211,15 @@ export async function mountEnglish(root, ctx) {
 		try {
 			const r = await api('POST', `/jobs/${id}/edits`, { edits: [{ sid: s.sid, field, text, base_hash: s.hash }] });
 			if (r.conflicts.length) {
+				// The conflict payload has no base or suggestion, so take the whole line from the server.
 				const cur = r.conflicts[0].current;
 				if (cur) Object.assign(s, { text: cur.text ?? s.text, hash: cur.hash ?? s.hash, kind: cur.kind ?? s.kind });
+				try {
+					const fresh = (await loadSentences(id)).sentences.find((x) => x.sid === s.sid);
+					if (fresh) Object.assign(s, fresh);
+				} catch {
+					// keep what the conflict gave us
+				}
 				notes.set(s.sid, 'Someone changed this line just now. Their version is shown, and yours was not saved.');
 				return false;
 			}

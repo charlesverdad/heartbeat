@@ -71,3 +71,56 @@ export function startUpload(file, { title, date, onProgress }) {
 		},
 	};
 }
+
+// The one upload in flight lives here, not in a screen: moving around the app must not cancel it.
+// Screens and the header indicator subscribe to it. status: running | done | failed | cancelled.
+let current = null;
+const subs = new Set();
+const emit = () => subs.forEach((f) => f(current));
+
+export const currentUpload = () => current;
+export function onUpload(fn) {
+	subs.add(fn);
+	return () => subs.delete(fn);
+}
+
+/** Start the upload and track it. Throws if one is already running. */
+export function beginUpload(file, { title, date }) {
+	if (current?.status === 'running') throw new Error('an upload is already running');
+	const u = { name: file.name, title, date, size: file.size, p: 0, done: 0, parts: 1, status: 'running', job: null, error: null, cancel: () => {} };
+	current = u;
+	const c = startUpload(file, {
+		title,
+		date,
+		onProgress: (p, done, parts) => {
+			Object.assign(u, { p, done, parts });
+			emit();
+		},
+	});
+	u.cancel = c.cancel;
+	c.done.then(
+		(job) => {
+			Object.assign(u, { status: 'done', p: 1, job });
+			emit();
+		},
+		(e) => {
+			Object.assign(u, { status: e instanceof ApiError && e.status === -1 ? 'cancelled' : 'failed', error: e });
+			emit();
+		},
+	);
+	emit();
+	return u;
+}
+
+/** Forget a finished upload (never a running one). */
+export function dismissUpload(u) {
+	if (current === u && u.status !== 'running') {
+		current = null;
+		emit();
+	}
+}
+
+// A real page unload (reload, closing the tab, leaving the site) would lose it, so ask first.
+window.addEventListener('beforeunload', (e) => {
+	if (current?.status === 'running') e.preventDefault();
+});

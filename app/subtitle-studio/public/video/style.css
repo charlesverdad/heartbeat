@@ -42,6 +42,9 @@ ol, ul { list-style: none; }
 .top .logo img { height: 28px; display: block; }
 .top .where { font-size: 15px; font-weight: 600; letter-spacing: -0.02em; padding-left: 14px; border-left: 1px solid var(--line); }
 .top .spacer { flex: 1; }
+.upstat { display: flex; align-items: center; gap: 10px; font-size: 14px; font-weight: 600; padding: 4px 6px 4px 14px; border-radius: 999px; background: var(--muted); }
+.upstat[hidden] { display: none; }
+.upstat .problem { color: var(--bad, #b3261e); }
 .steps { display: flex; flex-wrap: wrap; gap: 4px; font-size: 14px; font-weight: 600; }
 .steps > * { padding: 8px 14px; border-radius: 999px; color: var(--text-3); text-decoration: none; }
 .steps a { color: var(--ink); }

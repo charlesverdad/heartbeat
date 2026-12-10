@@ -79,8 +79,8 @@ function span(root, ctx) {
 	let start = job.span_start ?? 0;
 	let end = job.span_end ?? dur;
 
-	const startIn = h('input', { type: 'text', id: 'start', inputmode: 'numeric', autocomplete: 'off' });
-	const endIn = h('input', { type: 'text', id: 'end', inputmode: 'numeric', autocomplete: 'off' });
+	const startIn = h('input', { type: 'text', id: 'start', autocomplete: 'off' });
+	const endIn = h('input', { type: 'text', id: 'end', autocomplete: 'off' });
 	const startPlay = h('button', { type: 'button', class: 'btn' }, icon('play'), 'Play');
 	const endPlay = h('button', { type: 'button', class: 'btn' }, icon('play'), 'Play');
 	const bar = h('div', { class: 'span-bar', 'aria-hidden': 'true' });

@@ -10,6 +10,7 @@ import { mountVideo } from './video.js';
 import { mountEnglish } from './english.js';
 import { mountLook } from './look.js';
 import { mountSend } from './send.js';
+import { currentUpload, onUpload, dismissUpload } from './upload.js';
 
 const app = document.getElementById('app');
 const stepsEl = document.getElementById('steps');
@@ -69,37 +70,57 @@ function renderSteps(current, job) {
 
 function apply(job, online) {
 	const prev = ctx.job;
+	// A late answer for a job that is no longer open must not become the open job.
+	if (!prev || prev.id !== job.id) return;
 	ctx.job = job;
 	ctx.online = online;
-	if (!prev || prev.id !== job.id) return;
 	if (prev.state !== job.state || prev.failed_stage !== job.failed_stage) handle();
 	else view?.mod?.update?.(ctx);
 }
 
+let gen = 0; // each route change takes a number; an older one that is still awaiting must give up
+let onHome = true;
+
 async function handle() {
+	const my = ++gen;
+	const superseded = () => my !== gen;
 	clearTimeout(timer);
 	const parts = location.hash.replace(/^#\/?/, '').split('/');
 	document.querySelector('.toast')?.remove();
-	if (parts[0] !== 'job' || !parts[1]) {
+	onHome = parts[0] !== 'job' || !parts[1];
+	drawUpload();
+	if (onHome) {
 		view?.mod?.destroy?.();
+		view = null;
 		ctx.job = null;
 		renderSteps('video', null);
-		view = { key: 'home', mod: await mountHome(app, ctx) };
+		const root = h('div');
+		app.replaceChildren(root);
+		const mod = await mountHome(root, ctx);
+		if (superseded()) return mod?.destroy?.();
+		view = { key: 'home', mod };
 		return;
 	}
 	const id = parts[1];
 	if (!ctx.job || ctx.job.id !== id) {
+		let r;
 		try {
-			const r = await api('GET', `/jobs/${id}`);
-			ctx.job = r.job;
-			ctx.online = r.runner_online;
+			r = await api('GET', `/jobs/${id}`);
 		} catch (e) {
+			if (superseded()) return;
 			view?.mod?.destroy?.();
 			view = null;
+			ctx.job = null;
 			renderSteps('video', null);
 			app.replaceChildren(h('div', { class: 'intro' }, h('h1', { text: "Can't open that video" }), h('p', { text: say(e) }), h('a', { href: '#/' }, 'Back to the start')));
 			return;
 		}
+		if (superseded()) return;
+		// Whatever was mounted belonged to another job: take it down before ctx points elsewhere.
+		view?.mod?.destroy?.();
+		view = null;
+		ctx.job = r.job;
+		ctx.online = r.runner_online;
 	}
 	const name = pickView(ctx.job, parts[2]);
 	const key = `${id}:${name}:${ctx.job.state}:${ctx.job.failed_stage || ''}`;
@@ -110,10 +131,39 @@ async function handle() {
 		const root = h('div', { class: 'view' });
 		app.replaceChildren(root);
 		window.scrollTo(0, 0);
-		view = { key, mod: await MODS[name](root, ctx) };
+		const mod = await MODS[name](root, ctx);
+		if (superseded()) return mod?.destroy?.();
+		view = { key, mod };
 	}
 	schedulePoll();
 }
+
+// The upload outlives screens, so its progress shows in the header wherever you are.
+// (On the home screen its own box shows progress, so only a finished one appears here.)
+const upstat = document.getElementById('upstat');
+function drawUpload() {
+	const u = currentUpload();
+	if (!u || (u.status === 'running' && onHome) || u.status === 'cancelled') return upstat.replaceChildren(), void (upstat.hidden = true);
+	upstat.hidden = false;
+	if (u.status === 'running') {
+		upstat.replaceChildren(
+			h('span', { class: 'upstat-t', role: 'status', text: `Uploading… ${Math.round(u.p * 100)}%` }),
+			h('button', { type: 'button', class: 'link', onclick: () => confirm('Stop this upload? What has been sent so far is thrown away.') && u.cancel() }, 'Cancel'),
+		);
+	} else if (u.status === 'done') {
+		upstat.replaceChildren(h('span', { class: 'upstat-t', role: 'status', text: 'Upload finished.' }), h('a', { class: 'btn small', href: `#/job/${u.job.id}`, onclick: () => dismissUpload(u) }, 'Open it'), h('button', { type: 'button', class: 'link', onclick: () => dismissUpload(u) }, 'Dismiss'));
+	} else {
+		upstat.replaceChildren(h('span', { class: 'upstat-t problem', role: 'alert', text: 'Upload failed.' }), h('button', { type: 'button', class: 'link', onclick: () => dismissUpload(u) }, 'Dismiss'));
+	}
+}
+onUpload((u) => {
+	// Home reports a cancel itself while it is open.
+	if (u?.status === 'cancelled' && !onHome) {
+		dismissUpload(u);
+		toast('Upload cancelled.');
+	}
+	drawUpload();
+});
 
 function schedulePoll() {
 	clearTimeout(timer);

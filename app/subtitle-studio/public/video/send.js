@@ -183,7 +183,14 @@ async function check(root, ctx) {
 				const r = await api('POST', `/jobs/${id}/edits`, { edits: [{ sid: s.sid, field: lang, text: t, base_hash: tr.hash, en_hash: s.hash }] });
 				if (r.conflicts.length) {
 					const cur = r.conflicts[0].current;
-					if (cur) Object.assign(tr, { text: cur.text, hash: cur.hash });
+					if (cur) Object.assign(tr, { text: cur.text, hash: cur.hash, stale: false });
+					try {
+						// Refresh the whole line (base, English, stale flag) so the flags match what is shown.
+						const fresh = (await loadSentences(id)).sentences.find((x) => x.sid === s.sid);
+						if (fresh) Object.assign(s, fresh);
+					} catch {
+						// keep what the conflict gave us
+					}
 					notes.set(s.sid, 'This line was changed just now by someone else. Their version is shown; yours was not saved.');
 				} else {
 					Object.assign(tr, { text: t, hash: await textHash(t), stale: false });

@@ -1,7 +1,7 @@
 // Home: "Which service?" (Drive recording, upload, or YouTube link) and the recent videos.
-import { api, say, ApiError } from './api.js';
+import { api, say } from './api.js';
 import { h, icon, fmtSize, fmtDate, toast, progressBar, setProgress, STATE_WORDS } from './ui.js';
-import { startUpload } from './upload.js';
+import { beginUpload, currentUpload, onUpload, dismissUpload } from './upload.js';
 
 const YT = /(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:.*&)?v=|live\/|embed\/|shorts\/))([A-Za-z0-9_-]{11})/;
 const VIDEO_EXT = /\.(mp4|mov|m4v|mkv)$/i;
@@ -24,7 +24,6 @@ export async function mountHome(root, ctx) {
 	const items = [...recs.items].sort((a, b) => String(b.modified).localeCompare(String(a.modified)));
 
 	let option = items.length ? 'newest' : 'upload';
-	let upload = null;
 	let busy = false;
 
 	const title = h('input', { type: 'text', id: 'title', maxlength: 200, autocomplete: 'off' });
@@ -84,7 +83,9 @@ export async function mountHome(root, ctx) {
 	pickSel.addEventListener('change', suggest);
 	file.addEventListener('change', suggest);
 
-	upCancel.addEventListener('click', () => upload?.cancel());
+	upCancel.addEventListener('click', () => {
+		if (confirm('Stop this upload? What has been sent so far is thrown away.')) currentUpload()?.cancel();
+	});
 
 	go.addEventListener('click', async () => {
 		if (busy) return;
@@ -120,38 +121,42 @@ export async function mountHome(root, ctx) {
 		}
 	});
 
-	const beforeUnload = (e) => {
-		if (upload) e.preventDefault();
-	};
-	window.addEventListener('beforeunload', beforeUnload);
-
-	async function doUpload(f, t, d) {
+	function showUpload(u) {
+		setProgress(upBar, u.p);
+		upText.textContent = `${Math.round(u.p * 100)}% · ${fmtSize(u.size * u.p)} of ${fmtSize(u.size)}${u.parts > 1 ? ` · piece ${Math.min(u.done + 1, u.parts)} of ${u.parts}` : ''}. You can look around; keep this tab open.`;
+	}
+	function lockForUpload(u) {
 		busy = true;
 		go.disabled = true;
 		file.disabled = true;
 		upBox.hidden = false;
-		upText.textContent = 'Starting…';
-		upload = startUpload(f, {
-			title: t,
-			date: d,
-			onProgress: (p, done, parts) => {
-				setProgress(upBar, p);
-				upText.textContent = `${Math.round(p * 100)}% · ${fmtSize(f.size * p)} of ${fmtSize(f.size)}${parts > 1 ? ` · piece ${Math.min(done + 1, parts)} of ${parts}` : ''}. Keep this page open.`;
-			},
-		});
+		showUpload(u);
+	}
+	// Follow the upload held at app level. It carries on when this screen is gone.
+	function follow(u) {
+		if (!u || !busy) return;
+		if (u.status === 'running') return showUpload(u);
+		busy = false;
+		go.disabled = false;
+		file.disabled = false;
+		upBox.hidden = true;
+		dismissUpload(u);
+		if (u.status === 'done') ctx.go(`#/job/${u.job.id}`);
+		else if (u.status === 'cancelled') toast('Upload cancelled.');
+		else err.textContent = say(u.error) + ' The upload was cancelled; you can start it again.';
+	}
+	const unsub = onUpload(follow);
+
+	function doUpload(f, t, d) {
+		let u;
 		try {
-			const job = await upload.done;
-			upload = null;
-			ctx.go(`#/job/${job.id}`);
-		} catch (e) {
-			upload = null;
-			busy = false;
-			go.disabled = false;
-			file.disabled = false;
-			upBox.hidden = true;
-			if (e instanceof ApiError && e.status === -1) toast('Upload cancelled.');
-			else err.textContent = say(e) + ' The upload was cancelled; you can start it again.';
+			u = beginUpload(f, { title: t, date: d });
+		} catch {
+			err.textContent = 'An upload is already running. Wait for it to finish, or cancel it first.';
+			return;
 		}
+		lockForUpload(u);
+		upText.textContent = 'Starting…';
 	}
 
 	const runnerPill = h(
@@ -219,12 +224,22 @@ export async function mountHome(root, ctx) {
 			recent,
 		),
 	);
+	// Back on this screen while an upload runs: pick its progress up again.
+	const running = currentUpload();
+	if (running?.status === 'running') {
+		option = 'upload';
+		for (const c of root.querySelectorAll('input[name=src]')) c.checked = c.value === 'upload';
+		lockForUpload(running);
+	}
 	select(option);
+	if (running?.status === 'running') {
+		title.value = running.title;
+		date.value = running.date || '';
+	}
 
 	return {
 		destroy() {
-			window.removeEventListener('beforeunload', beforeUnload);
-			upload?.cancel();
+			unsub();
 		},
 	};
 }
