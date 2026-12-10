@@ -1,0 +1,384 @@
+// Subtitle Studio: the /video part of the live-translation site.
+//
+// The Worker keeps jobs, edits and small files and serves the pages. All heavy work
+// (fetching the recording, Whisper, translation, burning, Drive and YouTube delivery)
+// happens on a runner: a daemon on a church Mac that polls /video/api/runner/*.
+// See DESIGN.md and API.md.
+
+import { verifyAccess } from './access.mjs';
+import { HttpError, json, readJson, randomId, sha256hex, safeEqual, validateStyle, checkKey, YOUTUBE_ID, DRIVE_ID } from './util.mjs';
+import * as S from './store.mjs';
+
+const BASE = '/video';
+const MAX_UPLOAD = 8 * 1024 ** 3;
+const PART_SIZE = 64 * 1024 ** 2; // under the Worker request-body limit
+const ONLINE_MS = 90_000;
+
+export default {
+	async fetch(request, env, ctx) {
+		try {
+			return await route(request, env, ctx);
+		} catch (e) {
+			if (e instanceof HttpError) return json({ error: e.message, code: e.code }, e.status);
+			console.error('unhandled', e?.stack || e);
+			return json({ error: 'internal error' }, 500);
+		}
+	},
+};
+
+export async function route(request, env, ctx, now = Date.now()) {
+	const url = new URL(request.url);
+	let path = url.pathname;
+	if (path !== BASE && !path.startsWith(BASE + '/')) throw new HttpError(404, 'not found');
+	path = path.slice(BASE.length) || '/';
+
+	if (path.startsWith('/api/runner/')) return runnerApi(request, env, path.slice('/api/runner'.length), now);
+
+	const who = await verifyAccess(request, env);
+	if (!who) throw new HttpError(401, 'sign in through Cloudflare Access');
+
+	if (path.startsWith('/api/')) {
+		if (request.method !== 'GET' && request.method !== 'HEAD') {
+			// Access cookies ride along on cross-site requests; a mutation must come from our own pages.
+			const origin = request.headers.get('origin');
+			if (!origin || origin !== url.origin) throw new HttpError(403, 'bad origin');
+		}
+		return pageApi(request, env, path.slice(4), who, now);
+	}
+	if (env.ASSETS) {
+		// Pages: /video/ -> /video/index.html etc. Assets live under public/video/.
+		const assetUrl = new URL(url);
+		if (assetUrl.pathname.endsWith('/')) assetUrl.pathname += 'index.html';
+		const res = await env.ASSETS.fetch(new Request(assetUrl, request));
+		if (res.status !== 404) return res;
+	}
+	throw new HttpError(404, 'not found');
+}
+
+const m = (path, re) => path.match(re);
+
+// ---------------------------------------------------------------- pages
+
+async function pageApi(request, env, path, who, now) {
+	const db = env.DB;
+	const method = request.method;
+	let r;
+
+	if (path === '/jobs' && method === 'GET') {
+		const { results } = await db
+			.prepare('SELECT id, title, date, source_kind, state, failed_stage, progress, created_by, created_at, updated_at, runner, langs, render_rev, rev FROM jobs ORDER BY created_at DESC LIMIT 50')
+			.all();
+		return json({ jobs: results.map((j) => ({ ...j, langs: j.langs ? JSON.parse(j.langs) : null })) });
+	}
+	if (path === '/jobs' && method === 'POST') {
+		const body = await readJson(request);
+		const job = await createJob(db, body, who.email, now);
+		return json({ job: S.publicJob(job) }, 201);
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})$/)) && method === 'GET') {
+		const job = await S.getJob(db, r[1]);
+		return json({ job: S.publicJob(job), runner_online: await anyRunnerOnline(db, now) });
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/sentences$/)) && method === 'GET') {
+		const job = await S.getJob(db, r[1]);
+		const { sentences, translations } = await S.exportJob(db, job);
+		const tr = new Map();
+		for (const t of translations) {
+			const o = tr.get(t.sid) || {};
+			o[t.lang] = { text: t.text, stale: false, source: t.source, hash: null };
+			tr.set(t.sid, o);
+		}
+		// Translation hash for conflict checks, and whether it still matches today's English.
+		const { results: th } = await db.prepare('SELECT sid, lang, hash, en_hash FROM translations WHERE job = ?').bind(job.id).all();
+		const enHash = new Map(sentences.map((s) => [s.sid, s.hash]));
+		for (const t of th) {
+			const o = tr.get(t.sid)?.[t.lang];
+			if (o) Object.assign(o, { hash: t.hash, stale: t.en_hash !== enHash.get(t.sid) });
+		}
+		return json({ rev: job.rev, sentences: sentences.map((s) => ({ ...s, tr: tr.get(s.sid) || {} })) });
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/edits$/)) && method === 'POST') {
+		const body = await readJson(request);
+		return json(await S.applyEdits(db, r[1], body.edits, who.email, now));
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/replace$/)) && method === 'POST') {
+		const body = await readJson(request);
+		return json(await S.replaceAll(db, r[1], body.find, body.replace, { remember: !!body.remember, author: who.email, now }));
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/span$/)) && method === 'POST') {
+		const body = await readJson(request);
+		return json({ job: S.publicJob(await S.setSpan(db, r[1], body.start, body.end, now)) });
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/advance$/)) && method === 'POST') {
+		const body = await readJson(request);
+		const clean = { publish_tracks: !!body.publish_tracks };
+		if (body.from === 'style') clean.style = validateStyle(body.style);
+		return json({ job: S.publicJob(await S.advance(db, r[1], String(body.from), clean, now)) });
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/retry$/)) && method === 'POST') {
+		return json({ job: S.publicJob(await S.retry(db, r[1], now)) });
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/restyle$/)) && method === 'POST') {
+		const body = await readJson(request);
+		return json({ job: S.publicJob(await S.restyle(db, r[1], validateStyle(body.style), now)) });
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/publish-tracks$/)) && method === 'POST') {
+		return json({ job: S.publicJob(await S.publishTracks(db, r[1], now)) });
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/artifact\/(.+)$/)) && (method === 'GET' || method === 'HEAD')) {
+		await S.getJob(db, r[1]);
+		const key = checkKey(r[2]);
+		if (key.startsWith('source')) throw new HttpError(404, 'not found'); // the raw upload is the runner's
+		return serveObject(env, `jobs/${r[1]}/${key}`, request);
+	}
+	if (path === '/uploads' && method === 'POST') return startUpload(request, env, who, now);
+	if ((r = m(path, /^\/uploads\/([0-9a-f]{32})\/(\d{1,5})$/)) && method === 'PUT') return putPart(request, env, r[1], Number(r[2]));
+	if ((r = m(path, /^\/uploads\/([0-9a-f]{32})\/complete$/)) && method === 'POST') return completeUpload(request, env, r[1], now);
+	if (path === '/recordings' && method === 'GET') {
+		const row = await db.prepare(`SELECT value, at FROM kv WHERE key = 'recordings'`).first();
+		return json({ items: row ? JSON.parse(row.value) : [], at: row?.at ?? null });
+	}
+	if (path === '/words' && method === 'GET') {
+		const { results } = await db.prepare('SELECT from_text, to_text, added_by, at FROM words ORDER BY at DESC').all();
+		return json({ words: results });
+	}
+	if (path === '/runners' && method === 'GET') {
+		const { results } = await db.prepare('SELECT name, version, git_commit, busy_heavy, disk_free_gb, last_seen, revoked FROM runners').all();
+		return json({ runners: results.map((x) => ({ ...x, online: !x.revoked && now - (x.last_seen || 0) < ONLINE_MS })) });
+	}
+	throw new HttpError(404, 'not found');
+}
+
+async function anyRunnerOnline(db, now) {
+	const r = await db.prepare('SELECT 1 FROM runners WHERE revoked = 0 AND last_seen > ? LIMIT 1').bind(now - ONLINE_MS).first();
+	return !!r;
+}
+
+async function createJob(db, body, email, now) {
+	const src = body.source || {};
+	const title = String(body.title || '').trim().slice(0, 200);
+	if (!title) throw new HttpError(400, 'title');
+	const date = body.date && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : null;
+	if (src.kind === 'youtube') {
+		if (!YOUTUBE_ID.test(src.id || '')) throw new HttpError(400, 'not a YouTube video id');
+	} else if (src.kind === 'drive') {
+		// Only recordings the runner listed: the runner is never pointed at an arbitrary file.
+		if (!DRIVE_ID.test(src.id || '')) throw new HttpError(400, 'bad Drive id');
+		const row = await db.prepare(`SELECT value FROM kv WHERE key = 'recordings'`).first();
+		const items = row ? JSON.parse(row.value) : [];
+		if (!items.some((it) => it.id === src.id)) throw new HttpError(400, 'that recording is not in the recordings folder');
+	} else {
+		throw new HttpError(400, 'source.kind must be drive or youtube (uploads go through /uploads)');
+	}
+	const id = randomId();
+	await db
+		.prepare(`INSERT INTO jobs (id, title, date, source_kind, source_id, state, created_by, created_at, updated_at) VALUES (?,?,?,?,?, 'fetching', ?,?,?)`)
+		.bind(id, title, date, src.kind, src.id, email, now, now)
+		.run();
+	return S.getJob(db, id);
+}
+
+async function startUpload(request, env, who, now) {
+	const body = await readJson(request);
+	const size = Number(body.size);
+	if (!Number.isFinite(size) || size <= 0 || size > MAX_UPLOAD) throw new HttpError(413, 'files up to 8 GB');
+	const ext = /\.(mp4|mov|m4v|mkv)$/i.exec(String(body.name || ''))?.[1]?.toLowerCase();
+	if (!ext) throw new HttpError(400, 'MP4 or MOV files only');
+	const title = String(body.title || body.name).trim().slice(0, 200);
+	const date = body.date && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : null;
+	const id = randomId();
+	const key = `jobs/${id}/source.${ext}`;
+	const mp = await env.MEDIA.createMultipartUpload(key);
+	await env.DB.batch([
+		env.DB.prepare(`INSERT INTO jobs (id, title, date, source_kind, source_id, state, created_by, created_at, updated_at) VALUES (?,?,?, 'upload', ?, 'uploading', ?,?,?)`).bind(
+			id,
+			title,
+			date,
+			`source.${ext}`,
+			who.email,
+			now,
+			now,
+		),
+		env.DB.prepare('INSERT INTO uploads (job, upload_id, r2_key, size) VALUES (?,?,?,?)').bind(id, mp.uploadId, key, size),
+	]);
+	return json({ job_id: id, part_size: PART_SIZE, parts: Math.ceil(size / PART_SIZE) }, 201);
+}
+
+async function uploadRow(env, job) {
+	const up = await env.DB.prepare('SELECT * FROM uploads WHERE job = ? AND done = 0').bind(job).first();
+	if (!up) throw new HttpError(404, 'no upload in progress');
+	return up;
+}
+
+async function putPart(request, env, job, n) {
+	const up = await uploadRow(env, job);
+	if (n < 1 || n > Math.ceil(up.size / PART_SIZE)) throw new HttpError(400, 'part number');
+	const len = Number(request.headers.get('content-length') || 0);
+	if (!len || len > PART_SIZE) throw new HttpError(413, 'part size');
+	const part = await env.MEDIA.resumeMultipartUpload(up.r2_key, up.upload_id).uploadPart(n, request.body);
+	return json({ n, etag: part.etag });
+}
+
+async function completeUpload(request, env, job, now) {
+	const up = await uploadRow(env, job);
+	const body = await readJson(request);
+	const parts = (body.parts || []).map((p) => ({ partNumber: Number(p.n), etag: String(p.etag) }));
+	if (!parts.length) throw new HttpError(400, 'parts');
+	await env.MEDIA.resumeMultipartUpload(up.r2_key, up.upload_id).complete(parts);
+	await env.DB.batch([
+		env.DB.prepare('UPDATE uploads SET done = 1 WHERE job = ?').bind(job),
+		env.DB.prepare(`UPDATE jobs SET state = 'fetching', updated_at = ? WHERE id = ? AND state = 'uploading'`).bind(now, job),
+	]);
+	return json({ job: S.publicJob(await S.getJob(env.DB, job)) });
+}
+
+const TYPES = { json: 'application/json', jpg: 'image/jpeg', png: 'image/png', m4a: 'audio/mp4', mp4: 'video/mp4', srt: 'text/plain; charset=utf-8', ass: 'text/plain; charset=utf-8' };
+
+async function serveObject(env, key, request) {
+	const range = request.headers.get('range');
+	let opts = {};
+	const rm = range && /^bytes=(\d+)-(\d*)$/.exec(range);
+	if (rm) opts = { range: rm[2] ? { offset: Number(rm[1]), length: Number(rm[2]) - Number(rm[1]) + 1 } : { offset: Number(rm[1]) } };
+	const obj = await env.MEDIA.get(key, opts);
+	if (!obj) throw new HttpError(404, 'not found');
+	const headers = new Headers({ 'content-type': TYPES[key.split('.').pop()] || 'application/octet-stream', 'accept-ranges': 'bytes', 'cache-control': 'private, max-age=60' });
+	if (rm && obj.range) {
+		const start = obj.range.offset ?? 0;
+		const end = start + (obj.range.length ?? obj.size - start) - 1;
+		headers.set('content-range', `bytes ${start}-${end}/${obj.size}`);
+		headers.set('content-length', String(end - start + 1));
+		return new Response(request.method === 'HEAD' ? null : obj.body, { status: 206, headers });
+	}
+	headers.set('content-length', String(obj.size));
+	return new Response(request.method === 'HEAD' ? null : obj.body, { headers });
+}
+
+// ---------------------------------------------------------------- runners
+
+async function runnerAuth(request, env) {
+	const h = request.headers.get('authorization') || '';
+	const mt = /^Bearer ([a-z0-9-]{1,40})\.([A-Za-z0-9_-]{20,200})$/.exec(h);
+	if (!mt) throw new HttpError(401, 'runner token');
+	const row = await env.DB.prepare('SELECT * FROM runners WHERE name = ?').bind(mt[1]).first();
+	if (!row || row.revoked || !safeEqual(row.token_hash, await sha256hex(mt[2]))) throw new HttpError(401, 'runner token');
+	return row;
+}
+
+function versionOk(have, min) {
+	if (!min) return true;
+	const p = (v) => String(v || '0').split('.').map((x) => parseInt(x, 10) || 0);
+	const a = p(have);
+	const b = p(min);
+	for (let i = 0; i < Math.max(a.length, b.length); i++) {
+		if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
+	}
+	return true;
+}
+
+async function runnerApi(request, env, path, now) {
+	const runner = await runnerAuth(request, env);
+	const db = env.DB;
+	const method = request.method;
+	let r;
+
+	if (path === '/heartbeat' && method === 'POST') {
+		const b = await readJson(request);
+		await db
+			.prepare('UPDATE runners SET version = ?, git_commit = ?, busy_heavy = ?, disk_free_gb = ?, last_seen = ? WHERE name = ?')
+			.bind(String(b.version || '').slice(0, 40), String(b.commit || '').slice(0, 64), b.busy_heavy ? 1 : 0, Number(b.disk_free_gb) || null, now, runner.name)
+			.run();
+		return json({ ok: true, min_version: env.MIN_RUNNER_VERSION || null });
+	}
+	if (path === '/claim' && method === 'POST') {
+		const b = await readJson(request);
+		if (!versionOk(runner.version, env.MIN_RUNNER_VERSION)) throw new HttpError(426, `runner ${runner.version} is older than ${env.MIN_RUNNER_VERSION}: update it`);
+		await db.prepare('UPDATE runners SET last_seen = ? WHERE name = ?').bind(now, runner.name).run();
+		const job = await S.claim(db, runner.name, { heavyOk: !!b.heavy_ok, now });
+		if (!job) return new Response(null, { status: 204 });
+		return json({ job: { ...S.publicJob(job), epoch: job.epoch }, epoch: job.epoch });
+	}
+	if (path === '/recordings' && method === 'PUT') {
+		const b = await readJson(request);
+		if (!Array.isArray(b.items) || b.items.length > 500) throw new HttpError(400, 'items');
+		const items = b.items
+			.filter((it) => DRIVE_ID.test(it.id || ''))
+			.map((it) => ({ id: it.id, name: String(it.name || '').slice(0, 200), size: Number(it.size) || null, duration: Number(it.duration) || null, modified: String(it.modified || '').slice(0, 40) }));
+		await db.prepare(`INSERT INTO kv (key, value, at) VALUES ('recordings', ?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, at = excluded.at`).bind(JSON.stringify(items), now).run();
+		return json({ ok: true, count: items.length });
+	}
+	if (path === '/words' && method === 'GET') {
+		const { results } = await db.prepare('SELECT from_text, to_text FROM words ORDER BY id').all();
+		return json({ words: results });
+	}
+
+	if (!(r = m(path, /^\/jobs\/([0-9a-f]{32})\/(.+)$/))) throw new HttpError(404, 'not found');
+	const id = r[1];
+	const rest = r[2];
+
+	if (rest === 'renew' && method === 'POST') {
+		const b = await readJson(request);
+		await S.renew(db, id, runner.name, Number(b.epoch), now);
+		return json({ ok: true });
+	}
+	if (rest === 'report' && method === 'POST') {
+		const b = await readJson(request);
+		const job = await S.report(db, id, runner.name, b, now);
+		return json({ job: S.publicJob(job) });
+	}
+	if (rest === 'export' && method === 'GET') {
+		const job = await S.fenced(db, id, runner.name, request.headers.get('x-epoch'));
+		return json({ ...(await S.exportJob(db, job)), epoch: job.epoch });
+	}
+	if (rest === 'sentences' && method === 'PUT') {
+		const b = await readJson(request, 20_000_000);
+		const job = await S.fenced(db, id, runner.name, b.epoch);
+		return json({ count: await S.putSentences(db, job, b.sentences) });
+	}
+	if (rest === 'suggestions' && method === 'PUT') {
+		const b = await readJson(request, 20_000_000);
+		const job = await S.fenced(db, id, runner.name, b.epoch);
+		return json({ count: await S.putSuggestions(db, job, b.items) });
+	}
+	if (rest === 'translations' && method === 'PUT') {
+		const b = await readJson(request, 20_000_000);
+		const job = await S.fenced(db, id, runner.name, b.epoch);
+		return json(await S.putTranslations(db, job, String(b.lang), b.items, now));
+	}
+	if (rest === 'delivery' && method === 'POST') {
+		const b = await readJson(request);
+		const job = await S.fenced(db, id, runner.name, b.epoch);
+		if (!['drive', 'yt'].includes(b.kind) || !['intent', 'done'].includes(b.state)) throw new HttpError(400, 'delivery');
+		const rev = job.render_rev ?? job.rev;
+		await db
+			.prepare(
+				`INSERT INTO deliveries (job, kind, lang, rev, key, state, ref, at) VALUES (?,?,?,?,?,?,?,?)
+				 ON CONFLICT (job, kind, lang, rev) DO UPDATE SET key = excluded.key, state = excluded.state, ref = COALESCE(excluded.ref, deliveries.ref), at = excluded.at`,
+			)
+			.bind(id, b.kind, String(b.lang || ''), rev, String(b.key || '').slice(0, 300), b.state, b.ref ? String(b.ref).slice(0, 300) : null, now)
+			.run();
+		return json({ ok: true, rev });
+	}
+	if (rest === 'deliveries' && method === 'GET') {
+		await S.fenced(db, id, runner.name, request.headers.get('x-epoch'));
+		const { results } = await db.prepare('SELECT * FROM deliveries WHERE job = ?').bind(id).all();
+		return json({ deliveries: results });
+	}
+	let a;
+	if ((a = /^artifact\/(.+)$/.exec(rest))) {
+		const key = checkKey(a[1]);
+		if (method === 'GET' || method === 'HEAD') {
+			await S.getJob(db, id);
+			return serveObject(env, `jobs/${id}/${key}`, request);
+		}
+		await S.fenced(db, id, runner.name, request.headers.get('x-epoch'));
+		if (method === 'PUT') {
+			const obj = await env.MEDIA.put(`jobs/${id}/${key}`, request.body);
+			return json({ key, size: obj?.size ?? null });
+		}
+		if (method === 'DELETE') {
+			await env.MEDIA.delete(`jobs/${id}/${key}`);
+			return json({ ok: true });
+		}
+	}
+	throw new HttpError(404, 'not found');
+}

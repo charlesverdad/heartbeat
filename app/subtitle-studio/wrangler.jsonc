@@ -1,0 +1,21 @@
+// Subtitle Studio (/video on the live-translation host). A route, not a custom domain: a
+// route on the same hostname runs before live-translate's custom domain, so /video* lands
+// here and everything else is untouched. D1, R2 and the Access application belong to
+// terraform/subtitle-studio; deploy.sh fills the ids and vars from tofu output.
+{
+	"name": "hb-subtitle-studio",
+	"main": "src/worker.mjs",
+	"compatibility_date": "2026-12-01",
+	"workers_dev": false,
+	"routes": [{ "pattern": "live-translate.heartbeatchurch.com.au/video*", "zone_name": "heartbeatchurch.com.au" }],
+	"assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": true, "html_handling": "none", "not_found_handling": "none" },
+	"d1_databases": [{ "binding": "DB", "database_name": "hb-subtitle-studio", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }],
+	"r2_buckets": [{ "binding": "MEDIA", "bucket_name": "hb-subtitle-studio" }],
+	"vars": {
+		"ACCESS_TEAM_DOMAIN": "",
+		"ACCESS_AUD": "",
+		// Runners older than this are refused work (bump when the runner protocol changes).
+		"MIN_RUNNER_VERSION": "0.1.0"
+	},
+	"observability": { "enabled": true }
+}

@@ -1,0 +1,116 @@
+// In-memory D1 and R2 for tests: D1 over node:sqlite (same SQLite dialect as D1), R2 over a Map.
+import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
+
+class Stmt {
+	constructor(db, sql, args = []) {
+		this.db = db;
+		this.sql = sql;
+		this.args = args;
+	}
+	bind(...args) {
+		return new Stmt(this.db, this.sql, args.map((a) => (a === undefined ? null : typeof a === 'boolean' ? Number(a) : a)));
+	}
+	_s() {
+		return this.db.prepare(this.sql);
+	}
+	async first(col) {
+		const row = this._s().get(...this.args);
+		if (!row) return null;
+		const o = { ...row };
+		return col ? o[col] : o;
+	}
+	async all() {
+		return { results: this._s().all(...this.args).map((r) => ({ ...r })), meta: {} };
+	}
+	async run() {
+		if (/\breturning\b/i.test(this.sql)) {
+			const rows = this._s().all(...this.args);
+			return { results: rows, meta: { changes: rows.length } };
+		}
+		const r = this._s().run(...this.args);
+		return { meta: { changes: Number(r.changes) } };
+	}
+}
+
+export function fakeD1() {
+	const db = new DatabaseSync(':memory:');
+	db.exec(readFileSync(new URL('../migrations/0001_init.sql', import.meta.url), 'utf8'));
+	return {
+		_db: db,
+		prepare: (sql) => new Stmt(db, sql),
+		async batch(stmts) {
+			db.exec('BEGIN');
+			try {
+				const out = [];
+				for (const s of stmts) out.push(await s.run());
+				db.exec('COMMIT');
+				return out;
+			} catch (e) {
+				db.exec('ROLLBACK');
+				throw e;
+			}
+		},
+	};
+}
+
+async function bytes(body) {
+	if (body == null) return new Uint8Array();
+	if (typeof body === 'string') return new TextEncoder().encode(body);
+	if (body instanceof Uint8Array) return body;
+	if (body instanceof ArrayBuffer) return new Uint8Array(body);
+	return new Uint8Array(await new Response(body).arrayBuffer());
+}
+
+export function fakeR2() {
+	const store = new Map();
+	const uploads = new Map();
+	const obj = (data, range) => {
+		const off = range?.offset ?? 0;
+		const len = range?.length ?? data.length - off;
+		return { size: data.length, range: range ? { offset: off, length: len } : undefined, body: new Response(data.slice(off, off + len)).body };
+	};
+	return {
+		_store: store,
+		async put(key, body) {
+			const data = await bytes(body);
+			store.set(key, data);
+			return { key, size: data.length };
+		},
+		async get(key, opts = {}) {
+			const d = store.get(key);
+			return d ? obj(d, opts.range) : null;
+		},
+		async delete(key) {
+			store.delete(key);
+		},
+		async createMultipartUpload(key) {
+			const uploadId = 'u' + Math.random().toString(36).slice(2);
+			uploads.set(uploadId, { key, parts: new Map() });
+			return { key, uploadId };
+		},
+		resumeMultipartUpload(key, uploadId) {
+			const up = uploads.get(uploadId);
+			return {
+				async uploadPart(n, body) {
+					up.parts.set(n, await bytes(body));
+					return { partNumber: n, etag: 'e' + n };
+				},
+				async complete(parts) {
+					const chunks = parts.sort((a, b) => a.partNumber - b.partNumber).map((p) => up.parts.get(p.partNumber));
+					const total = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+					let o = 0;
+					for (const c of chunks) total.set(c, o), (o += c.length);
+					store.set(key, total);
+					return { key };
+				},
+			};
+		},
+	};
+}
+
+export const ORIGIN = 'https://live-translate.example';
+
+export function env(extra = {}) {
+	return { DB: fakeD1(), MEDIA: fakeR2(), DEV_NO_ACCESS: '1', ...extra };
+}
