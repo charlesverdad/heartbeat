@@ -28,6 +28,7 @@ const showEn = p.get('en') === '1';
 const others = p.get('others') === '1';
 const mine = (m) => others && (m?.src || 'en') === lang;
 const said = (m) => (mine(m) ? '' : textFor(m, lang));
+let interimMine = false; // the live line now is the box's own side (others=1)
 const pop = p.get('pop') !== '0' && !matchMedia('(prefers-reduced-motion: reduce)').matches;
 const holdMs = Math.max(0, +(p.get('hold') ?? 12)) * 1000;
 const paceMs = Math.min(3000, Math.max(0, +(p.get('pace') ?? 700) || 0));
@@ -49,7 +50,8 @@ document.body.dataset.pos = p.get('pos') === 'top' ? 'top' : 'bottom';
 document.body.classList.toggle('boxed', p.get('bg') === '1');
 document.documentElement.lang = lang;
 
-const flow = new CaptionFlow({ maxChars, spaced, freeze: p.get('freeze') === '1' });
+// Not with others=1: one live line serves both sides there, so frozen words could belong to the other speaker.
+const flow = new CaptionFlow({ maxChars, spaced, freeze: p.get('freeze') === '1' && !others });
 // The frame can be resized while captions run (the camera page narrows it beside the camera): re-fit the lines.
 addEventListener('resize', () => (flow.maxChars = fitChars()));
 let shown = []; // token lines currently on screen
@@ -218,12 +220,14 @@ if (p.get('demo') === '1') {
 		},
 		onInterim: (m) => {
 			if (!showInterim) return;
+			interimMine = mine(m);
 			flow.setInterim(said(m));
 			english = m.en;
 			soon();
 		},
 		onFinal: (m) => {
-			if (mine(m)) return flow.clearInterim(), render();
+			// The box's own language: nothing to add; clear the live line only if it was this side's.
+			if (mine(m)) return interimMine ? (flow.clearInterim(), render()) : undefined;
 			flow.addFinal(textFor(m, lang));
 			english = m.en;
 			render();
