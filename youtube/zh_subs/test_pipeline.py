@@ -125,6 +125,29 @@ def test_shift():
         check("straddling cue keeps its text", out3.split("\n")[2] == "\u7532", out3.split("\n")[2])
 
 # ---------------------------------------------------------------- range server
+def test_eval_provider():
+    import eval_provider as E
+    cues = [{"id": 1, "start": 0, "end": 2, "en": "God is", "fa": "خدا", "zh": "神"},
+            {"id": 1, "start": 2, "end": 4, "en": "good.", "fa": "نیکوست", "zh": "是好的"},
+            {"id": 2, "start": 4, "end": 6, "en": "Amen.", "fa": "آمین", "zh": "阿們"}]
+    ls = E.lines_from_cues(cues)
+    check("eval merges cues sharing an id", len(ls) == 2 and ls[0]["en"] == "God is good."
+          and ls[0]["fa"] == "خدا نیکوست" and ls[0]["zh"] == "神是好的" and ls[0]["end"] == 4)
+    w = E.sample_windows(300, 3, 40, seed=7)
+    check("eval windows: 3 contiguous, one per third, fixed seed",
+          len(w) == 3 and all(b - a == 40 for a, b in w) and all(w[i][1] <= 100 * (i + 1) for i in range(3))
+          and w == E.sample_windows(300, 3, 40, seed=7))
+    ents = E.glossary_entries({"names": {"the LORD / Lord": "خداوند", "Jesus": "عیسی"}, "_avoid": {"x": "y"}})
+    check("eval glossary check counts hits and misses",
+          E.glossary_check("Jesus is Lord", "عیسی خداست", ents)[:2] == (1, 2)
+          and E.glossary_check("Jesus is Lord", "عیسی خداوند است", ents)[:2] == (2, 2)
+          and E.glossary_check("Jesuss", "x", ents)[:2] == (0, 0))
+    check("eval flags empty/English/wrong-script lines",
+          E.untranslated("fa", "Hi", "") and E.untranslated("zh", "Hi", "Hi")
+          and E.untranslated("zh", "Hi", "سلام") and not E.untranslated("fa", "Hi", "سلام"))
+    pairs, key = E.blind_pairs([{"id": "a", "en": "x"}] * 1, "fa", {"a": "REF"}, {"a": "CAND"}, __import__("random").Random(1))
+    check("eval blind pairs keep the key", pairs[0][key["a"]] == "REF")
+
 def test_range_server():
     print("\nmake_editor: byte-range HTTP")
     import make_editor, functools, socketserver, socket
@@ -1306,8 +1329,10 @@ def test_provider():
             def complete(self, system, user, max_tokens=0):
                 self.systems.append(system); self.asked.append(json.loads(user))
                 r = self.script.pop(0)
+                en = {x["id"]: x["en"] for x in self.asked[-1]["sentences"]}
                 return r if isinstance(r, str) else json.dumps(
-                    {"translations": [{"id": k, "zh": v} for k, v in r.items()]})
+                    {"translations": [{"id": k, "zh": v, "en_head": " ".join(en.get(k, "").split()[:3])}
+                                      for k, v in r.items()]})
         brief, gloss = "BRIEF TEXT", '{"Grace": "恩典"}'
         full = {"s0001": "一", "s0002": "二", "s0003": "三"}
         st = Stub([full])
@@ -1327,13 +1352,29 @@ def test_provider():
         got = P.translate_batch(st, "zh", _batch(3), brief, gloss)
         check("at most 2 retries (3 calls), then the hole is left for the caller to see",
               got == {"s0001": "一"} and len(st.asked) == 3, (got, len(st.asked)))
-        st = Stub(["not json at all", '```json\n{"translations": [{"id": "s0001", "zh": "一"}]}\n```'])
+        fenced = json.dumps({"translations": [{"id": "s0001", "zh": "一",
+                                               "en_head": " ".join(_batch(1)["sentences"][0]["en"].split()[:3])}]},
+                            ensure_ascii=False)
+        st = Stub(["not json at all", "```json\n" + fenced + "\n```"])
         got = P.translate_batch(st, "zh", _batch(1), brief, gloss)
         check("bad JSON counts as an attempt; a code fence is tolerated", got == {"s0001": "一"}, got)
         st = Stub([{"s0001": "一", "s9999": "stray", "s0002": "  "}, {"s0002": "二"}])
         got = P.translate_batch(st, "zh", _batch(2), brief, gloss)
         check("ids nobody asked for are ignored; blank text counts as missing", got == {"s0001": "一", "s0002": "二"}, got)
-        st = Stub([json.dumps({"translations": [{"id": "s0001", "fa": "یک"}]})])
+        en3 = [x["en"] for x in _batch(3)["sentences"]]
+        head = lambda i: " ".join(en3[i].split()[:3])
+        shifted = json.dumps({"translations": [
+            {"id": "s0001", "zh": "一", "en_head": head(0)},
+            {"id": "s0002", "zh": "三", "en_head": head(2)},
+            {"id": "s0003", "zh": "?", "en_head": "Something else entirely"}]})
+        st = Stub([shifted, {"s0002": "二", "s0003": "三"}])
+        got = P.translate_batch(st, "zh", _batch(3), brief, gloss)
+        check("a reply shifted by a line is caught by en_head and those ids are asked again",
+              got == full and [x["id"] for x in st.asked[1]["sentences"]] == ["s0002", "s0003"], (got, st.asked[1:]))
+        check("en_head is lenient on case and punctuation, strict on words",
+              P.head_matches("Grace, it's free!", "GRACE it's") and not P.head_matches("Grace, it's free!", "grace is")
+              and not P.head_matches("Grace is free", "") and P.head_matches("", "anything"))
+        st = Stub([json.dumps({"translations": [{"id": "s0001", "fa": "یک", "en_head": head(0)}]})])
         check("lang picks the output key (fa)", P.translate_batch(st, "fa", _batch(1), brief, gloss) == {"s0001": "یک"})
         b, g = P.load_brief("fa")
         check("load_brief reads the Farsi brief and glossary as files", "Persian" in b and "bible_books" in g)
@@ -1376,7 +1417,7 @@ if __name__ == "__main__":
               test_asr_fixes, test_editor_save_endpoint,
               test_byte_identical_defaults, test_cues_language_agnostic, test_style_json,
               test_service_sentences_and_span, test_service_audio_checks,
-              test_service_transcribe_and_suspects, test_provider, test_qa_one_language):
+              test_service_transcribe_and_suspects, test_provider, test_qa_one_language, test_eval_provider):
         try:
             t()
         except Exception as e:

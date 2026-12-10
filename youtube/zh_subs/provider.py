@@ -139,10 +139,12 @@ writing files. The user message is one JSON batch: `context_before` (and maybe
 `sentences` is a list of {{"id", "start", "end", "en"}}. Each `id` is a string:
 copy it exactly. Reply with ONLY this JSON, no prose and no code fence:
 
-{{"translations": [{{"id": "<id>", "{lang}": "<translation>"}}]}}
+{{"translations": [{{"id": "<id>", "en_head": "<first 3 words of that sentence's en>", "{lang}": "<translation>"}}]}}
 
 One entry per sentence you were given, same ids. Never merge, split, drop or
-invent ids."""
+invent ids. `en_head` is the first three words of the `en` you translated for
+that id, copied exactly: it is checked, and an entry whose words belong to a
+different sentence is thrown away."""
 
 def _json_object(text):
     """Strict JSON, tolerating only a wrapping code fence."""
@@ -153,13 +155,26 @@ def _json_object(text):
         raise ValueError("not a JSON object")
     return obj
 
+def _words(text):
+    return re.findall(r"[\w']+", text.lower())
+
+def head_matches(en, head):
+    """Does the echoed en_head start the sentence it is filed under? This catches a reply
+    shifted by a line (every id present, each text belonging to its neighbour), which the
+    2026-12-11 eval saw from gpt-5.4-mini. Lenient on case and punctuation; one to five
+    words, all of which must match the start of en."""
+    h, e = _words(head if isinstance(head, str) else ""), _words(en)
+    if not e:
+        return True                              # nothing to compare against
+    return 1 <= len(h) <= 5 and e[:len(h)] == h
+
 def translate_batch(provider, lang, batch, brief, glossary, max_retries=2):
     """Translate one batch -> {sid: text}.
 
     The system prompt is the brief and the glossary word for word plus a short
     runtime note, so it is identical for every batch of a job (cache-friendly).
     The reply must be strict JSON. Ids that did not come back (or came back
-    empty) are asked for again, alone, up to max_retries times; whatever is
+    empty, or with an en_head from another sentence) are asked for again, alone, up to max_retries times; whatever is
     still missing is simply absent from the result. The caller checks coverage
     (the check_batches.py rule: a silent hole is a stretch with no subtitle).
     """
@@ -169,7 +184,7 @@ def translate_batch(provider, lang, batch, brief, glossary, max_retries=2):
               + RUNTIME.format(lang=lang))
     items = [{"id": s.get("sid", s.get("id")), "start": s.get("start"), "end": s.get("end"),
               "en": s["en"]} for s in batch["sentences"]]
-    ask = {s["id"] for s in items}
+    ask = {s["id"]: s["en"] for s in items}
     got = {}
     for _ in range(1 + max_retries):
         todo = [s for s in items if s["id"] not in got]
@@ -183,7 +198,8 @@ def translate_batch(provider, lang, batch, brief, glossary, max_retries=2):
             continue
         for t in obj.get("translations") or []:
             sid, text = t.get("id"), t.get(lang)
-            if sid in ask and sid not in got and isinstance(text, str) and text.strip():
+            if (sid in ask and sid not in got and isinstance(text, str) and text.strip()
+                    and head_matches(ask[sid], t.get("en_head"))):
                 got[sid] = text.strip()
     return got
 
