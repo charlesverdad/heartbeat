@@ -267,9 +267,9 @@ test('uploads go to R2 in parts and become a fetching job; artifacts serve byte 
 	assert.equal(p.status, 200);
 	const done = await call('POST', `/api/uploads/${id}/complete`, { parts: [{ n: 1, etag: p.body.etag }] });
 	assert.equal(done.body.job.state, 'fetching');
-	assert.equal(new TextDecoder().decode(env.MEDIA._store.get(`jobs/${id}/source.mp4`)), '0123456789');
+	assert.equal(new TextDecoder().decode(env.MEDIA._store.get(`tmp/${id}/source.mp4`)), '0123456789');
 	assert.equal((await call('GET', `/api/jobs/${id}/artifact/source.mp4`)).status, 404);
-	await env.MEDIA.put(`jobs/${id}/audio-32k.m4a`, 'abcdefghij');
+	await env.MEDIA.put(`tmp/${id}/audio-32k.m4a`, 'abcdefghij');
 	const rr = await call('GET', `/api/jobs/${id}/artifact/audio-32k.m4a`, undefined, { headers: { range: 'bytes=2-5' } });
 	assert.equal(rr.status, 206);
 	assert.equal((await call('GET', `/api/jobs/${id}/artifact/..%2Fx`)).status, 400);

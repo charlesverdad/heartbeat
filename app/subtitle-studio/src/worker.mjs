@@ -57,6 +57,10 @@ export async function route(request, env, ctx, now = Date.now()) {
 
 const m = (path, re) => path.match(re);
 
+/** Bulky, re-creatable files live under tmp/ (90-day lifecycle rule); the rest is kept. */
+const TMP_KEY = /^(audio-32k\.m4a|frames\/|previews\/|qa\/|source\.)/;
+export const r2Key = (job, key) => `${TMP_KEY.test(key) ? 'tmp' : 'jobs'}/${job}/${key}`;
+
 // ---------------------------------------------------------------- pages
 
 async function pageApi(request, env, path, who, now) {
@@ -129,7 +133,7 @@ async function pageApi(request, env, path, who, now) {
 		await S.getJob(db, r[1]);
 		const key = checkKey(r[2]);
 		if (key.startsWith('source')) throw new HttpError(404, 'not found'); // the raw upload is the runner's
-		return serveObject(env, `jobs/${r[1]}/${key}`, request);
+		return serveObject(env, r2Key(r[1], key), request);
 	}
 	if (path === '/uploads' && method === 'POST') return startUpload(request, env, who, now);
 	if ((r = m(path, /^\/uploads\/([0-9a-f]{32})\/(\d{1,5})$/)) && method === 'PUT') return putPart(request, env, r[1], Number(r[2]));
@@ -187,7 +191,7 @@ async function startUpload(request, env, who, now) {
 	const title = String(body.title || body.name).trim().slice(0, 200);
 	const date = body.date && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : null;
 	const id = randomId();
-	const key = `jobs/${id}/source.${ext}`;
+	const key = r2Key(id, `source.${ext}`);
 	const mp = await env.MEDIA.createMultipartUpload(key);
 	await env.DB.batch([
 		env.DB.prepare(`INSERT INTO jobs (id, title, date, source_kind, source_id, state, created_by, created_at, updated_at) VALUES (?,?,?, 'upload', ?, 'uploading', ?,?,?)`).bind(
@@ -370,15 +374,15 @@ async function runnerApi(request, env, path, now) {
 		const key = checkKey(a[1]);
 		if (method === 'GET' || method === 'HEAD') {
 			await S.getJob(db, id);
-			return serveObject(env, `jobs/${id}/${key}`, request);
+			return serveObject(env, r2Key(id, key), request);
 		}
 		await S.fenced(db, id, runner.name, request.headers.get('x-epoch'));
 		if (method === 'PUT') {
-			const obj = await env.MEDIA.put(`jobs/${id}/${key}`, request.body);
+			const obj = await env.MEDIA.put(r2Key(id, key), request.body);
 			return json({ key, size: obj?.size ?? null });
 		}
 		if (method === 'DELETE') {
-			await env.MEDIA.delete(`jobs/${id}/${key}`);
+			await env.MEDIA.delete(r2Key(id, key));
 			return json({ ok: true });
 		}
 	}
