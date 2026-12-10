@@ -6,7 +6,7 @@ const $ = (id) => document.getElementById(id);
 const body = document.body;
 const room = location.pathname.split('/').filter(Boolean)[1];
 // Caption settings live in the link, as on the Heartbeat screens: change them in the card, then Copy link.
-const DEFAULTS = { lang: 'vi', lang2: '', lines: '2', size: '46', bg: '1', en: '0', hold: '10' };
+const DEFAULTS = { lang: 'vi', lang2: '', lines: '2', size: '46', bg: '1', en: '0', hold: '10', freeze: '0' };
 const q = new URLSearchParams(location.search);
 for (const [k, v] of Object.entries(DEFAULTS)) if (!q.has(k)) q.set(k, v);
 // A hand-edited link can't put values the controls can't show.
@@ -49,7 +49,7 @@ for (const [id, k] of Object.entries(fields)) {
 		captions();
 	};
 }
-for (const [id, k] of Object.entries({ 'c-bg': 'bg', 'c-en': 'en' })) {
+for (const [id, k] of Object.entries({ 'c-bg': 'bg', 'c-en': 'en', 'c-freeze': 'freeze' })) {
 	$(id).checked = q.get(k) === '1';
 	$(id).onchange = (e) => {
 		q.set(k, e.target.checked ? '1' : '0');

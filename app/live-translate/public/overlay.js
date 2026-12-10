@@ -8,8 +8,11 @@
 //   interim=1        show words still being recognised (0 = only settled sentences)
 //   en=0             1 = add the English underneath, smaller
 //   pop=1            0 = no word-by-word animation
+//   freeze=0         1 = an unfinished sentence's lines stop changing once they scroll up (0: they keep improving)
 //   chars=auto       longest caption line in characters (default: fits the page width at this size)
 //   hold=12          seconds of silence before the text fades out (0 = never)
+//   pace=700         ms between redraws of a sentence still being recognised, so a burst of changes lands in one
+//                    go (0 = redraw on every change); a settled sentence always shows at once
 //   color=ffffff     text colour (hex, no #)
 //   bg=0             1 = dark translucent box behind the text instead of an outline
 import { CaptionFlow, diffTokens } from '/captions.mjs';
@@ -27,6 +30,7 @@ const mine = (m) => others && (m?.src || 'en') === lang;
 const said = (m) => (mine(m) ? '' : textFor(m, lang));
 const pop = p.get('pop') !== '0' && !matchMedia('(prefers-reduced-motion: reduce)').matches;
 const holdMs = Math.max(0, +(p.get('hold') ?? 12)) * 1000;
+const paceMs = Math.min(3000, Math.max(0, +(p.get('pace') ?? 700) || 0));
 const color = /^[0-9a-f]{6}$/i.test(p.get('color') || '') ? `#${p.get('color')}` : '#ffffff';
 const sizePx = Math.max(12, Math.min(200, +p.get('size') || 48));
 const spaced = !/^(zh|ja)/.test(lang);
@@ -45,22 +49,42 @@ document.body.dataset.pos = p.get('pos') === 'top' ? 'top' : 'bottom';
 document.body.classList.toggle('boxed', p.get('bg') === '1');
 document.documentElement.lang = lang;
 
-const flow = new CaptionFlow({ maxChars, spaced });
+const flow = new CaptionFlow({ maxChars, spaced, freeze: p.get('freeze') === '1' });
 // The frame can be resized while captions run (the camera page narrows it beside the camera): re-fit the lines.
 addEventListener('resize', () => (flow.maxChars = fitChars()));
 let shown = []; // token lines currently on screen
+let shownFirst = 0; // the running number of the top one (flow.first)
+const scroll = pop; // lines slide up a line at a time instead of jumping (off with pop=0 or reduced motion)
+const SLIDE_MS = 320;
+let slide = null; // a slide under way: { leaving: line elements above, from: px, start: ms }
 let english = '';
 let hidden = false;
 let fadeTimer = null;
 
+// Unfinished text redraws at most every paceMs: the first change after a quiet spell shows at once, the ones that
+// follow wait and land together.
+let lastDraw = 0;
+let pending = null;
+function soon() {
+	if (!paceMs) return render();
+	if (pending) return;
+	pending = setTimeout(render, Math.max(0, lastDraw + paceMs - performance.now()));
+}
+
 function render() {
+	clearTimeout(pending);
+	pending = null;
+	lastDraw = performance.now();
 	box.classList.remove('faded');
 	if (hidden) {
 		box.replaceChildren();
+		slide = null;
 		shown = [];
 		return;
 	}
 	const next = flow.lines(lines);
+	const first = flow.first(lines);
+	const up = scroll && shown.length ? Math.min(first - shownFirst, shown.length) : 0;
 	const fresh = pop ? diffTokens(shown, next) : next.map((l) => l.map(() => false));
 	let n = 0;
 	const els = next.map((tokens, li) => {
@@ -89,8 +113,39 @@ function render() {
 		e.textContent = english.length > maxChars * 1.6 ? `…${english.slice(-Math.floor(maxChars * 1.6))}` : english;
 		els.push(e);
 	}
-	box.replaceChildren(...els);
+	// Scrolled up: the lines that left stay above for a moment, and everything slides up from where it was. New
+	// words arrive several times a second, so a slide carries on across renders (and a further scroll adds to it).
+	const now = performance.now();
+	let carry = 0;
+	if (slide && now - slide.start >= SLIDE_MS) slide = null;
+	if (slide) {
+		const el = box.querySelector('.line:not(.leaving)');
+		carry = el ? new DOMMatrix(getComputedStyle(el).transform).m42 : 0;
+	}
+	if (up > 0) {
+		const left = [...box.querySelectorAll('.line:not(.leaving)')].slice(0, up);
+		for (const el of left) {
+			el.classList.add('leaving');
+			el.querySelectorAll('.pop').forEach((w) => w.classList.remove('pop'));
+		}
+		const lh = left[0]?.offsetHeight || slide?.lh || 0;
+		const s = (slide = { leaving: (slide?.leaving || []).concat(left), from: carry + up * lh, start: now, lh });
+		setTimeout(() => {
+			if (slide !== s) return;
+			s.leaving.forEach((el) => el.remove());
+			slide = null;
+		}, SLIDE_MS);
+	}
+	box.replaceChildren(...(slide?.leaving || []), ...els);
+	if (slide) {
+		// The lines leaving take no room, so the box keeps its height: the first one's negative margin cancels
+		// them all, and they sit just above the box's top edge, which clips them.
+		slide.leaving.forEach((el, i) => (el.style.marginTop = i ? '' : `${-slide.leaving.length * slide.lh}px`));
+		const opts = { duration: SLIDE_MS, delay: slide.start - now, easing: 'cubic-bezier(0.2, 0.7, 0.2, 1)' };
+		for (const el of box.querySelectorAll('.line')) el.animate([{ transform: `translateY(${slide.from}px)` }, { transform: 'none' }], opts);
+	}
 	shown = next;
+	shownFirst = first;
 	clearTimeout(fadeTimer);
 	if (holdMs) {
 		fadeTimer = setTimeout(() => {
@@ -99,6 +154,7 @@ function render() {
 			setTimeout(() => {
 				if (box.classList.contains('faded')) {
 					flow.reset();
+					slide = null;
 					shown = [];
 					english = '';
 					box.replaceChildren();
@@ -138,12 +194,13 @@ if (p.get('demo') === '1') {
 			if (n < words.length) {
 				flow.setInterim(words.slice(0, n).join(spaced ? ' ' : ''));
 				english = en;
+				soon();
 			} else {
 				clearInterval(step);
 				flow.addFinal(text);
 				setTimeout(next, 1600);
+				render();
 			}
-			render();
 		}, 260);
 	};
 	next();
@@ -156,13 +213,14 @@ if (p.get('demo') === '1') {
 			english = (m.interim || m.cues[m.cues.length - 1])?.en || '';
 			hidden = m.status.hidden;
 			shown = flow.lines(lines); // no animation for what was already there
+			shownFirst = flow.first(lines);
 			render();
 		},
 		onInterim: (m) => {
 			if (!showInterim) return;
 			flow.setInterim(said(m));
 			english = m.en;
-			render();
+			soon();
 		},
 		onFinal: (m) => {
 			if (mine(m)) return flow.clearInterim(), render();
