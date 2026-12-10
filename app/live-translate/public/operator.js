@@ -34,6 +34,7 @@ const DEFAULTS = {
 	extra: '',
 	passage: '',
 	zoomUrl: '', // a Zoom meeting's caption API link (per meeting; it expires)
+	twoWayMix: false, // two-way with headphones: also capture the Zoom window (with speakers the microphone hears it)
 	twoWay: false, // Zoom both ways: this microphone plus the Zoom window, English <-> the first language, detected per sentence
 	notes: '', // tonight's context for the AI (the occasion, the speaker, the topic), sent with each correction
 	agc: true, // Chrome's automatic gain: a quiet desk feed otherwise reaches Azure as silence (Sydney, 2026-12-08)
@@ -45,6 +46,8 @@ delete stored.channel; // pre-rooms versions kept a random channel id
 // 2026-12-09: Semantic segmentation was the default; pause-based (300 ms) settles lines about twice as fast.
 if (!stored.segV2 && stored.strategy === 'Semantic') Object.assign(stored, { strategy: 'Time', silence: 300 });
 stored.segV2 = true;
+// 2026-12-10: two-way first always mixed in the Zoom window (headphones); a setup saved then keeps doing so.
+if (stored.twoWay && !('twoWayMix' in stored)) stored.twoWayMix = true;
 const settings = { ...DEFAULTS, ...stored, overlay: { ...DEFAULTS.overlay, ...(stored.overlay || {}) } };
 const save = () => localStorage.setItem('lt.settings', JSON.stringify(settings));
 
@@ -318,12 +321,19 @@ function overlayUrl({ demo = false, preview = false } = {}) {
 
 function showTwoWay() {
 	const ok = !!SPOKEN[settings.targets[0]];
+	// Zoom's own captions and two-way stay in view while in use, even with Advanced off.
+	$('zoom-adv').classList.toggle('adv', !settings.twoWay && !settings.zoomUrl);
+	$('two-way-mix').parentElement.hidden = !settings.twoWay;
 	$('two-way-pair').textContent = pairText();
 	$('two-way-note').textContent = !settings.twoWay
 		? ''
 		: !ok
 			? 'Two-way needs a first language other than English.'
-			: `Start asks for the Zoom window (tick "Share audio"), then listens to it and the microphone chosen above. Each sentence goes to Zoom in the other language; the camera page shows both sides. Use headphones.`;
+			: settings.twoWayMix
+				? 'Start asks for the Zoom window (tick "Share audio"), then listens to it and the microphone chosen above. Each sentence goes to Zoom in the other language; the camera page shows both sides. The presenter must wear headphones, or every line comes twice.'
+				: $('mic').value === SHARE
+					? 'Choose the presenter\'s microphone as the Audio input: with speakers it hears both sides ("Another app or tab" would miss the presenter).'
+					: 'The microphone hears the presenter and, through the speakers, the people in the meeting. Each sentence goes to Zoom in the other language; the camera page shows both sides.';
 }
 
 function renderLinks() {
@@ -420,11 +430,28 @@ function bindSettings() {
 		renderLinks();
 		if (!running) openInput(); // two-way opens its sound at Start; until then the meter shows the microphone
 	};
+	$('two-way-mix').value = settings.twoWayMix ? 'headphones' : 'speakers';
+	$('two-way-mix').onchange = (e) => {
+		settings.twoWayMix = e.target.value === 'headphones';
+		save();
+		showTwoWay();
+		if (!running) openInput();
+	};
 	showTwoWay();
+	// Advanced: everything past the everyday controls, shown with the Advanced button (remembered on this computer).
+	const adv = (on) => {
+		document.body.classList.toggle('adv-on', on);
+		$('adv-toggle').setAttribute('aria-pressed', String(on));
+		$('adv-toggle').textContent = on ? 'Hide advanced' : 'Advanced';
+		localStorage.setItem('lt.adv', on ? '1' : '0');
+	};
+	adv(localStorage.getItem('lt.adv') === '1');
+	$('adv-toggle').onclick = () => adv(!document.body.classList.contains('adv-on'));
 	$('zoom-url').onchange = (e) => {
 		settings.zoomUrl = e.target.value.trim();
 		e.target.value = settings.zoomUrl;
 		save();
+		showTwoWay();
 		zoomSent = 0;
 		const looksRight = /^https:\/\/[^/]*zoom(gov)?\.(us|com)\/closedcaption/.test(settings.zoomUrl);
 		$('zoom-note').textContent = !settings.zoomUrl
@@ -439,6 +466,7 @@ function bindSettings() {
 		$('zoom-url').value = '';
 		save();
 		$('zoom-note').textContent = '';
+		showTwoWay();
 		onViewers();
 	};
 	on('agc', (t) => {
@@ -456,6 +484,7 @@ function bindSettings() {
 		settings.micLabel = e.target.selectedOptions[0]?.textContent || '';
 		save();
 		$('mic-note').textContent = '';
+		showTwoWay();
 		await openInput();
 	};
 	$('mic-refresh').onclick = () => !running && listMics();
@@ -782,7 +811,7 @@ async function openRecognizer() {
 		// A fragment held back from the last result ("Who", "Yes, vodka.") goes in front of this one, so the AI
 		// sees the whole thought instead of guessing at a scrap.
 		const last = queue.items.at(-1);
-		if (last?.holdTimer && last.session === mine && last.src === h.src) {
+		if (last?.holdTimer && last.session === mine && (last.src || 'en') === (h.src || 'en')) {
 			clearTimeout(last.holdTimer);
 			queue.items.pop();
 			seg = last.seg;
@@ -976,13 +1005,13 @@ function carryRest(item, body) {
 		// The next result is already with the AI (or, in two-way, was said by the other side): the end is captioned alone.
 		if (whole) return correctItem(item, false);
 		const r = queue.insertBefore({ seg: `${item.seg}r`, en: body.rest, tr: {}, out: null, done: false }, next);
-		Object.assign(r, { session: item.session, held: MAX_HOLDS, private: false, lagFrom: item.lagFrom });
+		Object.assign(r, { session: item.session, src: item.src, held: MAX_HOLDS, private: false, lagFrom: item.lagFrom });
 		correctItem(r, false);
 	} else {
 		// The usual case: nothing newer yet. Hold the end like a fragment.
 		const r = whole ? item : queue.insertBefore({ seg: `${item.seg}r`, en: body.rest, tr: {}, out: null, done: false }, null);
 		if (whole) r.en = body.rest;
-		Object.assign(r, { session: item.session, held: Math.max(item.held || 0, MAX_HOLDS - 1), private: false, lagFrom: item.lagFrom });
+		Object.assign(r, { session: item.session, src: item.src, held: Math.max(item.held || 0, MAX_HOLDS - 1), private: false, lagFrom: item.lagFrom });
 		r.holdTimer = setTimeout(() => releaseItem(r, true), FRAGMENT_HOLD_MS);
 	}
 	showNow();
@@ -1149,7 +1178,10 @@ async function start() {
 	setState('Starting…');
 	try {
 		// The desk feed is already mixed: openInput() switches off the browser's voice-call processing.
-		if (twoWay()) {
+		// Two-way with speakers needs the microphone: Zoom's own sound never contains the presenter.
+		if (twoWay() && !settings.twoWayMix && $('mic').value === SHARE)
+			throw new Error('two-way with speakers needs a microphone as the Audio input, not "Another app or tab"');
+		if (twoWay() && settings.twoWayMix) {
 			if (!mixCtx || !displayStream) await openTwoWay();
 		} else if (!mediaStream || mixCtx || mediaStream.getAudioTracks().every((t) => t.readyState !== 'live')) await openInput();
 		if (!mediaStream) throw new Error('no audio input');
@@ -1166,7 +1198,7 @@ async function start() {
 		$('fixed').textContent = settings.correct ? '0/0' : 'off';
 		$('lag50').textContent = '–';
 		$('summary').innerHTML = '';
-		$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = true;
+		$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = $('two-way-mix').disabled = true;
 		// Nobody watching yet: wait for the first phone or overlay instead of paying for an empty room.
 		if (wantsAudio()) await openRecognizer();
 		else {
@@ -1186,7 +1218,7 @@ async function start() {
 		running = false;
 		paused = false;
 		await closeRecognizer();
-		$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = false;
+		$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = $('two-way-mix').disabled = false;
 		setState(e instanceof LimitError ? e.message : `Could not start: ${e.message || e}`);
 	} finally {
 		$('start').disabled = false;
@@ -1220,7 +1252,7 @@ async function stop(message, reason) {
 	hidden = false;
 	$('hide').textContent = 'Hide from screens';
 	$('hide').classList.remove('hiding');
-	$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = false;
+	$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = $('two-way-mix').disabled = false;
 	$('headline').textContent = 'Ready when you are';
 	setState(message);
 	showNow();

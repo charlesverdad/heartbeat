@@ -14,6 +14,7 @@
 		<span class="app">Live translation</span>
 		<span class="spacer"></span>
 		<button id="setup-open" class="link" title="Walk through the room, captions, languages, audio and today's details">Set up</button>
+		<button id="adv-toggle" class="link" aria-pressed="false" title="Zoom's own captions, two-way, caption position, speech settings and usage">Advanced</button>
 		<nav><a href="/guide" target="_blank" rel="noopener">FreeShow guide</a></nav>
 		<span id="who" class="small muted"></span>
 		<span id="conn" class="pill">offline</span>
@@ -40,7 +41,7 @@
 			<section class="section">
 				<h2>Audio input</h2>
 				<div id="mic-block">
-				<p class="hint">The desk feed (USB interface or aux-in), a webcam's microphone, or <strong>another app or tab</strong> such as a Zoom meeting (Chrome asks which window or tab, then tick its audio). Remembered on this computer.</p>
+				<p class="hint">The desk feed, a microphone, or <strong>another app or tab</strong> such as a Zoom meeting.</p>
 				<label>Input
 					<div class="copyrow"><select id="mic"></select><button id="mic-refresh" class="icon" title="Look for inputs again" aria-label="Look for inputs again">↻</button></div>
 				</label>
@@ -65,7 +66,7 @@
 					<div><dt>Corrected</dt><dd id="fixed">–</dd></div>
 					<div><dt>Watching</dt><dd id="viewers" title="Phones and FreeShow overlays connected now">–</dd></div>
 				</dl>
-				<p class="hint">Reading each language: <span id="langs-watched">–</span>. Only languages someone reads are translated.</p>
+				<p class="hint adv">Reading each language: <span id="langs-watched">–</span>. Only languages someone reads are translated.</p>
 			</section>
 
 			<section class="section" id="sec-phones">
@@ -92,6 +93,7 @@
 					</label>
 					<p class="hint">Uses the caption look set under <span id="cam-look">Caption look</span>.</p>
 				</div>
+				<div id="zoom-adv" class="adv">
 				<h3 class="sub">Zoom's own captions <span class="muted">(optional)</span></h3>
 				<p class="hint">Captions in Zoom's caption bar, which each viewer turns on. In Zoom: <em>Captions → Set up manual captioner → Copy the API token</em>, and paste it here.</p>
 				<div id="zoom-fields">
@@ -102,7 +104,14 @@
 				</div>
 				<h3 class="sub">Two-way <span class="muted">(optional)</span></h3>
 				<label class="inline"><input id="two-way" type="checkbox" /> Also caption the people in the meeting (<span id="two-way-pair"></span>)</label>
+				<label class="twoway-mix">The presenter hears Zoom through
+					<select id="two-way-mix">
+						<option value="speakers">Speakers: the microphone hears everyone</option>
+						<option value="headphones">Headphones: also capture the Zoom window</option>
+					</select>
+				</label>
 				<p id="two-way-note" class="hint"></p>
+				</div>
 			</section>
 
 			<section class="section" id="sec-freeshow">
@@ -112,8 +121,8 @@
 				<div class="opts">
 					<label>Lines <select id="o-lines"><option>1</option><option selected>2</option><option>3</option></select></label>
 					<label>Text size <select id="o-size"><option value="40">Small</option><option value="54" selected>Medium</option><option value="68">Large</option><option value="84">Huge</option></select></label>
-					<label>Position <select id="o-pos"><option value="bottom">Bottom</option><option value="top">Top</option></select></label>
-					<label>Background <select id="o-bg"><option value="0">Outline</option><option value="1">Dark box</option></select></label>
+					<label class="adv">Position <select id="o-pos"><option value="bottom">Bottom</option><option value="top">Top</option></select></label>
+					<label class="adv">Background <select id="o-bg"><option value="0">Outline</option><option value="1">Dark box</option></select></label>
 				</div>
 				<label class="inline" style="margin-top:12px"><input id="o-en" type="checkbox" /> English underneath</label>
 				<label id="overlay-row">Link
@@ -130,8 +139,8 @@
 			</section>
 
 
-			<details class="section">
-				<summary>Settings</summary>
+			<details class="section adv" open>
+				<summary>Speech settings</summary>
 				<label>Speaker's language
 					<select id="source">
 						<option value="en-US">English (US model)</option>
@@ -163,7 +172,7 @@
 				<p class="hint">Settings apply the next time you press Start.</p>
 			</details>
 
-			<section class="section">
+			<section class="section adv">
 				<h2>Usage <button id="usage-refresh" class="link">refresh</button></h2>
 				<p id="today" class="hint"></p>
 				<div id="summary"></div>

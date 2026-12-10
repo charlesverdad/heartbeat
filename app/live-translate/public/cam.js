@@ -57,6 +57,14 @@ for (const [id, k] of Object.entries({ 'c-bg': 'bg', 'c-en': 'en', 'c-freeze': '
 		captions();
 	};
 }
+// Advanced: the less used options, behind the Advanced button (remembered on this computer).
+const adv = (on) => {
+	body.classList.toggle('adv-on', on);
+	$('adv').setAttribute('aria-pressed', String(on));
+	localStorage.setItem('lt.cam.adv', on ? '1' : '0');
+};
+adv(localStorage.getItem('lt.cam.adv') === '1');
+$('adv').onclick = () => adv(!body.classList.contains('adv-on'));
 $('copy').onclick = async () => {
 	await navigator.clipboard.writeText(location.href).catch(() => {});
 	$('copy').textContent = 'Copied';
@@ -91,18 +99,24 @@ $('corner').onchange = (e) => {
 
 // Camera
 let stream = null;
+let opening = 0; // a newer open, or a pause, makes an open still waiting for the camera give up
 async function open(deviceId) {
+	const my = ++opening;
 	stream?.getTracks().forEach((t) => t.stop());
-	camPaused(false);
+	stream = null;
+	let s;
 	try {
-		stream = await navigator.mediaDevices.getUserMedia({
+		s = await navigator.mediaDevices.getUserMedia({
 			video: { ...(deviceId ? { deviceId: { exact: deviceId } } : {}), width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
 			audio: false,
 		});
 	} catch (e) {
-		$('msg').textContent = `The camera did not start: ${e.message || e.name}. Allow it in the address bar, or choose another camera.`;
+		if (my === opening) $('msg').textContent = `The camera did not start: ${e.message || e.name}. Allow it in the address bar, or choose another camera.`;
 		return;
 	}
+	if (my !== opening) return s.getTracks().forEach((t) => t.stop());
+	stream = s;
+	camPaused(false); // only once the camera is really back
 	$('video').srcObject = stream;
 	$('msg').textContent = '';
 	const id = stream.getVideoTracks()[0]?.getSettings().deviceId;
@@ -138,6 +152,7 @@ function camPaused(on) {
 }
 function toggleCam() {
 	if (body.classList.contains('campaused')) return open(saved.camera);
+	opening++; // a camera still starting is let go as soon as it arrives
 	stream?.getTracks().forEach((t) => t.stop());
 	stream = null;
 	$('video').srcObject = null;

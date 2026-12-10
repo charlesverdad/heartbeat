@@ -17,9 +17,8 @@ export class ChannelRoom extends DurableObject {
 		this.sql.exec(`CREATE TABLE IF NOT EXISTS cues (id INTEGER PRIMARY KEY AUTOINCREMENT, seg TEXT, en TEXT, tr TEXT, at INTEGER)`);
 		this.sql.exec(`CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)`);
 		// Two-way Zoom (2026-12): the language a line was spoken in, when not English. Rooms made before have no column.
-		try {
-			this.sql.exec(`ALTER TABLE cues ADD COLUMN src TEXT`);
-		} catch {} // already there
+		// 2026-12-10: the language a line was spoken in (two-way). Added only when missing, so any other failure shows.
+		if (!this.sql.exec(`PRAGMA table_info(cues)`).toArray().some((c) => c.name === 'src')) this.sql.exec(`ALTER TABLE cues ADD COLUMN src TEXT`);
 		// Keep-alive pings are answered at the edge without waking the object.
 		ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
 	}

@@ -886,3 +886,13 @@ Decided by Opus 5.5, for Charles's request to "only correct a few" lines:
 - Killing only the 8794 listener leaves wrangler's parent and a second workerd holding the local SQLite: the next `dev.sh` dies with SQLITE_BUSY. Kill every process under `app/live-translate/node_modules` for this worktree.
 - Durable Object schema change: `try { ALTER TABLE ... ADD COLUMN } catch {}` in the constructor is idempotent and rollback-safe when the old code names its columns.
 - GLM adversarial review needs `--max-turns 32` for a ~20 KB branch diff (the default 15 ran out before reporting).
+
+## Live translation: first real Zoom class + caption motion (2026-12-10)
+
+- **Logged lines live in the Budget DO** (`/api/lines?session=…&room=…`, behind Access). Read them through a browser that has an Access session; nothing to do with which computer ran the console. Session list: `/api/usage`.
+- **"End carried" is not data loss**: the AI moves an unfinished tail into the next line (outcome `corrected, end carried`). Check the next line before calling a truncation a bug.
+- **Translations are re-made per interim**, and fa/zh reorder words, so with a fast speaker every visible line rewrites. Slide-up + paced redraws (`pace`, default 700 ms) calmed it; freezing scrolled-up lines is opt-in (`freeze=1`).
+- **WAAPI across frequent re-renders**: re-create the animation each render with `delay: start - now` so it continues; measure the carried offset with `new DOMMatrix(getComputedStyle(el).transform).m42`. Leaving elements must not take layout space (one negative margin on the first), or the box grows.
+- **Glossaries for the Worker come from `youtube/zh_subs/glossary_*.json`** (build.mjs writes the gitignored `src/glossary.json`); edit those.
+- **Without headphones the microphone already hears the Zoom meeting**: two-way's default is mic-only; the mic + Zoom-window mix is only for headphones (else every line twice).
+- chrome-devtools `filePath` must be inside the primary working dir; save there and move the file to the scratchpad straight away (logs contain congregants' words; never commit them).
