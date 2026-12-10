@@ -1030,6 +1030,57 @@ def test_style_json():
     check("one-language cues render without the other key (no style)",
           "Dialogue: 0,0:00:00.00,0:00:02.00,FA" in only_fa and ",ZH,," not in only_fa)
 
+def _ref_pick(cues, n_even):
+    """qa_bilingual.pick exactly as it was before one-language cues."""
+    dur = lambda c: max(c["end"] - c["start"], .01)
+    chosen = [max(range(len(cues)), key=lambda k: cjk.visual_len(cues[k]["zh"])),
+              max(range(len(cues)), key=lambda k: len(cues[k]["fa"])),
+              max(range(len(cues)), key=lambda k: cjk.visual_len(cues[k]["zh"]) / dur(cues[k])),
+              max(range(len(cues)), key=lambda k: len(cues[k]["fa"]) / dur(cues[k]))]
+    step = max(len(cues) / max(n_even, 1), 1)
+    chosen += [int(i * step) for i in range(n_even)]
+    seen, out = set(), []
+    for k in chosen:
+        if k not in seen and k < len(cues):
+            seen.add(k); out.append(k)
+    return out
+
+def test_qa_one_language():
+    print("\nqa_bilingual: cues with one language, style-aware frames")
+    import qa_bilingual as Q, bilingual_ass as B
+    both = [{"start": 0.0, "end": 3.0, "zh": "阿們。", "fa": "آمین.", "en": "Amen.", "id": "a"},
+            {"start": 3.5, "end": 4.0, "zh": "這是一行相當長的中文字幕內容。", "fa": "این یک خط خیلی طولانی است که باید خوانده شود.", "en": "x", "id": "b"},
+            {"start": 5.0, "end": 9.0, "zh": "好。", "fa": "خب.", "en": "y", "id": "c"}]
+    only = lambda l: [{k: v for k, v in c.items() if k in ("start", "end", "en", "id", l)} for c in both]
+    check("both languages: pick is what it always was", Q.pick(both, 2) == _ref_pick(both, 2), Q.pick(both, 2))
+    check("both languages: the short cue is still warned about",
+          any("only 0.50s" in w for w in Q.text_checks(both)[1]))
+    for l in ("zh", "fa"):
+        iss, warn = Q.text_checks(only(l))
+        check(f"{l} only: text checks run without the other key", not iss, iss)
+        check(f"{l} only: pick works", Q.pick(only(l), 2) and all(k < 3 for k in Q.pick(only(l), 2)))
+    bad = only("fa"); bad[0]["fa"] = "الله"
+    check("fa only: Farsi problems still reported", any("fa" in i for i in Q.text_checks(bad)[0]))
+    blank = only("zh"); blank[0]["zh"] = " "
+    check("zh only: an empty line is still an issue", any("empty" in i for i in Q.text_checks(blank)[0]))
+    check("pick on no cues is empty", Q.pick([], 3) == [])
+    # frames: stub fonts and ffmpeg, look at the ASS it wrote
+    real_run, real_fonts = Q.subprocess.run, B.check_fonts
+    Q.subprocess.run = lambda cmd, **k: None
+    B.check_fonts = lambda: None
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            st = _style("custom", fa={"color": "yellow", "pos": "top"})
+            Q.frames(only("fa"), "v.mp4", pathlib.Path(d), "split", 1, style={**st, "subs": [st["subs"][0]]})
+            txt = (pathlib.Path(d) / "qa.ass").read_text(encoding="utf-8")
+            check("frames: the style reaches the QA ASS (yellow, top, fa only)",
+                  "&H0000FFFF" in txt and "Style: ZH" not in txt and re.search(r"Style: FA,.*,8,60,60", txt))
+            Q.frames(both, "v.mp4", pathlib.Path(d), "split", 1)
+            check("frames: no style is the old layout output",
+                  (pathlib.Path(d) / "qa.ass").read_text(encoding="utf-8") == B.ass(both, 0.0, "split"))
+    finally:
+        Q.subprocess.run, B.check_fonts = real_run, real_fonts
+
 # a synthetic recording: announcements, a song block, the "sermon", a trailing song
 def _asr_fixture(blocks):
     segs, t = [], 0.0
@@ -1317,7 +1368,7 @@ if __name__ == "__main__":
               test_asr_fixes, test_editor_save_endpoint,
               test_byte_identical_defaults, test_cues_language_agnostic, test_style_json,
               test_service_sentences_and_span, test_service_audio_checks,
-              test_service_transcribe_and_suspects, test_provider):
+              test_service_transcribe_and_suspects, test_provider, test_qa_one_language):
         try:
             t()
         except Exception as e:
