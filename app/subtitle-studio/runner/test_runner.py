@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Runner unit tests: python3 runner/test_runner.py (no network, no ffmpeg)."""
-import io, os, pathlib, signal, subprocess, sys, tempfile, time, unittest, urllib.error
+import hashlib, io, os, pathlib, signal, subprocess, sys, tempfile, time, unittest, urllib.error
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import stages, daemon, client  # noqa: E402
@@ -150,6 +150,36 @@ class FakeJob:
             raise client.ApiError(409, '{"error":"x","code":"name_taken"}')
         self.intents.append(key)
 
+    # The Worker's R2 video endpoints, in memory: parts are checked by MD5 like the real ones.
+    part_size = 10
+    stored = None
+    started = 0
+    damage_once = 0
+    sent = None
+
+    def video_start(self, name, size, md5):
+        self.started += 1
+        self.video = {"name": name, "size": size, "md5": md5}
+        self.stored = self.stored if self.stored is not None else {}
+        self.sent = self.sent or []
+        parts = -(-size // self.part_size)
+        return {"key": f"out/{name[:-4]}-r2.mp4", "size": size, "part_size": self.part_size, "parts": parts,
+                "have": {str(n): hashlib.md5(d).hexdigest() for n, d in self.stored.items()}}
+
+    def video_part(self, n, data, md5):
+        if self.damage_once:
+            self.damage_once -= 1
+            raise client.ApiError(422, '{"error":"damaged","code":"part_md5"}')
+        assert hashlib.md5(data).hexdigest() == md5
+        self.stored[n] = data
+        self.sent.append(n)
+        return {"n": n}
+
+    def video_complete(self):
+        blob = b"".join(self.stored[n] for n in sorted(self.stored))
+        self.blob = blob
+        return {"ok": True, "key": "out/x", "size": len(blob), "md5": hashlib.md5(blob).hexdigest()}
+
 
 class RenderQa(unittest.TestCase):
     def test_blocking_issues_go_back_to_check(self):
@@ -225,6 +255,164 @@ class Delivery(unittest.TestCase):
             self.run_delivery(work, dest, jc)
             self.assertEqual(jc.intents[0], "Heartbeat-2026-12-13-sermon-fa-r2-1080p.mp4")
             self.assertEqual((dest / "Heartbeat-2026-12-13-sermon-fa-1080p.mp4").read_bytes(), b"BBBB")
+
+
+class R2Delivery(unittest.TestCase):
+    """The default: upload to the website's own storage; no rclone, no Google."""
+
+    def run_it(self, work, jc, deliver_to=None):
+        job = {"langs": ["fa"], "date": "2026-12-13", "render_rev": 2, "source_kind": "drive", "source_id": "x"}
+        jc.ex = {"job": job}
+        old = os.environ.pop("SUBS_DELIVER_TO", None)
+        if deliver_to is not None:
+            os.environ["SUBS_DELIVER_TO"] = deliver_to
+        try:
+            stages.stage_delivering(jc, job, work)
+        finally:
+            os.environ.pop("SUBS_DELIVER_TO", None)
+            if old is not None:
+                os.environ["SUBS_DELIVER_TO"] = old
+
+    def test_targets_default_to_r2_and_drive_is_opt_in(self):
+        self.assertEqual(client.delivery_targets(""), (True, None))
+        self.assertEqual(client.delivery_targets("r2"), (True, None))
+        self.assertEqual(client.delivery_targets("gdrive:HBC Media/Translated Sermons/"), (False, "gdrive:HBC Media/Translated Sermons"))
+        self.assertEqual(client.delivery_targets("r2, gdrive:X"), (True, "gdrive:X"))
+        with self.assertRaises(SystemExit):
+            client.delivery_targets("gdrive:A,gdrive:B")
+        old = os.environ.pop("SUBS_DELIVER_TO", None)
+        try:
+            self.assertEqual(daemon.delivers(), ["r2"])
+            os.environ["SUBS_DELIVER_TO"] = "r2,gdrive:X"
+            self.assertEqual(daemon.delivers(), ["r2", "drive"])
+            os.environ["SUBS_DELIVER_TO"] = "gdrive:X"
+            self.assertEqual(daemon.delivers(), ["drive"])
+        finally:
+            os.environ.pop("SUBS_DELIVER_TO", None)
+            if old is not None:
+                os.environ["SUBS_DELIVER_TO"] = old
+
+    def test_uploads_in_parts_with_the_whole_file_md5_and_never_touches_rclone(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            data = bytes(range(37))
+            (work / "render-r2.mp4").write_bytes(data)
+            jc = FakeJob()
+            orig = subprocess.run
+            subprocess.run = lambda *a, **k: self.fail("rclone must not run for an r2-only delivery")
+            try:
+                self.run_it(work, jc)
+            finally:
+                subprocess.run = orig
+            self.assertEqual(jc.blob, data)
+            self.assertEqual(jc.video["md5"], hashlib.md5(data).hexdigest())
+            self.assertEqual(jc.video["name"], "Heartbeat-2026-12-13-sermon-fa-1080p.mp4")
+            self.assertEqual(jc.sent, [1, 2, 3, 4])
+            self.assertEqual(jc.intents, [], "no Drive receipt")
+            self.assertTrue((work / ".done").exists())
+            stage, kw = jc.reports[-1]
+            self.assertEqual((stage, kw["ok"]), ("delivering", True))
+            self.assertIn("r2", kw["data"]["delivered"])
+            self.assertNotIn("drive", kw["data"]["delivered"])
+            self.assertTrue(any(kw.get("progress") == 1.0 for _, kw in jc.reports), "progress is reported")
+
+    def test_resumes_with_the_parts_the_worker_already_holds(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            data = bytes(range(37))
+            (work / "render-r2.mp4").write_bytes(data)
+            jc = FakeJob()
+            jc.stored = {1: data[:10], 2: data[10:20], 3: b"stale-data"}   # part 3 differs from the file's
+            self.run_it(work, jc)
+            self.assertEqual(jc.sent, [3, 4], "parts 1 and 2 matched by MD5 and were skipped; 3 was re-sent")
+            self.assertEqual(jc.blob, data)
+
+    def test_a_damaged_part_is_sent_again_but_other_errors_fail_the_stage(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            (work / "render-r2.mp4").write_bytes(b"0123456789abc")
+            jc = FakeJob()
+            jc.damage_once = 1
+            self.run_it(work, jc)
+            self.assertEqual(jc.blob, b"0123456789abc")
+            jc2 = FakeJob()
+            jc2.damage_once = 5
+            with self.assertRaises(client.ApiError):
+                self.run_it(work, jc2)
+
+    def test_stale_epoch_stops_the_upload(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            (work / "render-r2.mp4").write_bytes(b"0123456789abc")
+
+            class Lost(FakeJob):
+                def video_part(self, n, data, md5):
+                    raise client.StaleEpoch("lease lost")
+            with self.assertRaises(client.StaleEpoch):
+                self.run_it(work, Lost())
+
+    def test_a_done_receipt_is_not_uploaded_again_and_needs_no_render(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)   # no render file: nothing pending, so no re-render either
+            jc = FakeJob()
+            jc.receipts = [{"kind": "r2", "lang": "", "rev": 2, "state": "done", "key": "out/x-r2.mp4"}]
+            self.run_it(work, jc)
+            self.assertEqual(jc.started, 0)
+            self.assertEqual(jc.reports[-1][1]["data"]["delivered"], {"r2": "out/x-r2.mp4"})
+
+    def test_a_deleted_receipt_uploads_again(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            (work / "render-r2.mp4").write_bytes(b"0123456789")
+            jc = FakeJob()
+            jc.receipts = [{"kind": "r2", "lang": "", "rev": 2, "state": "deleted", "key": "out/x-r2.mp4"}]
+            self.run_it(work, jc)
+            self.assertEqual(jc.started, 1)
+
+    def test_both_targets_deliver_to_each(self):
+        with tempfile.TemporaryDirectory() as d:
+            work, dest = pathlib.Path(d) / "w", pathlib.Path(d) / "out"
+            work.mkdir()
+            dest.mkdir()
+            (work / "render-r2.mp4").write_bytes(b"video-bytes")
+            jc = FakeJob()
+            self.run_it(work, jc, deliver_to=f"r2,{dest}")
+            self.assertEqual(jc.blob, b"video-bytes")
+            self.assertEqual((dest / "Heartbeat-2026-12-13-sermon-fa-1080p.mp4").read_bytes(), b"video-bytes")
+            delivered = jc.reports[-1][1]["data"]["delivered"]
+            self.assertIn("r2", delivered)
+            self.assertIn("drive", delivered)
+
+    def test_missing_render_asks_for_a_rerender_when_r2_is_pending(self):
+        with tempfile.TemporaryDirectory() as d:
+            jc = FakeJob()
+            self.run_it(pathlib.Path(d), jc)
+            self.assertEqual(jc.reports, [("delivering", {"ok": True, "goto": "rendering"})])
+
+    def test_client_sends_epoch_and_part_md5(self):
+        seen = []
+
+        class Res(io.BytesIO):
+            status = 200
+            headers = {"content-type": "application/json"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def opener(req, timeout=None):
+            seen.append(req)
+            return Res(b"{}")
+        jc = client.Client("https://x.test", "tok", opener=opener).job("j1", 4)
+        jc.video_part(3, b"abc", "m" * 32)
+        self.assertEqual(seen[0].full_url, "https://x.test/video/api/runner/jobs/j1/video/parts/3")
+        self.assertEqual(seen[0].get_method(), "PUT")
+        self.assertEqual(seen[0].get_header("X-epoch"), "4")
+        self.assertEqual(seen[0].get_header("X-part-md5"), "m" * 32)
+        jc.video_start("a.mp4", 5, "m" * 32)
+        self.assertIn(b'"epoch": 4', seen[1].data)
 
 
 class Inputs(unittest.TestCase):

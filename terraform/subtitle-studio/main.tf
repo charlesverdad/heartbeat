@@ -46,6 +46,16 @@ resource "cloudflare_r2_bucket_lifecycle" "media" {
         condition = { type = "Age", max_age = 7 * 24 * 3600 }
       }
     },
+    # Finished videos live at jobs/<id>/out/ and are kept until a person deletes them. Only the
+    # leftovers of a half-sent upload (an abandoned multipart) are cleaned up; no object expires.
+    {
+      id         = "abort-stale-uploads-under-jobs"
+      enabled    = true
+      conditions = { prefix = "jobs/" }
+      abort_multipart_uploads_transition = {
+        condition = { type = "Age", max_age = 7 * 24 * 3600 }
+      }
+    },
   ]
 }
 

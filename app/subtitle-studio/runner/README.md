@@ -21,8 +21,11 @@ line (YouTube refuses cloud IPs; a home line works).
 2. **Tools:** `brew install ffmpeg rclone`, plus `deno` for yt-dlp's JavaScript challenge.
    Then `python3 youtube/zh_subs/fetch_fonts.py` for the burn fonts.
 
-3. **Google:**
-   - rclone's `gdrive:` remote, already set up as in `.claude/LEARNINGS.md` › Google Drive.
+3. **Google (all optional):**
+   - Delivery needs **no Google access**: by default the finished video is uploaded to
+     the website and downloaded from its page.
+   - rclone's `gdrive:` remote is needed only to list Drive recordings, to fetch a Drive
+     recording, or for the opt-in Drive copy (set up as in `.claude/LEARNINGS.md` › Google Drive).
    - For YouTube tracks, `python youtube/captions/yt_captions.py auth` (see
      `/sermon-youtube-captions`).
    - The website itself holds no Google tokens.
@@ -63,7 +66,7 @@ line (YouTube refuses cloud IPs; a home line works).
 | `SUBS_WORKDIR` | `~/Library/Application Support/heartbeat-subtitles` | Job folders. The sweep keeps 30 GB free |
 | `SUBS_RECORDINGS` | unset | rclone path of the stream-recordings folder; listed on screen 1 |
 | `SUBS_DRIVE_REMOTE` | `gdrive:` | Remote used to fetch a Drive file by id |
-| `SUBS_DELIVER_TO` | `gdrive:HBC Media/Translated Sermons` | Where finished videos go |
+| `SUBS_DELIVER_TO` | `r2` | Where finished videos go. `r2` uploads to the website (a download link on the done page; no Google access, no extra credentials: it uses the runner token). An rclone path, e.g. `gdrive:HBC Media/Translated Sermons`, is the opt-in Drive copy. Both: `r2,gdrive:HBC Media/Translated Sermons` (at most one rclone path, no commas in it) |
 | `SUBS_YOUTUBE_TRACKS` | `1` | Upload draft caption tracks when the source is a YouTube video |
 | `SUBS_PROVIDER` | `azure` | `azure` or `claude` |
 | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT` | | From `terraform/live-translate` outputs |
@@ -80,7 +83,12 @@ line (YouTube refuses cloud IPs; a home line works).
   another runner took the job, the child is killed. The website would refuse its
   writes anyway, because of the epoch.
 - **Stages can be re-run.** Outputs that already exist are skipped. Delivery checks
-  its receipts and the remote file size before copying again.
+  its receipts, and compares MD5 before copying to Drive again.
+- **R2 delivery** sends the MP4 in 32 MiB parts, each with its MD5 (the Worker verifies it).
+  If the runner restarts mid-upload it asks the Worker which parts it already holds and
+  sends only the rest. The video is kept on the website until someone deletes it on the
+  done page. The runner reports what it delivers to in its heartbeat, and the page shows
+  Drive as a destination only when it is configured here.
 - **Logs:** `<workdir>/<job>/<stage>.log`, plus the daemon's stdout (launchd sends
   it to `~/Library/Logs/heartbeat-subtitle-runner.log`).
 
@@ -91,9 +99,10 @@ cd app/subtitle-studio
 npx wrangler d1 migrations apply hb-subtitle-studio --local
 npx wrangler dev --port 8795 --var DEV_NO_ACCESS:1     # never set DEV_NO_ACCESS in production
 # register a dev runner with a throwaway token in the local D1, then:
-SUBS_DEV_TOKEN=dev.<token> SUBS_DELIVER_TO=/tmp/out python3 runner/daemon.py --base http://localhost:8795 --name dev
+SUBS_DEV_TOKEN=dev.<token> python3 runner/daemon.py --base http://localhost:8795 --name dev   # delivers to local R2
 python3 runner/test_runner.py
 ```
 
-Never point a local test at the real `gdrive:` folders: set `SUBS_DELIVER_TO` to a
-local path.
+The default `r2` delivery goes to the local dev bucket, so it needs nothing else. Never
+point a local test at the real `gdrive:` folders: to try the Drive path, set
+`SUBS_DELIVER_TO` to a local directory instead.

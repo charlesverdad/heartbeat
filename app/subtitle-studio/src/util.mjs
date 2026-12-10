@@ -34,6 +34,11 @@ export async function textHash(text) {
 	return hex(await crypto.subtle.digest('SHA-1', new TextEncoder().encode(text))).slice(0, 12);
 }
 
+/** MD5 of bytes, as 32 hex chars. Not for security: it is the checksum Drive and rclone speak too. */
+export async function md5hex(buf) {
+	return hex(await crypto.subtle.digest('MD5', buf));
+}
+
 export async function sha256hex(text) {
 	return hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
 }

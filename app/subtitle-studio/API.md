@@ -32,7 +32,8 @@ state with `lease_until = 0`, so it becomes claimable.
 |---|---|---|---|
 | GET | `/api/jobs` | | `{jobs:[summary]}`, newest first, 50 |
 | POST | `/api/jobs` | `{source:{kind:'drive'\|'upload'\|'youtube', id}, title, date?}` | `{job}` (state `queued`) |
-| GET | `/api/jobs/:id` | | `{job, runner_online}` |
+| GET | `/api/jobs/:id` | | `{job, runner_online, delivers, video}`. `delivers` is what the online runners report they can deliver to (`"r2"`, `"drive"`; `[]` when none is online). `video` is the newest stored video, `{rev, key, name, size, md5, at, current}`, or null |
+| DELETE | `/api/jobs/:id/video` | | `{deleted, changed}`. Allowed in `done`. Removes the stored videos from R2; the receipts stay, marked `deleted` |
 | GET | `/api/jobs/:id/sentences` | | `{rev, sentences:[{sid, start, end, kind, text, base, hash, suggest?, edited_by?, tr?:{fa?, zh?}}]}` |
 | POST | `/api/jobs/:id/edits` | `{edits:[{sid, field:'en'\|'fa'\|'zh'\|'kind', text, base_hash, en_hash?}]}` | `{rev, applied:[sid], conflicts:[{sid, field, current}]}`. `en_hash` is required for `fa`/`zh` (see below) |
 | POST | `/api/jobs/:id/replace` | `{find, replace, remember?:bool}` | `{rev, applied:[sid], count}`. Whole-word, case-insensitive, only in `en` of `kind='speech'` lines |
@@ -41,7 +42,7 @@ state with `lease_until = 0`, so it becomes claimable.
 | POST | `/api/jobs/:id/retry` | | `{job}`. From `failed`, back to `failed_stage`, claimable; a job that failed in `rendering` goes back to `check` instead, so the text can be fixed and sent again |
 | POST | `/api/jobs/:id/restyle` | `{style}` | Allowed in `check` or `done`; queues a new render (state `rendering`) without re-translating. From `check` it refuses (409 `untranslated`) while a line lacks a translation, like Send |
 | POST | `/api/jobs/:id/publish-tracks` | | Queues the `publish` stage. Allowed in `done` |
-| GET | `/api/jobs/:id/artifact/*key` | | R2 object, streamed. Only keys under `jobs/:id/` |
+| GET/HEAD | `/api/jobs/:id/artifact/*key` | optional `Range` | R2 object, streamed. Only keys under `jobs/:id/`. One byte range is honoured (`a-b`, `a-`, `-N`; 206, `Content-Range`; 416 past the end). A finished video (`out/…`) is sent with `Content-Disposition: attachment; filename="…"` |
 | POST | `/api/uploads` | `{name, size, title?, date?}` | `{job_id, part_size, parts}`, an R2 multipart upload; the job is `uploading` |
 | PUT | `/api/uploads/:job/:part` | bytes, `Content-Length` | `{n, etag}` |
 | POST | `/api/uploads/:job/complete` | `{parts:[{n, etag}]}` | `{job}` (state `fetching`). See Uploads below |
@@ -69,7 +70,7 @@ language. `langs` is derived from `subs`.
 
 | Method | Path | Body | Returns |
 |---|---|---|---|
-| POST | `/api/runner/heartbeat` | `{version, commit, busy_heavy:bool, disk_free_gb}` | `{ok, min_version}` |
+| POST | `/api/runner/heartbeat` | `{version, commit, busy_heavy:bool, disk_free_gb, delivers?:['r2'\|'drive']}` | `{ok, min_version}`. `delivers` is the runner's configured delivery targets (`SUBS_DELIVER_TO`); the page shows Drive only while an online runner reports it |
 | POST | `/api/runner/claim` | `{heavy_ok:bool}` | `{job, epoch}` or 204 when there is nothing to claim. With `heavy_ok=false`, only `translating` and `delivering` are claimable |
 | POST | `/api/runner/jobs/:id/renew` | `{epoch}` | 200, or 409 when the lease is lost (the runner must kill its stage) |
 | POST | `/api/runner/jobs/:id/report` | `{epoch, stage, ok, progress?, error?, data?, goto?}` | `{job}`. `ok:true` with `stage == state` advances the job. `progress` (0–1) and `data` only update the job (`data` is merged key by key, e.g. `qa`, `usage:{input_tokens, output_tokens}`). `goto` (with `ok:true` only): `stage:'rendering'` + `goto:'check'` (text problems found; `render_rev` becomes null) or `stage:'delivering'` + `goto:'rendering'` (rendered file missing; `render_rev` kept). Anything else is 400 |
@@ -80,6 +81,25 @@ language. `langs` is derived from `subs`.
 | GET | `/api/runner/jobs/:id/export` | | `{job, sentences, translations, edits, style}`, everything the build stage needs |
 | PUT | `/api/runner/recordings` | `{items:[…]}` | Replaces the recordings listing |
 | POST | `/api/runner/jobs/:id/delivery` | `{epoch, kind:'drive'\|'yt', lang?, key, state:'intent'\|'done', ref?}` | `{ok, rev}`. A Drive `key` (file name) belongs to one job: if another job holds it, 409 `name_taken` and the runner retries with a job-id suffix. The same job may repeat its own intent/done |
+
+### Delivering the video to R2
+
+The default delivery. The finished MP4 is stored in the service's bucket at
+`jobs/:id/out/<name>-r<rev>.mp4` (not under `tmp/`, so it never expires) and is downloaded from
+the page. All three calls need the job to be in `delivering` and held by the caller at `epoch`
+(409 `stale_epoch` or `wrong_stage` otherwise); every statement that writes carries the fence.
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| POST | `/api/runner/jobs/:id/video` | `{epoch, name, size, md5}` | Starts or resumes the upload for the job's `render_rev`. `name` is `[A-Za-z0-9._-]` (the revision and `.mp4` are added to it), `size` up to 20 GB, `md5` of the whole file. `{key, size, part_size, parts, have:{n: md5}}`, where `have` lists parts already stored; or `{done:true, key, size, md5}` when an identical object is already there. A different `size`/`md5` for the same revision abandons the old pieces. 409 `stale_epoch` if the object was written at a higher epoch |
+| PUT | `/api/runner/jobs/:id/video/parts/:n` | bytes; headers `X-Epoch`, `X-Part-MD5`, `Content-Length` | `{n, etag, md5}`. Every part is exactly `part_size` bytes except the last. The Worker computes the MD5 of what arrived; a mismatch is 422 `part_md5` and nothing is stored (send the part again). A part may be sent again |
+| POST | `/api/runner/jobs/:id/video/complete` | `{epoch}` | Stitches the parts (409 `missing_parts` lists the gaps), checks the size, writes the receipt and returns `{ok, key, size, md5}`. Repeating it after success is harmless |
+
+The receipt is a `deliveries` row `(job, 'r2', '', rev)` with `key`, `size`, `md5`; its state is
+`intent` while uploading, `done` once complete, and `deleted` after the page removed the file.
+It is written only by these calls: the generic `/delivery` call refuses `kind:'r2'`. The whole-file
+MD5 is the runner's, recorded with the object; each part's MD5 was verified on arrival, and the
+total size is checked at completion.
 
 ## Epoch fencing
 

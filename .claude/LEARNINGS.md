@@ -914,3 +914,8 @@ Decided by Opus 5.5, for Charles's request to "only correct a few" lines:
   fetch time — it is the only other copy. Keep re-creatable media under R2 `tmp/` (lifecycle prefix
   rules can't match a mid-key segment).
 - Worktree isolation refuses compound shell lines containing git/heredocs: run git commands alone.
+- Delivery defaults to R2 (`SUBS_DELIVER_TO=r2`; Drive is opt-in via an rclone path): the runner has no R2
+  credentials, so it uploads through the Worker (`/video`, parts, `complete`). R2 can't list multipart parts and
+  its ETag is not MD5, so accepted parts and their MD5s are kept in D1 (`video_parts`) and each part's MD5 is
+  verified in the Worker (`crypto.subtle.digest('MD5')` works in workerd; fakes.mjs teaches Node's WebCrypto it).
+  Buffer a part in memory to hash it: a tee'd stream has no length, and R2 `uploadPart` needs one.

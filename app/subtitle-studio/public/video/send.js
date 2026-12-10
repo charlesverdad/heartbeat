@@ -1,6 +1,6 @@
 // Step 4: check and send, then progress, then the finished video (links, restyle, publish tracks).
 import { api, say, artifact, loadSentences, textHash, normText } from './api.js';
-import { h, fmt, clock, toast, progressBar, setProgress, runnerNote, failedCard } from './ui.js';
+import { h, fmt, fmtSize, clock, toast, progressBar, setProgress, runnerNote, failedCard } from './ui.js';
 import { createStyleEditor, LANGS } from './look.js';
 
 const LANG_NAME = { fa: 'Farsi', zh: 'Traditional Chinese' };
@@ -283,6 +283,8 @@ async function check(root, ctx) {
 	restyle.addEventListener('click', () => go(restyle, () => api('POST', `/jobs/${id}/restyle`, { style: ed.getStyle() })));
 
 	const problems = (qa.issues || []).length;
+	const driveOn = (ctx.delivers || []).includes('drive');
+	const r2On = !(ctx.delivers || []).length || ctx.delivers.includes('r2'); // nobody online: the default
 	root.replaceChildren(
 		...[
 		h('section', { class: 'intro' }, h('h1', { text: 'Check and send' }), h('p', { text: 'The translation is done. Glance at the lines the AI was unsure of, choose where the video goes, and we’ll make it.' })),
@@ -302,7 +304,10 @@ async function check(root, ctx) {
 				'aside',
 				{},
 				h('h2', { text: 'Where should it go?' }),
-				h('section', { class: 'dest', 'aria-labelledby': 'gd' }, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: true, disabled: true }), h('span', {}, h('b', { id: 'gd', text: 'Google Drive' }), h('span', { class: 'hint', text: 'A video file with the subtitles burned in. Plays anywhere, including Drive on a phone.' }))), h('p', { class: 'hint', text: 'HBC Media › Translated Sermons' })),
+					// Where it goes is set up on the church computer, so these rows show what is on (the runner
+					// reports it). They are not switches. Download from this page is the default.
+					h('section', { class: 'dest', 'aria-labelledby': 'gd' }, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: r2On, disabled: true }), h('span', {}, h('b', { id: 'gd', text: 'Download from this page' }), h('span', { class: 'hint', text: r2On ? 'A video file with the subtitles burned in. It is kept here and you download it when it is ready. Only people signed in to this site can get it.' : 'Not switched on at the church computer.' })))),
+					h('section', { class: 'dest', 'aria-labelledby': 'dv' }, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: driveOn, disabled: true }), h('span', {}, h('b', { id: 'dv', text: 'Google Drive' }), h('span', { class: 'hint', text: driveOn ? 'Also copied to the church’s Translated Sermons folder in Google Drive.' : 'Not set up on the church computer, so the video is not copied to Drive.' })))),
 				h(
 					'section',
 					{ class: 'dest', 'aria-labelledby': 'yt' },
@@ -325,7 +330,7 @@ async function check(root, ctx) {
 
 const SEND_STAGES = [
 	['rendering', 'Making the video', 'About 10 minutes for a long sermon. The church computer burns the subtitles in.'],
-	['delivering', 'Sending it', 'Copying to Google Drive and checking the copy.'],
+	['delivering', 'Saving it', 'Storing the video here so you can download it, and copying it to Google Drive if that is set up. Each piece is checked as it goes.'],
 	['publishing', 'Publishing the tracks', 'Making the YouTube subtitle tracks public.'],
 ];
 
@@ -413,6 +418,40 @@ function done(root, ctx) {
 		publishBox.replaceChildren(h('span', { class: 'sub', text: 'Anyone watching the video can then turn them on.' }), yes, h('button', { type: 'button', class: 'btn ghost', onclick: () => drawPublish(false) }, 'Not yet'));
 	}
 	drawPublish(false);
+	// The stored video: download it here; delete it when it is no longer wanted (it is kept until then).
+	const videoPanel = h('section', { class: 'panel', 'aria-labelledby': 'dl' });
+	let video = ctx.video;
+	function drawVideo(confirming) {
+		videoPanel.hidden = !video && !!d.drive && !d.r2; // a Drive-only delivery has no video here
+		const kids = [h('h2', { id: 'dl', text: 'Download video' })];
+		if (!video) {
+			kids.push(h('p', { class: 'sub', text: d.r2 ? 'This video was deleted from this page. To get it again, change the style below and make it again.' : 'No video is stored on this page for this job.' }));
+			return videoPanel.replaceChildren(...kids);
+		}
+		const gone = h('button', { type: 'button', class: 'btn ghost', onclick: () => drawVideo(true) }, 'Delete video');
+		const yes = h('button', { type: 'button', class: 'btn solid' }, 'Yes, delete it');
+		yes.addEventListener('click', async () => {
+			yes.disabled = true;
+			try {
+				await api('DELETE', `/jobs/${id}/video`);
+				video = null;
+				drawVideo(false);
+			} catch (e) {
+				yes.disabled = false;
+				err.textContent = say(e);
+			}
+		});
+		kids.push(
+			h('div', { class: 'copyline' }, h('code', { text: video.name }), video.size ? h('span', { class: 'muted', text: fmtSize(video.size) }) : null),
+			confirming
+				? h('div', { class: 'row' }, h('span', { class: 'sub', text: 'This removes the file from this page. It can be made again.' }), yes, h('button', { type: 'button', class: 'btn ghost', onclick: () => drawVideo(false) }, 'Keep it'))
+				: h('div', { class: 'row' }, h('a', { class: 'btn primary', href: artifact(id, video.key), download: video.name }, 'Download video'), gone),
+			h('p', { class: 'hint', text: 'The subtitles are burned in, so it plays anywhere. It stays here until you delete it, and only people signed in to this site can download it.' }),
+		);
+		videoPanel.replaceChildren(...kids);
+	}
+	drawVideo(false);
+
 
 	const ed = createStyleEditor({ job, style: job.style, fixedLangs: langs });
 	const again = h('button', { type: 'button', class: 'btn solid' }, 'Make it again in this style');
@@ -436,13 +475,16 @@ function done(root, ctx) {
 			h(
 				'div',
 				{ class: 'main' },
-				h(
-					'section',
-					{ class: 'panel', 'aria-labelledby': 'dr' },
-					h('h2', { id: 'dr', text: 'Google Drive' }),
-					where ? h('div', { class: 'copyline' }, h('code', { text: where }), copy) : h('p', { class: 'sub', text: 'Delivered. The church computer did not report where.' }),
-					h('p', { class: 'hint', text: 'The subtitles are burned in, so it plays anywhere. Drive may take a few minutes to make it playable.' }),
-				),
+				videoPanel,
+				d.drive
+					? h(
+							'section',
+							{ class: 'panel', 'aria-labelledby': 'dr' },
+							h('h2', { id: 'dr', text: 'Google Drive' }),
+							h('div', { class: 'copyline' }, h('code', { text: where }), copy),
+							h('p', { class: 'hint', text: 'The subtitles are burned in, so it plays anywhere. Drive may take a few minutes to make it playable.' }),
+					  )
+					: null,
 				job.source_kind === 'youtube'
 					? h(
 							'section',

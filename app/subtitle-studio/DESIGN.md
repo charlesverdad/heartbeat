@@ -2,7 +2,8 @@
 
 The `/sermon-farsi-subtitles` skill as a service. A team member picks a streamed
 service, checks the English, and chooses up to two languages and a style. They
-get back a burned video in Google Drive and, optionally, caption tracks on the
+get back a burned video to download from the page (and, if the church computer is
+set up for it, a copy in Google Drive) and, optionally, caption tracks on the
 YouTube video, usually within one to two hours. It uses the same Python
 pipeline, briefs and glossaries as the skill.
 
@@ -20,7 +21,7 @@ pipeline, briefs and glossaries as the skill.
 | Good translation | The skill's briefs, glossaries and Bible-version rules, sent batch by batch to a strong LLM, with context carried across batch seams. The default model is picked by an eval against past sermons that a person reviewed. |
 | Fixing mis-heard English | Screen 2. Audio plays beside each line, suspect words are marked, and the ASR resolver has already proposed fixes. "Change it everywhere" applies a fix across the sermon. Lines the song filter dropped can be brought back. Fixed names go into the church word list. |
 | Ready in 1–2 h | Machine time is ~35 min in the best case and ~75 min in the worst (table below). Within a 2-hour target that leaves 45–85 min for a person to check. |
-| Drive or YouTube | A burned MP4 in the HBC Media › Translated Sermons drive. Optionally, one caption track per language on the YouTube video, uploaded as **drafts** and published only on request. |
+| Download, Drive or YouTube | A burned MP4 stored in the service's R2 bucket and downloaded from the page behind the Access sign-in (the default, see D1 below). Optionally a copy in HBC Media › Translated Sermons on Drive, and one caption track per language on the YouTube video, uploaded as **drafts** and published only on request. |
 | Up to two languages | v1 offers Farsi, Traditional Chinese, or both. More languages need a brief and a language-agnostic cue builder (build step 1b). |
 | Style customisation | Screen 3: per-language size, position, outline or box, and colour, plus presets ("House style" split, "Both at the bottom", "Your own"). A live preview over a real frame, a rendered 20-second test clip, and restyling without re-translating. |
 
@@ -111,8 +112,8 @@ runner (Mac, launchd, own venv, no nix-shell) ──poll──► /video/api/run
 | `building` | runner | `build_bilingual.py` (s2tw for zh-Hant), then `qa_bilingual.py`: text checks, **contact sheets**, and a Whisper **sync** spot-check. Failures block. |
 | `check` | person | Screen 4: the contact sheets to **look at** (the skill's rule: code can't see a collision with burned English, a camera inset or a tofu box), QA warnings with jump links, a 20-second test clip, and a per-language line editor. Edit a translation: kept word for word. Edit the English: that line is re-translated in both languages. × removes it. "Send" fixes the revision being delivered. |
 | `rendering` | runner | `bilingual_ass.py --style job-style.json` on the start–end cut, with x264 crf 18 medium (the skill's settings). The A/B (2026-12-11) settled it: VideoToolbox was no faster and lower quality. |
-| `delivering` | runner | rclone copy to Drive, then `rclone check --checksum`. Caption tracks go up through `yt_captions.py` as drafts, updated in place if a track exists. |
-| `done` | | Drive link and track ids shown. "Publish tracks" is a separate explicit action. |
+| `delivering` | runner | Per `SUBS_DELIVER_TO`: upload the MP4 to R2 through the Worker (multipart, per-part MD5, resumable), and/or rclone copy to Drive with an MD5 comparison. Caption tracks go up through `yt_captions.py` as drafts, updated in place if a track exists. |
+| `done` | | A **Download video** button with the file name and size (and a **Delete video** button), the Drive path if Drive was used, and track ids. "Publish tracks" is a separate explicit action. |
 
 Any machine state can fail. **Retry** resumes from that stage. Human states wait
 without a deadline. The job page shows "waiting for you since 1:05" and an
@@ -150,9 +151,13 @@ process a large video.
     result is discarded.
   - A delivery records the exact revision it rendered.
 - **Retention:**
-  - The source video and the rendered MP4 never go to R2. They stay on the
-    runner until delivery is checked, then are deleted (a disk sweep keeps under
-    30 GB free).
+  - The source video stays on the runner (an uploaded source is also in R2
+    under `tmp/` until fetched). The rendered MP4 stays on the runner until
+    delivery is checked, then the disk sweep may take it (it keeps 30 GB free).
+  - The finished MP4 is also kept in R2 at `jobs/<id>/out/<name>-r<rev>.mp4`
+    until a person deletes it from the done screen (D1 below). No lifecycle
+    rule expires it; one rule aborts half-sent multipart uploads under `jobs/`
+    after 7 days.
   - Transcripts, edits, translations, cues and styles are **kept** in R2 and D1,
     with no lifecycle rule, so a reviewed sermon can be re-burned years later
     without re-translating.
@@ -161,8 +166,15 @@ process a large video.
   - Before an external call, the runner writes a `delivery` row
     (`intent → done`).
   - Drive: the target name is decided from the revision (`…-fa-zhHant-1080p.mp4`,
-    or `-r<rev>` when one is already there), and a retry checks the name and size
-    before copying again.
+    or `-r<rev>` when one is already there), and a retry compares MD5 before
+    copying again.
+  - R2: one receipt per revision (`deliveries`, kind `r2`, with size and MD5).
+    The upload is a multipart upload whose accepted parts are recorded in D1
+    (R2 cannot list them), so a runner that restarts resumes with the missing
+    parts. Each part carries its MD5 and the Worker verifies it before storing
+    it; completion checks the total size. Start, every part and completion carry
+    the epoch, and the fence is inside the SQL. The key includes the revision, so
+    a restyle never overwrites an earlier file.
   - YouTube: `yt_captions.py` already lists and updates in place, never inserting
     a duplicate.
   - Quota (about 20 inserts a day) is checked before sending.
@@ -196,7 +208,10 @@ process a large video.
   live-translate's fail-closed `access.mjs` (copied, not imported across Workers).
   Mutations check `Origin`.
 - **Nothing is public by default:**
-  - Drive output goes to the church's shared drive.
+  - The stored video is served only through `/video/api/jobs/:id/artifact/…`,
+    behind Access, as an attachment. There is no public or signed URL. The runner
+    has no R2 credentials: it uploads through the Worker with its bearer token.
+  - Drive output (opt-in) goes to the church's shared drive.
   - YouTube tracks are drafts.
   - There is no public watch page in v1: YouTube's player terms forbid drawing
     over the embedded player, and anything else is an outside page.
@@ -300,6 +315,25 @@ Logged per job.
 - ☐ **S7:** v1 languages are Farsi and Traditional Chinese, one or both.
 - ☐ **S8:** Nothing is public by default; publishing is a separate, explicit
   step.
+- **D1 (2026-12-11, decided by Sonnet-5.5; supersedes the Drive default in S2):**
+  R2 is the default delivery target and Drive is opt-in. The user finds giving the
+  runner Drive access too sensitive; with R2 the runner needs no Google
+  credentials for delivery (YouTube tracks and Drive *sources* are separate and
+  stay optional). `SUBS_DELIVER_TO` is `r2` by default, an rclone path for Drive,
+  or `r2,<rclone path>` for both. The runner reports its targets in its heartbeat,
+  and the page shows Drive as a destination only while an online runner has it
+  configured. The rows are information, not switches: a per-job toggle would
+  claim a choice the runner's setup, not the page, makes.
+- **D2 (decided by Sonnet-5.5): retention of the stored video is "until deleted".**
+  The page has a Delete video button on done jobs (the receipt stays, marked
+  `deleted`). Cost is small (about 2 GB per sermon, roughly US$0.03 a month, no
+  egress fees) against the harm of a link that has silently expired, so there is
+  no automatic expiry. If the bucket grows, an age-based sweep can be added later
+  as a deliberate step.
+- **D3 (decided by Sonnet-5.5): parts are 32 MiB and buffered in the Worker**, so the
+  Worker can check each part's MD5 with one digest call (streaming a hash while
+  also feeding R2 needs a tee and a fixed-length stream) and stay well under the
+  128 MB memory limit. A 3 GB video is 96 requests.
 
 ## Review changes (v1 → v2)
 

@@ -17,7 +17,9 @@
 	<dict>
 		<key>PATH</key><string>/Users/YOU/.heartbeat-subtitles-venv/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
 		<key>SUBS_RECORDINGS</key><string>gdrive:HBC Media/Stream Recordings</string>
-		<key>SUBS_DELIVER_TO</key><string>gdrive:HBC Media/Translated Sermons</string>
+		<!-- r2 (default): upload to the website, download from its page; needs no Google access.
+		     Drive is opt-in: "gdrive:HBC Media/Translated Sermons", or both: "r2,gdrive:HBC Media/Translated Sermons". -->
+		<key>SUBS_DELIVER_TO</key><string>r2</string>
 		<key>SUBS_PROVIDER</key><string>azure</string>
 		<key>AZURE_OPENAI_ENDPOINT</key><string>https://hb-live-translate-oai.openai.azure.com/</string>
 		<key>AZURE_OPENAI_DEPLOYMENT</key><string>gpt-6.2-astra</string>

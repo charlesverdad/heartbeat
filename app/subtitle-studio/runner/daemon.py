@@ -17,16 +17,18 @@ Configuration that is not secret comes from the environment:
 
     SUBS_WORKDIR        where job folders live (default ~/Library/Application Support/heartbeat-subtitles)
     SUBS_RECORDINGS     rclone path of the stream-recordings folder, e.g. "gdrive:HBC Media/Stream Recordings"
-    SUBS_DELIVER_TO     rclone path for finished videos (default "gdrive:HBC Media/Translated Sermons")
+    SUBS_DELIVER_TO     where finished videos go: "r2" (default: uploaded to the website, downloaded from its
+                        page), an rclone path for Google Drive, e.g. "gdrive:HBC Media/Translated Sermons",
+                        or both: "r2,gdrive:HBC Media/Translated Sermons"
     SUBS_CANARY_VIDEO   a public YouTube id fetched once a day to prove YouTube still serves this runner
 """
 import argparse, json, logging, os, pathlib, re, shutil, signal, subprocess, sys, threading, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from client import Client, StaleEpoch, ApiError, keychain_token  # noqa: E402
+from client import Client, StaleEpoch, ApiError, delivery_targets, keychain_token  # noqa: E402
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 POLL_S = 15
 RENEW_S = 30
 HEARTBEAT_S = 30
@@ -49,9 +51,15 @@ def disk_free_gb(path):
 def preflight(workdir):
     """Fail at start, not mid-job, when a tool or font is missing."""
     problems = []
-    for tool in ("ffmpeg", "ffprobe", "rclone"):
+    for tool in ("ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             problems.append(f"{tool} is not installed")
+    # rclone is for Google Drive only: the recordings folder, Drive sources, the Drive delivery.
+    if not shutil.which("rclone"):
+        if delivery_targets()[1] or os.environ.get("SUBS_RECORDINGS"):
+            problems.append("rclone is not installed (SUBS_DELIVER_TO or SUBS_RECORDINGS names a Drive path)")
+        else:
+            log.warning("rclone is not installed: Drive recordings and Drive delivery are unavailable")
     if not shutil.which("yt-dlp"):
         log.warning("yt-dlp is not installed: YouTube links will fail (Drive and uploads still work)")
     fonts = HERE.parent.parent.parent / "youtube" / "zh_subs" / "fonts"
@@ -60,6 +68,12 @@ def preflight(workdir):
     if disk_free_gb(workdir) < KEEP_FREE_GB / 2:
         problems.append(f"only {disk_free_gb(workdir):.0f} GB free in {workdir}")
     return problems
+
+
+def delivers():
+    """What this runner can deliver to, for the website's "Where should it go?" panel."""
+    to_r2, folder = delivery_targets()
+    return (["r2"] if to_r2 else []) + (["drive"] if folder else [])
 
 
 def version_tuple(v):
@@ -153,7 +167,8 @@ class Runner:
         while not self.stop.is_set():
             try:
                 r = self.client.heartbeat(version=VERSION, commit=git_commit(), busy_heavy=self.busy_heavy,
-                                          disk_free_gb=round(disk_free_gb(self.workdir), 1))
+                                          disk_free_gb=round(disk_free_gb(self.workdir), 1),
+                                          delivers=delivers())
                 if r and r.get("min_version") and version_tuple(r["min_version"]) > version_tuple(VERSION):
                     log.error("the server wants runner %s or newer (this is %s): pull and restart", r["min_version"], VERSION)
             except Exception as e:  # keep beating through network blips

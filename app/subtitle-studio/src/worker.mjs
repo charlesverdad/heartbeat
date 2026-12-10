@@ -8,6 +8,7 @@
 import { verifyAccess } from './access.mjs';
 import { HttpError, json, readJson, randomId, sha256hex, safeEqual, validateStyle, checkKey, YOUTUBE_ID, DRIVE_ID } from './util.mjs';
 import * as S from './store.mjs';
+import * as D from './delivery.mjs';
 
 const BASE = '/video';
 const MAX_UPLOAD = 8 * 1024 ** 3;
@@ -81,7 +82,13 @@ async function pageApi(request, env, path, who, now) {
 	}
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})$/)) && method === 'GET') {
 		const job = await S.getJob(db, r[1]);
-		return json({ job: S.publicJob(job), runner_online: await anyRunnerOnline(db, now) });
+		const online = await onlineRunners(db, now);
+		return json({ job: S.publicJob(job), runner_online: online.length > 0, delivers: deliverTargets(online), video: await D.latestVideo(db, job) });
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/video$/)) && method === 'DELETE') {
+		const job = await S.getJob(db, r[1]);
+		if (job.state !== 'done') throw new HttpError(409, 'a video can be deleted once the job is done');
+		return json(await D.deleteVideos(env, job.id, now));
 	}
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/sentences$/)) && method === 'GET') {
 		const job = await S.getJob(db, r[1]);
@@ -154,9 +161,25 @@ async function pageApi(request, env, path, who, now) {
 	throw new HttpError(404, 'not found');
 }
 
-async function anyRunnerOnline(db, now) {
-	const r = await db.prepare('SELECT 1 FROM runners WHERE revoked = 0 AND last_seen > ? LIMIT 1').bind(now - ONLINE_MS).first();
-	return !!r;
+async function onlineRunners(db, now) {
+	const { results } = await db.prepare('SELECT name, delivers FROM runners WHERE revoked = 0 AND last_seen > ?').bind(now - ONLINE_MS).all();
+	return results;
+}
+
+/** Where finished videos can go right now: what the online runners report (R2 is the default). */
+function deliverTargets(runners) {
+	const out = new Set();
+	for (const r of runners) {
+		let xs = [];
+		try {
+			xs = r.delivers ? JSON.parse(r.delivers) : ['r2'];
+		} catch {
+			// unreadable: treat as the default
+			xs = ['r2'];
+		}
+		for (const x of xs) out.add(x);
+	}
+	return [...out].sort();
 }
 
 async function createJob(db, body, email, now) {
@@ -280,14 +303,29 @@ const TYPES = { json: 'application/json', jpg: 'image/jpeg', png: 'image/png', m
 async function serveObject(env, key, request) {
 	const range = request.headers.get('range');
 	let opts = {};
-	const rm = range && /^bytes=(\d+)-(\d*)$/.exec(range);
-	if (rm) opts = { range: rm[2] ? { offset: Number(rm[1]), length: Number(rm[2]) - Number(rm[1]) + 1 } : { offset: Number(rm[1]) } };
-	const obj = await env.MEDIA.get(key, opts);
+	// One range only: a-b, a- or -N (the last N bytes). Anything else is served whole.
+	const rm = range && /^bytes=(\d*)-(\d*)$/.exec(range);
+	if (rm && (rm[1] || rm[2])) {
+		if (!rm[1]) opts = { range: { suffix: Number(rm[2]) } };
+		else if (rm[2]) opts = { range: { offset: Number(rm[1]), length: Number(rm[2]) - Number(rm[1]) + 1 } };
+		else opts = { range: { offset: Number(rm[1]) } };
+		if (rm[1] && rm[2] && Number(rm[2]) < Number(rm[1])) opts = {};
+	}
+	let obj;
+	try {
+		obj = await env.MEDIA.get(key, opts);
+	} catch (e) {
+		if (opts.range) return new Response(null, { status: 416, headers: { 'content-range': 'bytes */*' } }); // not satisfiable
+		throw e;
+	}
 	if (!obj) throw new HttpError(404, 'not found');
 	const headers = new Headers({ 'content-type': TYPES[key.split('.').pop()] || 'application/octet-stream', 'accept-ranges': 'bytes', 'cache-control': 'private, max-age=60' });
-	if (rm && obj.range) {
-		const start = obj.range.offset ?? 0;
-		const end = start + (obj.range.length ?? obj.size - start) - 1;
+	// A finished video is a download with a sensible name; everything else is shown in the page.
+	if (/^jobs\/[0-9a-f]{32}\/out\//.test(key)) headers.set('content-disposition', `attachment; filename="${key.split('/').pop()}"`);
+	if (opts.range && obj.range) {
+		const r = obj.range;
+		const start = r.suffix !== undefined ? Math.max(0, obj.size - r.suffix) : (r.offset ?? 0);
+		const end = r.suffix !== undefined ? obj.size - 1 : Math.min(start + (r.length ?? obj.size - start), obj.size) - 1;
 		headers.set('content-range', `bytes ${start}-${end}/${obj.size}`);
 		headers.set('content-length', String(end - start + 1));
 		return new Response(request.method === 'HEAD' ? null : obj.body, { status: 206, headers });
@@ -327,8 +365,8 @@ async function runnerApi(request, env, path, now) {
 	if (path === '/heartbeat' && method === 'POST') {
 		const b = await readJson(request);
 		await db
-			.prepare('UPDATE runners SET version = ?, git_commit = ?, busy_heavy = ?, disk_free_gb = ?, last_seen = ? WHERE name = ?')
-			.bind(String(b.version || '').slice(0, 40), String(b.commit || '').slice(0, 64), b.busy_heavy ? 1 : 0, Number(b.disk_free_gb) || null, now, runner.name)
+			.prepare('UPDATE runners SET version = ?, git_commit = ?, busy_heavy = ?, disk_free_gb = ?, last_seen = ?, delivers = COALESCE(?, delivers) WHERE name = ?')
+			.bind(String(b.version || '').slice(0, 40), String(b.commit || '').slice(0, 64), b.busy_heavy ? 1 : 0, Number(b.disk_free_gb) || null, now, Array.isArray(b.delivers) ? JSON.stringify(b.delivers.filter((x) => ['r2', 'drive'].includes(x))) : null, runner.name)
 			.run();
 		return json({ ok: true, min_version: env.MIN_RUNNER_VERSION || null });
 	}
@@ -421,6 +459,10 @@ async function runnerApi(request, env, path, now) {
 		if (!r.meta.changes) throw S.staleEpoch();
 		return json({ ok: true, rev });
 	}
+	if (rest === 'video' && method === 'POST') return D.startVideo(request, env, runner, id, now);
+	if (rest === 'video/complete' && method === 'POST') return D.completeVideo(request, env, runner, id, now);
+	const vp = /^video\/parts\/(\d{1,5})$/.exec(rest);
+	if (vp && method === 'PUT') return D.putVideoPart(request, env, runner, id, Number(vp[1]));
 	if (rest === 'deliveries' && method === 'GET') {
 		await S.fenced(db, id, runner.name, request.headers.get('x-epoch'));
 		const { results } = await db.prepare('SELECT * FROM deliveries WHERE job = ?').bind(id).all();

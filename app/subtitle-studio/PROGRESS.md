@@ -43,6 +43,27 @@
 - Still open: UI (design canvas unchanged since version 1796910819-eea3; Video-Deliver board not drawn),
   provider eval, burn A/B timing, per-job spend cap and job rate limit (usage reported, not capped).
 
+## R2 delivery (2026-12-11, Sonnet-5.5)
+The user finds giving the runner Drive access too sensitive, so the burned MP4 now goes to the service's own R2
+bucket and the done page offers "Download video" behind the Access sign-in. Drive is an opt-in.
+- Runner: `SUBS_DELIVER_TO` defaults to `r2` (upload through the Worker with the runner token; no R2 credentials);
+  an rclone path is the Drive opt-in; `r2,<path>` does both. Runner VERSION 0.2.0 (MIN_RUNNER_VERSION 0.2.0 in
+  wrangler.jsonc: take effect at the next deploy; update the runner first). Heartbeat reports `delivers`.
+- Worker: `src/delivery.mjs`. `POST /video` (start/resume), `PUT /video/parts/:n` (32 MiB, per-part MD5 checked),
+  `POST /video/complete`; key `jobs/:id/out/<name>-r<rev>.mp4`; receipt in `deliveries` (kind `r2`, size, md5).
+  Migration `0003_r2_delivery.sql`: deliveries.size/md5, runners.delivers, video_uploads, video_parts.
+  Page: `GET /jobs/:id` adds `delivers` and `video`; `DELETE /jobs/:id/video`; artifact serves a/b, a-, -N ranges
+  (416 past the end) and `Content-Disposition: attachment` for `out/`. Terraform: one extra lifecycle rule aborting
+  stale multiparts under `jobs/` (validated, NOT applied).
+- UI: Check and send shows "Download from this page" (default) and Google Drive (on only if an online runner reports
+  it; not a switch); done screen has Download video, size, Delete video.
+- Decisions D1-D3 in DESIGN.md (decided by Sonnet-5.5): R2 default; keep until deleted; 32 MiB buffered parts.
+- Tests: Worker `test/delivery.test.mjs` (10), runner `R2Delivery` (10). Local E2E against real workerd
+  (wrangler dev :8795, 80 MB synthetic file, 3 parts): crash after part 1, resume sent only parts 2-3, download MD5
+  equal, ranges 206/416 ok. The page itself was not clicked through (the JS passes `node --check`).
+- Not done: a real runner run (render then deliver) end to end with the default; it needs the model key. The
+  deployed runner's plist still says the Drive path until someone edits it.
+
 ## Step 4: UI (2026-12-11, built by Sonnet-5.5 from boards Video-Pick/English/Look/Deliver)
 Files: `public/video/` index.html, style.css, main.js (hash router, step bar, polling), pick.js, upload.js, video.js
 (progress + sermon span), english.js, look.js (style editor, reused for restyle), send.js, player.js, api.js, ui.js.

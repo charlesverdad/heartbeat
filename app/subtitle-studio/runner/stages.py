@@ -18,7 +18,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO / "youtube" / "zh_subs"))
 sys.path.insert(0, str(REPO / "youtube" / "captions"))
 
-from client import ApiError, Client, StaleEpoch, keychain_token  # noqa: E402
+from client import ApiError, Client, StaleEpoch, delivery_targets, keychain_token  # noqa: E402
 
 BATCH = 200          # sentences per translation batch, as make_batches.py
 CONTEXT = 3          # untranslated neighbours carried across each seam
@@ -451,24 +451,70 @@ def srt(cues, lang, t0):
     return "\n".join(f"{i}\n{ts(c['start'])} --> {ts(c['end'])}\n{c[lang]}\n" for i, c in enumerate(rows, 1))
 
 
+def bytes_md5(data):
+    return hashlib.md5(data).hexdigest()
+
+
+def r2_upload(jc, path, name, md5, part_retries=3):
+    """Upload the finished video to the website's own storage, in resumable parts. The Worker
+    verifies each part's MD5 before storing it and reports which parts it already holds, so a
+    runner that restarts mid-upload sends only what is missing. Returns {key, size, md5}."""
+    size = os.path.getsize(path)
+    s = jc.video_start(name, size, md5)
+    if s.get("done"):
+        return s
+    part_size, parts, have = s["part_size"], s["parts"], s.get("have", {})
+    with open(path, "rb") as f:
+        for n in range(1, parts + 1):
+            f.seek((n - 1) * part_size)
+            data = f.read(part_size)
+            pm = bytes_md5(data)
+            if have.get(str(n)) != pm:
+                for attempt in range(part_retries):
+                    try:
+                        jc.video_part(n, data, pm)
+                        break
+                    except ApiError as e:
+                        # 422: damaged in transit; send that part again. Anything else is not ours to retry.
+                        if e.status != 422 or attempt == part_retries - 1:
+                            raise
+            jc.report("delivering", progress=round(n / parts, 3))
+    done = jc.video_complete()
+    if done.get("size") != size or done.get("md5") != md5:
+        raise RuntimeError("the stored video does not match the file (size or MD5): retry delivery")
+    return done
+
+
 def stage_delivering(jc, job, work):
     ex = jc.export()
     job = ex["job"]
     rev = job["render_rev"]
     out = work / f"render-r{rev}.mp4"
     receipts = {(d["kind"], d["lang"]): d for d in jc.deliveries() if d["rev"] == rev}
-    folder = os.environ.get("SUBS_DELIVER_TO", "gdrive:HBC Media/Translated Sermons").rstrip("/")
+    to_r2, folder = delivery_targets()
     result = {}
 
+    r2_receipt = receipts.get(("r2", ""))
+    r2_done = bool(r2_receipt and r2_receipt["state"] == "done")
     d = receipts.get(("drive", ""))
-    if d and d["state"] == "done":
+    drive_done = bool(d and d["state"] == "done")
+    pending = (to_r2 and not r2_done) or (folder and not drive_done)
+    if pending and not out.exists():
+        # Another runner rendered it, or the sweep took it: ask for a re-render.
+        jc.report("delivering", ok=True, goto="rendering")
+        return
+    md5 = file_md5(out) if pending else None
+
+    if to_r2:
+        if r2_done:
+            result["r2"] = r2_receipt["key"]
+        else:
+            res = r2_upload(jc, out, out_name(job), md5)
+            result["r2"] = res["key"]
+
+    if folder and drive_done:
         result["drive"] = d["ref"]
-    else:
-        if not out.exists():
-            # Another runner rendered it, or the sweep took it: ask for a re-render.
-            jc.report("delivering", ok=True, goto="rendering")
-            return
-        md5 = file_md5(out)
+    elif folder:
         name = d["key"] if d else out_name(job)
         there = remote_md5(f"{folder}/{name}")
         if there is not None and there != md5 and not d:

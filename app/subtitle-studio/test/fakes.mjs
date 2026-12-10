@@ -1,6 +1,16 @@
 // In-memory D1 and R2 for tests: D1 over node:sqlite (same SQLite dialect as D1), R2 over a Map.
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync, readdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+
+// Workers' WebCrypto does MD5; Node's does not. Teach the test runtime the same.
+const realDigest = crypto.subtle.digest.bind(crypto.subtle);
+crypto.subtle.digest = (alg, data) => {
+	if (String(alg?.name ?? alg).toUpperCase() !== 'MD5') return realDigest(alg, data);
+	const u8 = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+	const d = createHash('md5').update(u8).digest();
+	return Promise.resolve(d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength));
+};
 
 class Stmt {
 	constructor(db, sql, args = []) {
@@ -68,9 +78,11 @@ export function fakeR2() {
 	const meta = new Map();
 	const uploads = new Map();
 	const obj = (key, data, range) => {
-		const off = range?.offset ?? 0;
-		const len = range?.length ?? data.length - off;
-		return { key, size: data.length, customMetadata: meta.get(key) || {}, range: range ? { offset: off, length: len } : undefined, body: new Response(data.slice(off, off + len)).body };
+		let off = range?.offset ?? 0;
+		let len = range?.length ?? data.length - off;
+		if (range?.suffix !== undefined) (len = Math.min(range.suffix, data.length)), (off = data.length - len);
+		if (off > data.length || (range && off === data.length && data.length > 0)) throw new Error('The requested range is not satisfiable (10039)');
+		return { key, size: data.length, customMetadata: meta.get(key) || {}, range: range ? { offset: off, length: Math.min(len, data.length - off) } : undefined, body: new Response(data.slice(off, off + len)).body };
 	};
 	return {
 		_store: store,
@@ -94,9 +106,9 @@ export function fakeR2() {
 			store.delete(key);
 			meta.delete(key);
 		},
-		async createMultipartUpload(key) {
+		async createMultipartUpload(key, opts = {}) {
 			const uploadId = 'u' + Math.random().toString(36).slice(2);
-			uploads.set(uploadId, { key, parts: new Map() });
+			uploads.set(uploadId, { key, parts: new Map(), customMetadata: opts.customMetadata });
 			return { key, uploadId };
 		},
 		resumeMultipartUpload(key, uploadId) {
@@ -115,6 +127,8 @@ export function fakeR2() {
 					let o = 0;
 					for (const c of chunks) total.set(c, o), (o += c.length);
 					store.set(key, total);
+					meta.set(key, up.customMetadata || {});
+					uploads.delete(uploadId);
 					return { key, size: total.length };
 				},
 			};

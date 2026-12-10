@@ -27,15 +27,17 @@ const FAILED_VIEW = { fetching: 'video', transcribing: 'video', resolving: 'vide
 const ctx = {
 	job: null,
 	online: false,
+	delivers: [], // where an online runner can send finished videos: "r2", "drive"
+	video: null, // the stored video, once delivered: {name, size, key, current}
 	go: (hash) => (location.hash = hash),
 	/** Refetch the job now (after an action) and re-render if its state moved. */
 	async refresh() {
 		const r = await api('GET', `/jobs/${ctx.job.id}`);
-		apply(r.job, r.runner_online);
+		apply(r.job, r.runner_online, r);
 		return r.job;
 	},
 	setJob(job) {
-		apply(job, ctx.online);
+		apply(job, ctx.online, null);
 	},
 };
 
@@ -68,12 +70,13 @@ function renderSteps(current, job) {
 	);
 }
 
-function apply(job, online) {
+function apply(job, online, more) {
 	const prev = ctx.job;
 	// A late answer for a job that is no longer open must not become the open job.
 	if (!prev || prev.id !== job.id) return;
 	ctx.job = job;
 	ctx.online = online;
+	if (more) (ctx.delivers = more.delivers || []), (ctx.video = more.video || null);
 	if (prev.state !== job.state || prev.failed_stage !== job.failed_stage) handle();
 	else view?.mod?.update?.(ctx);
 }
@@ -121,6 +124,8 @@ async function handle() {
 		view = null;
 		ctx.job = r.job;
 		ctx.online = r.runner_online;
+		ctx.delivers = r.delivers || [];
+		ctx.video = r.video || null;
 	}
 	const name = pickView(ctx.job, parts[2]);
 	const key = `${id}:${name}:${ctx.job.state}:${ctx.job.failed_stage || ''}`;

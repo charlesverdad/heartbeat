@@ -19,6 +19,20 @@ class ApiError(Exception):
         self.status, self.body = status, body
 
 
+def delivery_targets(raw=None):
+    """SUBS_DELIVER_TO: where finished videos go. "r2" (the default) uploads to the website's own
+    storage, to be downloaded from its page. Anything else is an rclone path (Google Drive), the
+    opt-in: "gdrive:HBC Media/Translated Sermons". Both: "r2,gdrive:HBC Media/Translated Sermons".
+    Returns (r2: bool, folder: str | None)."""
+    import os
+    raw = os.environ.get("SUBS_DELIVER_TO", "r2") if raw is None else raw
+    items = [x.strip() for x in raw.split(",") if x.strip()] or ["r2"]
+    folders = [x.rstrip("/") for x in items if x != "r2"]
+    if len(folders) > 1:
+        raise SystemExit(f"SUBS_DELIVER_TO names {len(folders)} folders; use at most one rclone path (plus r2)")
+    return "r2" in items, (folders[0] if folders else None)
+
+
 def keychain_token(name):
     import os
     if os.environ.get("SUBS_DEV_TOKEN"):  # local `wrangler dev` testing only; never a real token
@@ -119,6 +133,18 @@ class JobClient:
 
     def put_translations(self, lang, items):
         return self.c._req("PUT", self.p + "/translations", {"epoch": self.epoch, "lang": lang, "items": items}, timeout=300)
+
+    # -- R2 delivery of the finished video: start (resumable), parts, complete
+    def video_start(self, name, size, md5):
+        return self.c._req("POST", self.p + "/video", {"epoch": self.epoch, "name": name, "size": size, "md5": md5})
+
+    def video_part(self, n, data, md5):
+        return self.c._req("PUT", f"{self.p}/video/parts/{n}", raw=data, timeout=900,
+                           headers={"X-Epoch": str(self.epoch), "X-Part-MD5": md5,
+                                    "Content-Type": "application/octet-stream"})
+
+    def video_complete(self):
+        return self.c._req("POST", self.p + "/video/complete", {"epoch": self.epoch}, timeout=300)
 
     def delivery(self, kind, key, state, lang="", ref=None):
         return self.c._req("POST", self.p + "/delivery",
