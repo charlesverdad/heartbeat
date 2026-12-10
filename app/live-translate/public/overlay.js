@@ -11,6 +11,8 @@
 //   freeze=0         1 = an unfinished sentence's lines stop changing once they scroll up (0: they keep improving)
 //   chars=auto       longest caption line in characters (default: fits the page width at this size)
 //   hold=12          seconds of silence before the text fades out (0 = never)
+//   pace=700         ms between redraws of a sentence still being recognised, so a burst of changes lands in one
+//                    go (0 = redraw on every change); a settled sentence always shows at once
 //   color=ffffff     text colour (hex, no #)
 //   bg=0             1 = dark translucent box behind the text instead of an outline
 import { CaptionFlow, diffTokens } from '/captions.mjs';
@@ -28,6 +30,7 @@ const mine = (m) => others && (m?.src || 'en') === lang;
 const said = (m) => (mine(m) ? '' : textFor(m, lang));
 const pop = p.get('pop') !== '0' && !matchMedia('(prefers-reduced-motion: reduce)').matches;
 const holdMs = Math.max(0, +(p.get('hold') ?? 12)) * 1000;
+const paceMs = Math.min(3000, Math.max(0, +(p.get('pace') ?? 700) || 0));
 const color = /^[0-9a-f]{6}$/i.test(p.get('color') || '') ? `#${p.get('color')}` : '#ffffff';
 const sizePx = Math.max(12, Math.min(200, +p.get('size') || 48));
 const spaced = !/^(zh|ja)/.test(lang);
@@ -58,7 +61,20 @@ let english = '';
 let hidden = false;
 let fadeTimer = null;
 
+// Unfinished text redraws at most every paceMs: the first change after a quiet spell shows at once, the ones that
+// follow wait and land together.
+let lastDraw = 0;
+let pending = null;
+function soon() {
+	if (!paceMs) return render();
+	if (pending) return;
+	pending = setTimeout(render, Math.max(0, lastDraw + paceMs - performance.now()));
+}
+
 function render() {
+	clearTimeout(pending);
+	pending = null;
+	lastDraw = performance.now();
 	box.classList.remove('faded');
 	if (hidden) {
 		box.replaceChildren();
@@ -178,12 +194,13 @@ if (p.get('demo') === '1') {
 			if (n < words.length) {
 				flow.setInterim(words.slice(0, n).join(spaced ? ' ' : ''));
 				english = en;
+				soon();
 			} else {
 				clearInterval(step);
 				flow.addFinal(text);
 				setTimeout(next, 1600);
+				render();
 			}
-			render();
 		}, 260);
 	};
 	next();
@@ -203,7 +220,7 @@ if (p.get('demo') === '1') {
 			if (!showInterim) return;
 			flow.setInterim(said(m));
 			english = m.en;
-			render();
+			soon();
 		},
 		onFinal: (m) => {
 			if (mine(m)) return flow.clearInterim(), render();
