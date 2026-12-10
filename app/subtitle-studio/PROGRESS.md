@@ -6,7 +6,9 @@
 - [x] 1b language-agnostic cue builder (fa / zh-Hant / both), outputs byte-identical
 - [x] 1c --style JSON for bilingual_ass.py
 - [x] 1d resolver via provider.py
-- [ ] 1e burn A/B + timing benchmark
+- [x] 1e burn A/B: 5 min of a real 1080p sermon (162 fa+zh cues), SSIM against an x264 crf 10 reference:
+      x264 crf18 medium 22 s / 63 MB / 0.9982 · VideoToolbox 8 Mb/s 34 s / 117 MB / 0.9975 ·
+      VideoToolbox q65 19 s / 85 MB / 0.9960 → x264 stays; a 100-min sermon burns in ~7.5 min
 - [x] 2 Worker /video (D1, R2, job/edit/runner API, epochs, Access)
 - [x] 3 Runner daemon (lease, stages, preflight, canary, launchd, failure tests)
 - [ ] 4 UI — WAIT for the design agent's canvas (claude.ai artifact 4r34L8LJDsekkR9H1xD5Bo, boards Video-*) to finish

@@ -110,7 +110,7 @@ runner (Mac, launchd, own venv, no nix-shell) ──poll──► /video/api/run
 | `translating` | runner | Batches of about 200 sentences, two per language in parallel, with context at each seam. `check_batches.py` runs after each batch; missing ids are retried. |
 | `building` | runner | `build_bilingual.py` (s2tw for zh-Hant), then `qa_bilingual.py`: text checks, **contact sheets**, and a Whisper **sync** spot-check. Failures block. |
 | `check` | person | Screen 4: the contact sheets to **look at** (the skill's rule: code can't see a collision with burned English, a camera inset or a tofu box), QA warnings with jump links, a 20-second test clip, and a per-language line editor. Edit a translation: kept word for word. Edit the English: that line is re-translated in both languages. × removes it. "Send" fixes the revision being delivered. |
-| `rendering` | runner | `bilingual_ass.py --style job-style.json` on the start–end cut, with x264 (the skill's settings) by default. VideoToolbox only once the A/B in build step 1 shows equal quality at a set bitrate. |
+| `rendering` | runner | `bilingual_ass.py --style job-style.json` on the start–end cut, with x264 crf 18 medium (the skill's settings). The A/B (2026-12-11) settled it: VideoToolbox was no faster and lower quality. |
 | `delivering` | runner | rclone copy to Drive, then `rclone check --checksum`. Caption tracks go up through `yt_captions.py` as drafts, updated in place if a track exists. |
 | `done` | | Drive link and track ids shown. "Publish tracks" is a separate explicit action. |
 
@@ -127,7 +127,7 @@ optional email reminder (Resend) after 30 min.
 | Suspects + resolver | 5 min | 10 min | about 6 min of re-hearing per hour of sermon |
 | Translate, 2 languages | 5 min | 15 min | retries, throttling |
 | Build + QA | 2 min | 5 min | |
-| Burn 40 min at 1080p | 10 min | 25 min | to measure on the runner (build step 1) |
+| Burn 40 min at 1080p | 3 min | 10 min | measured: 5 min of a real 1080p sermon with its fa+zh subtitles burned in 22 s on an M-series Mac (x264 crf 18 medium); worst case allows a slower Mac |
 | Drive upload, ~1.2 GB | 3 min | 15 min | depends on the church upstream |
 | **Machine total** | **~31 min** | **~105 min** | |
 
@@ -318,6 +318,6 @@ Logged per job.
 | A lease without epochs | Codex P1, GLM F10 | Atomic claim and epoch fencing |
 | Google OAuth in the Worker | GLM F11 | rclone and `yt_captions.py` on the runner |
 | A shared runner token; version skew | GLM F12/F14 | A token per runner; minimum version |
-| VideoToolbox quality unknown | GLM F15 | x264 default until the A/B |
+| VideoToolbox quality unknown | GLM F15 | A/B done: x264 stays (see the timing table) |
 | QA dropped contact sheets and sync | Codex P1 | Screen 4 shows sheets; sync check kept |
 | Disk, one heavy stage, waits forever | GLM F16 | Sweep, one heavy stage, reminders |
