@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""One job stage, run by daemon.py as a child process:
+
+    stages.py <stage> <job_id> <epoch> --base URL --name RUNNER --workdir DIR
+
+Each stage reads what it needs from the Worker (export), does its work with the
+youtube/zh_subs pipeline, writes results back with the job's epoch, and reports
+done or failed. A stage can be run again safely: pipeline steps skip outputs that
+already exist, and deliveries check their receipts before sending anything.
+
+Exit codes: 0 reported (done or failed), 3 lease lost (the daemon has gone or will go).
+"""
+import argparse, concurrent.futures, json, os, pathlib, re, shutil, subprocess, sys, traceback
+
+HERE = pathlib.Path(__file__).resolve().parent
+REPO = HERE.parent.parent.parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(REPO / "youtube" / "zh_subs"))
+sys.path.insert(0, str(REPO / "youtube" / "captions"))
+
+from client import Client, StaleEpoch, keychain_token  # noqa: E402
+
+BATCH = 200          # sentences per translation batch, as make_batches.py
+CONTEXT = 3          # untranslated neighbours carried across each seam
+PARALLEL = 2         # batches in flight per language
+VIDEO_EXT = (".mp4", ".mov", ".mkv", ".m4v", ".webm")
+TRACK_LANG = {"fa": "fa", "zh": "zh-Hant"}
+FILE_LANG = {"fa": "fa", "zh": "zhHant"}
+
+
+def secrets_into_env():
+    """LLM keys from the keychain into this process's environment only."""
+    for env, svc in (("AZURE_OPENAI_KEY", "heartbeat-subtitles-azure-openai-key"),
+                     ("ANTHROPIC_API_KEY", "heartbeat-subtitles-anthropic-key")):
+        if os.environ.get(env):
+            continue
+        r = subprocess.run(["security", "find-generic-password", "-s", svc, "-w"], capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            os.environ[env] = r.stdout.strip()
+
+
+def provider():
+    import provider as P
+    name = os.environ.get("SUBS_PROVIDER", "azure")
+    return P.make_provider(name)
+
+
+def find_source(work):
+    for f in sorted(work.glob("source*")):
+        if f.suffix.lower() in VIDEO_EXT and not f.name.startswith("tmp-"):
+            return f
+    return None
+
+
+def vocab(jc):
+    base = [l.strip() for l in (REPO / "youtube/zh_subs/asr_vocab.txt").read_text(encoding="utf-8").splitlines()
+            if l.strip() and not l.startswith("#")]
+    extra = [w["to_text"] for w in jc.c.words()]
+    return list(dict.fromkeys(base + extra))
+
+
+# ---------------------------------------------------------------- fetching
+
+def fetch_source(job, work, jc):
+    """Get the recording into work/source.<ext>. Returns (path, expected_duration or None)."""
+    have = find_source(work)
+    kind, sid = job["source_kind"], job["source_id"]
+    if have:
+        return have, None
+    if kind == "drive":
+        remote = os.environ.get("SUBS_DRIVE_REMOTE", "gdrive:")
+        tmp = work / "tmp-drive"
+        tmp.mkdir(exist_ok=True)
+        subprocess.run(["rclone", "backend", "copyid", remote, sid, str(tmp) + "/"], check=True)
+        got = [f for f in tmp.iterdir() if f.suffix.lower() in VIDEO_EXT]
+        if not got:
+            raise RuntimeError("the Drive file is not a video")
+        dest = work / ("source" + got[0].suffix.lower())
+        got[0].replace(dest)
+        shutil.rmtree(tmp, ignore_errors=True)
+        return dest, None
+    if kind == "upload":
+        if not re.fullmatch(r"source\.(mp4|mov|m4v|mkv)", sid):
+            raise RuntimeError("bad upload key")
+        tmp = work / ("tmp-" + sid)
+        jc.get_file(sid, tmp)
+        dest = work / sid
+        tmp.replace(dest)
+        return dest, None
+    if kind == "youtube":
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", sid):
+            raise RuntimeError("bad YouTube id")
+        url = f"https://www.youtube.com/watch?v={sid}"
+        rt = next((r for r in ("deno", "node", "bun") if shutil.which(r)), None)
+        base = ["yt-dlp"] + (["--js-runtimes", rt] if rt else [])
+        dur = subprocess.run(base + ["--print", "duration", "--skip-download", url], capture_output=True, text=True)
+        expected = float(dur.stdout.strip()) if dur.returncode == 0 and dur.stdout.strip() else None
+        # H.264 so the burn and any browser preview can read it; DASH, never the muxed progressive format.
+        subprocess.run(base + ["-f", "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080]+ba",
+                               "--merge-output-format", "mp4", "-o", str(work / "tmp-yt.%(ext)s"), url], check=True)
+        got = next((f for f in work.glob("tmp-yt.*") if f.suffix.lower() in VIDEO_EXT), None)
+        if not got:
+            raise RuntimeError("yt-dlp finished without a video file")
+        dest = work / "source.mp4"
+        got.replace(dest)
+        return dest, expected
+    raise RuntimeError(f"unknown source kind {kind}")
+
+
+def stage_fetching(jc, job, work):
+    import service
+    src, expected = fetch_source(job, work, jc)
+    p = service.verify_source(src, expected)
+    a = service.extract_audio(src, work)
+    jc.report("fetching", progress=0.6)
+    jc.put_file("audio-32k.m4a", a["m4a"], "audio/mp4")
+    for i, f in enumerate(service.frames(src, work)):
+        jc.put_file(f"frames/{i + 1:02d}.jpg", f, "image/jpeg")
+    if job["source_kind"] == "upload":
+        jc.delete_file(job["source_id"])   # the runner has it now; R2 isn't a video store
+    jc.report("fetching", ok=True, data={"duration": p["duration"], "loudness_lufs": p.get("loudness_lufs")})
+
+
+# ---------------------------------------------------------------- transcribing
+
+def stage_transcribing(jc, job, work):
+    import service
+    if not (work / "sermon16k.wav").exists():
+        src, _ = fetch_source(job, work, jc)
+        service.extract_audio(src, work)
+    service.transcribe(work, vocab(jc))
+    sents = service.make_sentences(work)
+    span = service.guess_span(sents)
+    jc.put_sentences([{"sid": s["sid"], "start": s["start"], "end": s["end"], "kind": s["kind"], "text": s["text"]}
+                      for s in sents])
+    dur = json.loads((work / "meta.json").read_text())["audio_sec"]
+    jc.report("transcribing", ok=True, data={"duration": dur, "span_guess": [round(span[0], 2), round(span[1], 2)],
+                                             "sentences": len(sents)})
+
+
+# ---------------------------------------------------------------- resolving
+
+def stage_resolving(jc, job, work):
+    import service, provider as P
+    vs = vocab(jc)
+    sus = service.suspects(work, vs)
+    sents = service.make_sentences(work)
+    suggestions = {sid: {"words": v["words"]} for sid, v in sus.items()}
+    try:
+        prov = provider()
+    except Exception as e:  # no key configured: suspects alone still help the person
+        prov = None
+        print(f"resolver skipped: {e}")
+    if prov:
+        lines = []
+        for s in sents:
+            if s["kind"] != "speech":
+                continue
+            v = sus.get(s["sid"], {})
+            toks = [t.strip(".,!?;:\"'").lower() for t in s["text"].split()]
+            low = [[k, w, 0.0] for k, w in enumerate(s["text"].split()) if toks[k] in {x.lower() for x in v.get("words", [])}]
+            lines.append({"sid": s["sid"], "start": s["start"], "text": s["text"], "low": low, "alts": v.get("alts") or {}})
+        for sid, fix in P.resolve(prov, lines, vs).items():
+            suggestions.setdefault(sid, {}).update(fix)
+    jc.put_suggestions([{"sid": sid, "suggest": v} for sid, v in suggestions.items()])
+    jc.report("resolving", ok=True, data={"suspects": len(sus), "suggestions": sum(1 for v in suggestions.values() if "suggest" in v)})
+
+
+# ---------------------------------------------------------------- translating
+
+def to_traditional(text):
+    from to_traditional import convert
+    return convert(text, "tw")
+
+
+def stage_translating(jc, job, work):
+    import provider as P
+    ex = jc.export()
+    todo, sents = ex["todo"], ex["sentences"]
+    by_sid = {s["sid"]: s for s in sents}
+    speech = [s for s in sents if s["kind"] == "speech"]
+    pos = {s["sid"]: i for i, s in enumerate(speech)}
+    prov = provider()
+    total = sum(len(v) for v in todo.values()) or 1
+    done = 0
+    missing = {}
+    for lang, sids in todo.items():
+        if not sids:
+            continue
+        brief, glossary = P.load_brief(lang)
+        batches = []
+        for i in range(0, len(sids), BATCH):
+            chunk = sids[i:i + BATCH]
+            first = pos.get(chunk[0], 0)
+            batches.append({"context_before": [s["text"] for s in speech[max(0, first - CONTEXT):first]],
+                            "sentences": [{"sid": sid, "start": by_sid[sid]["start"], "end": by_sid[sid]["end"],
+                                           "en": by_sid[sid]["text"]} for sid in chunk]})
+        with concurrent.futures.ThreadPoolExecutor(PARALLEL) as pool:
+            futs = {pool.submit(P.translate_batch, prov, lang, b, brief, glossary): b for b in batches}
+            for f in concurrent.futures.as_completed(futs):
+                b = futs[f]
+                got = f.result()
+                items = []
+                for s in b["sentences"]:
+                    t = got.get(s["sid"])
+                    if not t:
+                        missing.setdefault(lang, []).append(s["sid"])
+                        continue
+                    # Stored as the viewer reads it (zh-Hant), tied to the English it came from.
+                    items.append({"sid": s["sid"], "text": to_traditional(t) if lang == "zh" else t,
+                                  "en_hash": by_sid[s["sid"]]["hash"]})
+                if items:
+                    jc.put_translations(lang, items)
+                done += len(b["sentences"])
+                jc.report("translating", progress=min(done / total, 0.99))
+    if missing:
+        n = sum(len(v) for v in missing.values())
+        raise RuntimeError(f"{n} lines came back without a translation ({', '.join(f'{k}: {len(v)}' for k, v in missing.items())}); "
+                           "retry translates only those")
+    jc.report("translating", ok=True)
+
+
+# ---------------------------------------------------------------- building
+
+def current_cues(ex):
+    """Cues from the Worker's current English and translations (people's edits included)."""
+    from build_bilingual import build_cues
+    job = ex["job"]
+    langs = job["langs"]
+    sents = [s for s in ex["sentences"] if s["kind"] == "speech"]
+    hashes = {s["sid"]: s["hash"] for s in sents}
+    tr = {lang: {} for lang in langs}
+    for t in ex["translations"]:
+        if t["lang"] in tr and hashes.get(t["sid"]) == t["en_hash"]:
+            tr[t["lang"]][t["sid"]] = t["text"]
+    return build_cues(sents, tr, langs, span=(job["span_start"], job["span_end"]))
+
+
+def text_qa(cues):
+    import qa_bilingual
+    return qa_bilingual.text_checks(cues)
+
+
+def stage_building(jc, job, work):
+    import bilingual_ass, qa_bilingual, service
+    ex = jc.export()
+    job = ex["job"]
+    cues = current_cues(ex)
+    if not cues:
+        raise RuntimeError("no cues: is the sermon span right, and is anything translated?")
+    (work / "cues.json").write_text(json.dumps(cues, ensure_ascii=False, indent=1), encoding="utf-8")
+    jc.put_file("cues.json", work / "cues.json", "application/json")
+    issues, warnings = text_qa(cues)
+    src, _ = fetch_source(job, work, jc)
+    style = job["style"]
+    # Contact sheets in the job's own style: a person must look at these (collisions
+    # with burned-in English, the camera inset, tofu boxes are invisible to code).
+    sheets = qa_bilingual.frames(cues, src, work / "qa", "split", 8, style=style)
+    for i, sh in enumerate(sheets):
+        jc.put_file(f"qa/sheet_{i + 1}.jpg", sh, "image/jpeg")
+    # A 20-second test clip around the widest cue, burned exactly as the full video will be.
+    widest = max(cues, key=lambda c: max(len(c.get("fa", "")), 2 * len(c.get("zh", ""))))
+    t0 = max(0.0, widest["start"] - 8)
+    ass = work / "preview.ass"
+    ass.write_text(bilingual_ass.ass(cues, t0, style=style), encoding="utf-8")
+    clip = work / "preview-720p.mp4"
+    bilingual_ass.burn(src, ass, clip, t0, t0 + 20, height=720, bitrate="1500k")
+    jc.put_file("previews/test-720p.mp4", clip, "video/mp4")
+    sync_median = None
+    if os.environ.get("SUBS_SYNC_CHECK", "1") == "1":
+        try:
+            scores = sorted(qa_bilingual.sync(cues, work / "sermon16k.wav", 12))
+            sync_median = scores[len(scores) // 2] if scores else None
+        except Exception as e:
+            warnings.append(f"sync check did not run: {e}")
+    if sync_median is not None and sync_median < 0.6:
+        issues.append(f"sync: only {sync_median:.0%} of sampled cues' English is heard under them (offset problem?)")
+    jc.report("building", ok=True, data={"qa": {"issues": issues[:200], "warnings": warnings[:200], "sheets": len(sheets),
+                                                "sync_median": sync_median, "cues": len(cues), "preview_at": t0}})
+
+
+# ---------------------------------------------------------------- rendering
+
+def out_name(job):
+    langs = "-".join(FILE_LANG[l] for l in job["langs"])
+    date = job.get("date") or "undated"
+    return f"Heartbeat-{date}-sermon-{langs}-1080p.mp4"
+
+
+def stage_rendering(jc, job, work):
+    import bilingual_ass
+    ex = jc.export()
+    job = ex["job"]
+    cues = current_cues(ex)
+    issues, _ = text_qa(cues)
+    if issues:
+        raise RuntimeError("fix these first, then press Send again:\n" + "\n".join(issues[:30]))
+    rev = job["render_rev"]
+    src, _ = fetch_source(job, work, jc)
+    ass = work / f"render-r{rev}.ass"
+    start, end = job["span_start"], job["span_end"]
+    ass.write_text(bilingual_ass.ass(cues, start, style=job["style"]), encoding="utf-8")
+    out = work / f"render-r{rev}.mp4"
+    if not out.exists():
+        tmp = work / f"tmp-render-r{rev}.mp4"
+        # The skill's delivered-burn settings; VideoToolbox only once an A/B says it's as good.
+        bilingual_ass.burn(src, ass, tmp, start, end, crf=18, preset="medium")
+        tmp.replace(out)
+    (work / f"render-r{rev}.cues.json").write_text(json.dumps(cues, ensure_ascii=False), encoding="utf-8")
+    jc.report("rendering", ok=True, data={"render": {"rev": rev, "name": out_name(job), "bytes": out.stat().st_size}})
+
+
+# ---------------------------------------------------------------- delivering
+
+def rclone_size(path):
+    r = subprocess.run(["rclone", "lsjson", path], capture_output=True, text=True)
+    if r.returncode:
+        return None
+    items = json.loads(r.stdout or "[]")
+    return items[0]["Size"] if items else None
+
+
+def srt(cues, lang, t0):
+    def ts(t):
+        t = max(0.0, t - t0)
+        ms = int(round(t * 1000))
+        return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
+    rows = [c for c in cues if c.get(lang)]
+    return "\n".join(f"{i}\n{ts(c['start'])} --> {ts(c['end'])}\n{c[lang]}\n" for i, c in enumerate(rows, 1))
+
+
+def stage_delivering(jc, job, work):
+    ex = jc.export()
+    job = ex["job"]
+    rev = job["render_rev"]
+    out = work / f"render-r{rev}.mp4"
+    receipts = {(d["kind"], d["lang"]): d for d in jc.deliveries() if d["rev"] == rev}
+    folder = os.environ.get("SUBS_DELIVER_TO", "gdrive:HBC Media/Translated Sermons").rstrip("/")
+    result = {}
+
+    d = receipts.get(("drive", ""))
+    if d and d["state"] == "done":
+        result["drive"] = d["ref"]
+    else:
+        if not out.exists():
+            raise RuntimeError("the rendered video is gone from the runner: press Send again to re-render")
+        size = out.stat().st_size
+        name = d["key"] if d else out_name(job)
+        there = rclone_size(f"{folder}/{name}")
+        if there is not None and there != size and not d:
+            # Never overwrite a delivered file: this revision gets its own name.
+            name = name.replace("-1080p.mp4", f"-r{rev}-1080p.mp4")
+            there = rclone_size(f"{folder}/{name}")
+        jc.delivery("drive", name, "intent")
+        if there != size:
+            subprocess.run(["rclone", "copyto", str(out), f"{folder}/{name}"], check=True)
+            if rclone_size(f"{folder}/{name}") != size:
+                raise RuntimeError("the Drive copy's size doesn't match: retry delivery")
+        jc.delivery("drive", name, "done", ref=f"{folder}/{name}")
+        result["drive"] = f"{folder}/{name}"
+
+    # Caption tracks only when the source IS the YouTube video: a Drive recording's clock
+    # need not match the YouTube copy's.
+    if job["source_kind"] == "youtube" and os.environ.get("SUBS_YOUTUBE_TRACKS", "1") == "1":
+        import yt_captions
+        cues = json.loads((work / f"render-r{rev}.cues.json").read_text(encoding="utf-8"))
+        yt = yt_captions.client()
+        for lang in job["langs"]:
+            r = receipts.get(("yt", lang))
+            if r and r["state"] == "done":
+                result[f"yt_{lang}"] = r["ref"]
+                continue
+            f = work / f"track-r{rev}.{lang}.srt"
+            f.write_text(srt(cues, lang, 0.0), encoding="utf-8")
+            jc.delivery("yt", TRACK_LANG[lang], "intent", lang=lang)
+            # upload() lists first and updates our own track in place: a retry never duplicates.
+            res = yt_captions.upload(yt, job["source_id"], f, TRACK_LANG[lang], "Heartbeat", confirm=True, draft=True)
+            jc.delivery("yt", TRACK_LANG[lang], "done", lang=lang, ref=res["id"])
+            result[f"yt_{lang}"] = res["id"]
+    jc.report("delivering", ok=True, data={"delivered": result})
+
+
+def stage_publishing(jc, job, work):
+    import yt_captions
+    ex = jc.export()
+    job = ex["job"]
+    yt = yt_captions.client()
+    ids = [d["ref"] for d in jc.deliveries() if d["kind"] == "yt" and d["state"] == "done" and d["rev"] == job["render_rev"]]
+    for tid in ids:
+        yt.captions().update(part="snippet", body={"id": tid, "snippet": {"isDraft": False}}).execute()
+    jc.report("publishing", ok=True, data={"published_tracks": ids})
+
+
+STAGES = {k[6:]: v for k, v in globals().items() if k.startswith("stage_")}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("stage", choices=sorted(STAGES))
+    ap.add_argument("job_id")
+    ap.add_argument("epoch", type=int)
+    ap.add_argument("--base", required=True)
+    ap.add_argument("--name", required=True)
+    ap.add_argument("--workdir", required=True)
+    a = ap.parse_args()
+    secrets_into_env()
+    jc = Client(a.base, keychain_token(a.name)).job(a.job_id, a.epoch)
+    work = pathlib.Path(a.workdir)
+    try:
+        job = jc.export()["job"]
+        STAGES[a.stage](jc, job, work)
+    except StaleEpoch:
+        print("lease lost; stopping")
+        sys.exit(3)
+    except Exception as e:
+        traceback.print_exc()
+        try:
+            jc.report(a.stage, ok=False, error=f"{type(e).__name__}: {e}"[:2000])
+        except StaleEpoch:
+            sys.exit(3)
+
+
+if __name__ == "__main__":
+    main()

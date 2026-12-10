@@ -35,7 +35,7 @@ CREATE TABLE sentences (
 	idx      INTEGER NOT NULL,
 	start    REAL NOT NULL,
 	end      REAL NOT NULL,
-	kind     TEXT NOT NULL,                   -- speech | song | dropped (by a person)
+	kind     TEXT NOT NULL,                   -- speech | song | halluc (ASR filler) | dropped (by a person)
 	base     TEXT NOT NULL,                   -- what ASR heard, never changed
 	text     TEXT NOT NULL,                   -- current English
 	hash     TEXT NOT NULL,                   -- sha1(text)[:12]

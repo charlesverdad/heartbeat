@@ -10,6 +10,7 @@ const SECRET = 'test-secret-abcdefghijklmnop';
 async function setup() {
 	const env = makeEnv();
 	await env.DB.prepare('INSERT INTO runners (name, token_hash) VALUES (?, ?)').bind('mini', await sha256hex(SECRET)).run();
+	env.MIN_RUNNER_VERSION = '0.1.0';
 	await env.DB.prepare('INSERT INTO runners (name, token_hash) VALUES (?, ?)').bind('mac2', await sha256hex(SECRET + 'x')).run();
 	let clock = 1_000_000;
 	const call = async (method, path, body, { runner, headers = {}, raw } = {}) => {
@@ -18,7 +19,7 @@ async function setup() {
 		else if (method !== 'GET') h.origin = ORIGIN;
 		let b;
 		if (raw !== undefined) b = raw;
-		else if (body !== undefined) (b = JSON.stringify(body)), (h['content-type'] = 'application/json');
+		else if (body !== undefined) (b = JSON.stringify(path.endsWith('/claim') && !('version' in body) ? { ...body, version: '0.1.0' } : body)), (h['content-type'] = 'application/json');
 		const req = new Request(ORIGIN + '/video' + path, { method, headers: h, body: b });
 		try {
 			const res = await route(req, env, {}, clock);
@@ -120,6 +121,14 @@ test('a stalled runner that lost its lease cannot write (epoch fencing)', async 
 	// The new holder can.
 	assert.equal((await call('PUT', `/api/runner/jobs/${id}/artifact/frames/1.jpg`, undefined, { runner: 'mac2', headers: { 'x-epoch': String(b.body.epoch) }, raw: 'jpeg' })).status, 200);
 	assert.equal((await call('POST', `/api/runner/jobs/${id}/report`, { epoch: b.body.epoch, stage: 'fetching', ok: true }, { runner: 'mac2' })).status, 200);
+});
+
+test('a runner older than MIN_RUNNER_VERSION gets nothing', async () => {
+	const { call } = await setup();
+	await seedRecording(call);
+	await call('POST', '/api/jobs', { source: { kind: 'drive', id: 'driveFileId_0123456789' }, title: 'S' });
+	assert.equal((await call('POST', '/api/runner/claim', { heavy_ok: true, version: '0.0.9' }, { runner: 'mini' })).status, 426);
+	assert.equal((await call('POST', '/api/runner/claim', { heavy_ok: true, version: '0.1.0' }, { runner: 'mini' })).status, 200);
 });
 
 test('heavy_ok=false only claims network-bound stages', async () => {

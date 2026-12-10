@@ -26,7 +26,7 @@ SERVICE = "heartbeat-youtube"          # keychain service; project name as the p
 ACC_CLIENT, ACC_TOKEN = "oauth-client", "oauth-token"
 
 # What the pipeline calls a track, and the BCP-47 code YouTube wants for it.
-LANGS = {"zh-Hant": "zh-Hant", "zh-Hans": "zh-Hans", "en": "en", "ko": "ko"}
+LANGS = {"zh-Hant": "zh-Hant", "zh-Hans": "zh-Hans", "en": "en", "ko": "ko", "fa": "fa"}
 
 
 # ----------------------------------------------------------------- keychain

@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Subtitle Studio runner: the local computer that does the heavy work for the website.
+
+It polls the Worker for jobs, runs each stage in a child process, and keeps the job's
+lease alive while the stage runs. If the lease is lost (this Mac slept, the network
+dropped and another runner took over), the child is killed at once: the Worker
+would refuse its writes anyway, because of the epoch.
+
+There are two slots. The heavy slot runs one CPU/GPU stage at a time (fetch, Whisper,
+build, burn). The light slot runs network-bound stages (translation, delivery)
+alongside it.
+
+    python3 daemon.py --base https://live-translate.heartbeatchurch.com.au --name church-mini
+
+The runner token is read from the keychain (scripts/add-runner.sh puts it there).
+Configuration that is not secret comes from the environment:
+
+    SUBS_WORKDIR        where job folders live (default ~/Library/Application Support/heartbeat-subtitles)
+    SUBS_RECORDINGS     rclone path of the stream-recordings folder, e.g. "gdrive:HBC Media/Stream Recordings"
+    SUBS_DELIVER_TO     rclone path for finished videos (default "gdrive:HBC Media/Translated Sermons")
+    SUBS_CANARY_VIDEO   a public YouTube id fetched once a day to prove YouTube still serves this runner
+"""
+import argparse, json, logging, os, pathlib, shutil, signal, subprocess, sys, threading, time
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from client import Client, StaleEpoch, ApiError, keychain_token  # noqa: E402
+
+VERSION = "0.1.0"
+POLL_S = 15
+RENEW_S = 30
+HEARTBEAT_S = 30
+RECORDINGS_S = 300
+CANARY_S = 24 * 3600
+KEEP_FREE_GB = 30
+
+log = logging.getLogger("runner")
+
+
+def git_commit():
+    r = subprocess.run(["git", "-C", str(HERE), "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
+    return r.stdout.strip() or "unknown"
+
+
+def disk_free_gb(path):
+    return shutil.disk_usage(path).free / 1e9
+
+
+def preflight(workdir):
+    """Fail at start, not mid-job, when a tool or font is missing."""
+    problems = []
+    for tool in ("ffmpeg", "ffprobe", "rclone"):
+        if not shutil.which(tool):
+            problems.append(f"{tool} is not installed")
+    if not shutil.which("yt-dlp"):
+        log.warning("yt-dlp is not installed: YouTube links will fail (Drive and uploads still work)")
+    fonts = HERE.parent.parent.parent / "youtube" / "zh_subs" / "fonts"
+    if not fonts.is_dir() or not any(fonts.iterdir()):
+        problems.append(f"no burn fonts in {fonts}: run youtube/zh_subs/fetch_fonts.py")
+    if disk_free_gb(workdir) < KEEP_FREE_GB / 2:
+        problems.append(f"only {disk_free_gb(workdir):.0f} GB free in {workdir}")
+    return problems
+
+
+def sweep(workdir, keep_job_ids=()):
+    """Delete the big files (source video, burns) of finished jobs, oldest first, until
+    there's room. Small files (cues, ASS, logs) stay, for debugging."""
+    if disk_free_gb(workdir) >= KEEP_FREE_GB:
+        return
+    big = []
+    for job_dir in pathlib.Path(workdir).iterdir():
+        if not job_dir.is_dir() or job_dir.name in keep_job_ids:
+            continue
+        for f in job_dir.rglob("*"):
+            if f.is_file() and f.suffix.lower() in (".mp4", ".mov", ".mkv", ".m4v", ".wav", ".webm") and f.stat().st_size > 50e6:
+                big.append(f)
+    for f in sorted(big, key=lambda p: p.stat().st_mtime):
+        log.info("sweep: deleting %s (%.1f GB)", f, f.stat().st_size / 1e9)
+        f.unlink(missing_ok=True)
+        if disk_free_gb(workdir) >= KEEP_FREE_GB:
+            break
+
+
+class Runner:
+    def __init__(self, args):
+        self.args = args
+        self.workdir = pathlib.Path(args.workdir).expanduser()
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        self.client = Client(args.base, keychain_token(args.name))
+        self.stop = threading.Event()
+        self.busy_heavy = False
+        self.active = set()
+        self.lock = threading.Lock()
+
+    # -- background chores
+    def heartbeat_loop(self):
+        while not self.stop.is_set():
+            try:
+                r = self.client.heartbeat(version=VERSION, commit=git_commit(), busy_heavy=self.busy_heavy,
+                                          disk_free_gb=round(disk_free_gb(self.workdir), 1))
+                if r and r.get("min_version") and r["min_version"] > VERSION:
+                    log.error("the server wants runner %s or newer (this is %s): pull and restart", r["min_version"], VERSION)
+            except Exception as e:  # keep beating through network blips
+                log.warning("heartbeat: %s", e)
+            self.stop.wait(HEARTBEAT_S)
+
+    def recordings_loop(self):
+        src = os.environ.get("SUBS_RECORDINGS")
+        if not src:
+            log.info("SUBS_RECORDINGS not set: the website won't list Drive recordings")
+            return
+        while not self.stop.is_set():
+            try:
+                out = subprocess.run(["rclone", "lsjson", "--files-only", "--no-mimetype", src],
+                                     capture_output=True, text=True, timeout=120, check=True).stdout
+                items = [{"id": f.get("ID"), "name": f["Name"], "size": f.get("Size"), "modified": f.get("ModTime")}
+                         for f in json.loads(out)
+                         if f.get("ID") and f["Name"].lower().endswith((".mp4", ".mov", ".mkv", ".m4v"))]
+                items.sort(key=lambda f: f["modified"] or "", reverse=True)
+                self.client.put_recordings(items[:100])
+            except Exception as e:
+                log.warning("recordings: %s", e)
+            self.stop.wait(RECORDINGS_S)
+
+    def canary_loop(self):
+        vid = os.environ.get("SUBS_CANARY_VIDEO")
+        if not vid or not shutil.which("yt-dlp"):
+            return
+        while not self.stop.is_set():
+            r = subprocess.run(["yt-dlp", "--simulate", "--quiet", "--no-warnings", "-f", "bestaudio",
+                                f"https://www.youtube.com/watch?v={vid}"], capture_output=True, text=True, timeout=300)
+            if r.returncode:
+                log.error("CANARY: YouTube is refusing this runner: %s", (r.stderr or "").strip()[-300:])
+            else:
+                log.info("canary: YouTube ok")
+            self.stop.wait(CANARY_S)
+
+    # -- jobs
+    def slot_loop(self, heavy):
+        name = "heavy" if heavy else "light"
+        while not self.stop.is_set():
+            try:
+                job, epoch = self.client.claim(heavy_ok=heavy, version=VERSION)
+            except ApiError as e:
+                log.error("%s claim: %s", name, e)
+                self.stop.wait(60)
+                continue
+            except Exception as e:
+                log.warning("%s claim: %s", name, e)
+                self.stop.wait(POLL_S)
+                continue
+            if not job:
+                self.stop.wait(POLL_S)
+                continue
+            if heavy:
+                self.busy_heavy = True
+            try:
+                self.run_stage(job, epoch)
+            finally:
+                if heavy:
+                    self.busy_heavy = False
+                with self.lock:
+                    keep = set(self.active)
+                sweep(self.workdir, keep)
+
+    def run_stage(self, job, epoch):
+        jid, stage = job["id"], job["state"]
+        jc = self.client.job(jid, epoch)
+        job_dir = self.workdir / jid
+        job_dir.mkdir(exist_ok=True)
+        logf = open(job_dir / f"{stage}.log", "ab")
+        log.info("job %s: %s (epoch %s)", jid[:8], stage, epoch)
+        with self.lock:
+            self.active.add(jid)
+        cmd = [sys.executable, str(HERE / "stages.py"), stage, jid, str(epoch),
+               "--base", self.args.base, "--name", self.args.name, "--workdir", str(job_dir)]
+        child = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+        lost = False
+        try:
+            while True:
+                try:
+                    child.wait(timeout=RENEW_S)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                try:
+                    jc.renew()
+                except StaleEpoch:
+                    log.error("job %s: lease lost during %s, stopping the stage", jid[:8], stage)
+                    lost = True
+                    self.kill(child)
+                    break
+                except Exception as e:  # a blip: the lease has 90 s, keep trying
+                    log.warning("renew: %s", e)
+        finally:
+            logf.close()
+            with self.lock:
+                self.active.discard(jid)
+        if lost:
+            return
+        if child.returncode not in (0, None):
+            # The stage reports its own failures; this covers a crash before it could.
+            tail = (job_dir / f"{stage}.log").read_bytes()[-1500:].decode(errors="replace")
+            try:
+                jc.report(stage, ok=False, error=f"{stage} crashed (exit {child.returncode}):\n{tail}")
+            except (StaleEpoch, ApiError):
+                pass
+            except Exception as e:
+                log.warning("report crash: %s", e)
+
+    @staticmethod
+    def kill(child):
+        try:
+            os.killpg(child.pid, signal.SIGTERM)
+            child.wait(timeout=20)
+        except Exception:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except Exception:
+                pass
+
+    def main(self):
+        problems = preflight(self.workdir)
+        if problems:
+            for p in problems:
+                log.error("preflight: %s", p)
+            sys.exit(1)
+        threads = [threading.Thread(target=f, daemon=True) for f in
+                   (self.heartbeat_loop, self.recordings_loop, self.canary_loop)]
+        threads += [threading.Thread(target=self.slot_loop, args=(True,), daemon=True),
+                    threading.Thread(target=self.slot_loop, args=(False,), daemon=True)]
+        for t in threads:
+            t.start()
+        signal.signal(signal.SIGTERM, lambda *_: self.stop.set())
+        try:
+            while not self.stop.is_set():
+                self.stop.wait(1)
+        except KeyboardInterrupt:
+            self.stop.set()
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--base", required=True, help="https://live-translate.heartbeatchurch.com.au")
+    ap.add_argument("--name", required=True, help="this runner's name, as registered with add-runner.sh")
+    ap.add_argument("--workdir", default=os.environ.get("SUBS_WORKDIR", "~/Library/Application Support/heartbeat-subtitles"))
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    Runner(ap.parse_args()).main()

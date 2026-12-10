@@ -1,0 +1,147 @@
+"""HTTP client for the /video runner API (see ../API.md). Standard library only.
+
+The token is read from the keychain by this process, so it never appears in argv,
+a file or a log line.
+"""
+import json, subprocess, time, urllib.error, urllib.request
+
+KEYCHAIN_SERVICE = "heartbeat-subtitle-runner"
+UA = "heartbeat-subtitle-runner/1"
+
+
+class StaleEpoch(Exception):
+    """The lease is gone: another runner owns the job now. Stop work at once."""
+
+
+class ApiError(Exception):
+    def __init__(self, status, body):
+        super().__init__(f"{status}: {body}")
+        self.status, self.body = status, body
+
+
+def keychain_token(name):
+    import os
+    if os.environ.get("SUBS_DEV_TOKEN"):  # local `wrangler dev` testing only; never a real token
+        return os.environ["SUBS_DEV_TOKEN"]
+    out =subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name, "-w"],
+                         capture_output=True, text=True)
+    if out.returncode:
+        raise SystemExit(f"no runner token in the keychain for '{name}': run scripts/add-runner.sh {name}")
+    return out.stdout.strip()
+
+
+class Client:
+    def __init__(self, base, token, opener=None):
+        self.base = base.rstrip("/") + "/video/api/runner"
+        self._auth = f"Bearer {token}"
+        self._open = opener or urllib.request.urlopen
+
+    def _req(self, method, path, body=None, headers=None, raw=None, timeout=60, retries=3):
+        h = {"Authorization": self._auth, "User-Agent": UA, **(headers or {})}
+        data = raw
+        if body is not None:
+            data = json.dumps(body).encode()
+            h["Content-Type"] = "application/json"
+        for attempt in range(retries + 1):
+            req = urllib.request.Request(self.base + path, data=data, method=method, headers=h)
+            try:
+                with self._open(req, timeout=timeout) as res:
+                    payload = res.read()
+                    if res.status == 204:
+                        return None
+                    ctype = res.headers.get("content-type", "")
+                    return json.loads(payload) if "json" in ctype else payload
+            except urllib.error.HTTPError as e:
+                text = e.read().decode(errors="replace")[:500]
+                if e.code == 409 and "stale_epoch" in text:
+                    raise StaleEpoch(text)
+                if e.code >= 500 and attempt < retries:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise ApiError(e.code, text)
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                if attempt < retries and (raw is None or isinstance(raw, (bytes, bytearray))):
+                    time.sleep(2 ** attempt)
+                    continue
+                raise
+
+    # -- runner-wide
+    def heartbeat(self, **info):
+        return self._req("POST", "/heartbeat", info)
+
+    def claim(self, heavy_ok, version):
+        r = self._req("POST", "/claim", {"heavy_ok": heavy_ok, "version": version})
+        return (r["job"], r["epoch"]) if r else (None, None)
+
+    def put_recordings(self, items):
+        return self._req("PUT", "/recordings", {"items": items})
+
+    def words(self):
+        return self._req("GET", "/words")["words"]
+
+    # -- one job
+    def job(self, job_id, epoch):
+        return JobClient(self, job_id, epoch)
+
+
+class JobClient:
+    """Everything a stage may do to its job. Every write carries the epoch."""
+
+    def __init__(self, client, job_id, epoch):
+        self.c, self.id, self.epoch = client, job_id, int(epoch)
+        self.p = f"/jobs/{job_id}"
+
+    def renew(self):
+        return self.c._req("POST", self.p + "/renew", {"epoch": self.epoch}, retries=1)
+
+    def report(self, stage, ok=None, progress=None, error=None, data=None):
+        body = {"epoch": self.epoch, "stage": stage}
+        if ok is not None:
+            body["ok"] = ok
+        if progress is not None:
+            body["progress"] = progress
+        if error is not None:
+            body["error"] = error
+        if data is not None:
+            body["data"] = data
+        return self.c._req("POST", self.p + "/report", body)
+
+    def export(self):
+        return self.c._req("GET", self.p + "/export", headers={"X-Epoch": str(self.epoch)})
+
+    def put_sentences(self, sentences):
+        return self.c._req("PUT", self.p + "/sentences", {"epoch": self.epoch, "sentences": sentences}, timeout=300)
+
+    def put_suggestions(self, items):
+        return self.c._req("PUT", self.p + "/suggestions", {"epoch": self.epoch, "items": items}, timeout=300)
+
+    def put_translations(self, lang, items):
+        return self.c._req("PUT", self.p + "/translations", {"epoch": self.epoch, "lang": lang, "items": items}, timeout=300)
+
+    def delivery(self, kind, key, state, lang="", ref=None):
+        return self.c._req("POST", self.p + "/delivery",
+                           {"epoch": self.epoch, "kind": kind, "lang": lang, "key": key, "state": state, "ref": ref})
+
+    def deliveries(self):
+        return self.c._req("GET", self.p + "/deliveries", headers={"X-Epoch": str(self.epoch)})["deliveries"]
+
+    def put_file(self, key, path, ctype="application/octet-stream"):
+        with open(path, "rb") as f:
+            data = f.read()
+        return self.c._req("PUT", f"{self.p}/artifact/{key}", raw=data, timeout=600,
+                           headers={"X-Epoch": str(self.epoch), "Content-Type": ctype})
+
+    def get_file(self, key, dest, chunk=8 << 20):
+        """Stream an artifact (e.g. an uploaded source) to disk."""
+        req = urllib.request.Request(f"{self.c.base}{self.p}/artifact/{key}",
+                                     headers={"Authorization": self.c._auth, "User-Agent": UA})
+        with self.c._open(req, timeout=600) as res, open(dest, "wb") as out:
+            while True:
+                b = res.read(chunk)
+                if not b:
+                    break
+                out.write(b)
+        return dest
+
+    def delete_file(self, key):
+        return self.c._req("DELETE", f"{self.p}/artifact/{key}", headers={"X-Epoch": str(self.epoch)})

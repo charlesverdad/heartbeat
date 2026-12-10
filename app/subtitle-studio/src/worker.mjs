@@ -291,8 +291,10 @@ async function runnerApi(request, env, path, now) {
 	}
 	if (path === '/claim' && method === 'POST') {
 		const b = await readJson(request);
-		if (!versionOk(runner.version, env.MIN_RUNNER_VERSION)) throw new HttpError(426, `runner ${runner.version} is older than ${env.MIN_RUNNER_VERSION}: update it`);
-		await db.prepare('UPDATE runners SET last_seen = ? WHERE name = ?').bind(now, runner.name).run();
+		// The claim carries the version too: the first claim can beat the first heartbeat.
+		const version = String(b.version || runner.version || '').slice(0, 40);
+		if (!versionOk(version, env.MIN_RUNNER_VERSION)) throw new HttpError(426, `runner ${version || '(unknown version)'} is older than ${env.MIN_RUNNER_VERSION}: update it`);
+		await db.prepare('UPDATE runners SET last_seen = ?, version = ? WHERE name = ?').bind(now, version, runner.name).run();
 		const job = await S.claim(db, runner.name, { heavyOk: !!b.heavy_ok, now });
 		if (!job) return new Response(null, { status: 204 });
 		return json({ job: { ...S.publicJob(job), epoch: job.epoch }, epoch: job.epoch });

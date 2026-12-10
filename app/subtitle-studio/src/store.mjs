@@ -143,7 +143,7 @@ export async function putSentences(db, job, sentences) {
 		if (typeof s.sid !== 'string' || !/^[A-Za-z0-9_-]{1,32}$/.test(s.sid) || seen.has(s.sid)) throw new HttpError(400, `bad sid at ${i}`);
 		seen.add(s.sid);
 		const text = String(s.text ?? '');
-		const kind = ['speech', 'song'].includes(s.kind) ? s.kind : 'speech';
+		const kind = ['speech', 'song', 'halluc'].includes(s.kind) ? s.kind : 'song'; // unknown kinds are not translated
 		stmts.push(
 			db
 				.prepare('INSERT INTO sentences (job, sid, idx, start, end, kind, base, text, hash, suggest, rev) VALUES (?,?,?,?,?,?,?,?,?,?,0)')
