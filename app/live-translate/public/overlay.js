@@ -112,8 +112,8 @@ function render() {
 			el.classList.add('leaving');
 			el.querySelectorAll('.pop').forEach((w) => w.classList.remove('pop'));
 		}
-		const lh = left[0]?.offsetHeight || 0;
-		const s = (slide = { leaving: (slide?.leaving || []).concat(left), from: carry + up * lh, start: now });
+		const lh = left[0]?.offsetHeight || slide?.lh || 0;
+		const s = (slide = { leaving: (slide?.leaving || []).concat(left), from: carry + up * lh, start: now, lh });
 		setTimeout(() => {
 			if (slide !== s) return;
 			s.leaving.forEach((el) => el.remove());
@@ -122,6 +122,9 @@ function render() {
 	}
 	box.replaceChildren(...(slide?.leaving || []), ...els);
 	if (slide) {
+		// The lines leaving take no room, so the box keeps its height: the first one's negative margin cancels
+		// them all, and they sit just above the box's top edge, which clips them.
+		slide.leaving.forEach((el, i) => (el.style.marginTop = i ? '' : `${-slide.leaving.length * slide.lh}px`));
 		const opts = { duration: SLIDE_MS, delay: slide.start - now, easing: 'cubic-bezier(0.2, 0.7, 0.2, 1)' };
 		for (const el of box.querySelectorAll('.line')) el.animate([{ transform: `translateY(${slide.from}px)` }, { transform: 'none' }], opts);
 	}
