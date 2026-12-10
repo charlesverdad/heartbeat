@@ -237,7 +237,9 @@ test('Send refuses while lines are untranslated, then fixes the rendered revisio
 	await call('POST', `/api/runner/jobs/${id}/report`, { epoch: d.body.epoch, stage: 'delivering', ok: true, data: { drive: 'Translated Sermons/x.mp4' } }, { runner: 'mini' });
 	assert.equal((await call('GET', `/api/jobs/${id}`)).body.job.state, 'done');
 	const big = { ...STYLE, subs: STYLE.subs.map((x) => ({ ...x, size: 'XL' })) };
-	assert.equal((await call('POST', `/api/jobs/${id}/restyle`, { style: big })).body.job.state, 'rendering');
+	const rs = (await call('POST', `/api/jobs/${id}/restyle`, { style: big })).body.job;
+	assert.equal(rs.state, 'rendering');
+	assert.equal(rs.render_rev, send.body.job.render_rev + 1, 'a restyle is a new revision, so its delivery is not skipped');
 	const one = { layout: 'custom', subs: [{ lang: 'fa', size: 'L', pos: 'bottom', look: 'box', color: 'yellow' }] };
 	assert.equal((await call('POST', `/api/jobs/${id}/restyle`, { style: one })).status, 409, 'not in check/done now');
 });

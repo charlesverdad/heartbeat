@@ -362,7 +362,8 @@ export async function retry(db, id, now) {
 	return getJob(db, id);
 }
 
-/** New style after checking or delivery: re-render, without translating again. */
+/** New style after checking or delivery: re-render, without translating again. It is a new
+ * revision, so delivery sends a new file instead of finding the old receipt. */
 export async function restyle(db, id, style, now) {
 	const job = await getJob(db, id);
 	if (!['check', 'done'].includes(job.state)) throw new HttpError(409, `can't restyle while ${job.state}`);
@@ -371,7 +372,7 @@ export async function restyle(db, id, style, now) {
 		throw new HttpError(400, 'a new language needs translating: start from Languages and style');
 	}
 	const r = await db
-		.prepare(`UPDATE jobs SET style = ?, state = 'rendering', render_rev = rev, runner = NULL, lease_until = 0, updated_at = ? WHERE id = ? AND state = ?`)
+		.prepare(`UPDATE jobs SET style = ?, state = 'rendering', rev = rev + 1, render_rev = rev + 1, runner = NULL, lease_until = 0, updated_at = ? WHERE id = ? AND state = ?`)
 		.bind(JSON.stringify(style), now, id, job.state)
 		.run();
 	if (!r.meta.changes) throw new HttpError(409, 'state changed');
