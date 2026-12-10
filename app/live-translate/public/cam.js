@@ -92,6 +92,7 @@ $('corner').onchange = (e) => {
 let stream = null;
 async function open(deviceId) {
 	stream?.getTracks().forEach((t) => t.stop());
+	camPaused(false);
 	try {
 		stream = await navigator.mediaDevices.getUserMedia({
 			video: { ...(deviceId ? { deviceId: { exact: deviceId } } : {}), width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
@@ -122,6 +123,27 @@ async function list() {
 	if (saved.camera) $('camera').value = saved.camera;
 }
 $('camera').onchange = (e) => open(e.target.value);
+// Pause camera: the camera is let go (its light goes off) and viewers see the Heartbeat lockup, or with slides just
+// the slides; Resume opens it again. The camera keeps its place and size.
+const pressed = (cls, on, label) =>
+	document.querySelectorAll(cls).forEach((b) => {
+		b.setAttribute('aria-pressed', String(on));
+		b.textContent = label;
+	});
+function camPaused(on) {
+	body.classList.toggle('campaused', on);
+	pressed('.campause', on, on ? 'Resume camera' : 'Pause camera');
+	if (ready) place(); // an unmoved caption box takes the room the small camera leaves
+}
+function toggleCam() {
+	if (body.classList.contains('campaused')) return open(saved.camera);
+	stream?.getTracks().forEach((t) => t.stop());
+	stream = null;
+	$('video').srcObject = null;
+	$('msg').textContent = '';
+	camPaused(true);
+}
+document.querySelectorAll('.campause').forEach((b) => (b.onclick = toggleCam));
 
 // Slides: a Google Slides deck, or a captured window (PowerPoint, Keynote, a PDF…), above the captions.
 // A deck plays in Google's own embed player with its toolbar hidden (rm=minimal); with keyboard focus in it, Google
@@ -152,11 +174,21 @@ function showing(kind) {
 	body.classList.toggle('slides', !!kind);
 	if (kind) body.classList.add(kind);
 	$('stop').hidden = !kind;
+	document.querySelectorAll('.sharepause').forEach((b) => (b.hidden = kind !== 'share'));
 	$('camwrap').hidden = !kind;
 	$('deck-note').hidden = kind !== 'deck';
 	place();
 }
+// Pause slides (a shared window only): the picture holds its last frame, as Zoom's Pause Share does, so the speaker
+// can find the next file or slide without viewers watching.
+function sharePaused(on) {
+	if (on) $('screen').pause();
+	else if ($('screen').srcObject) $('screen').play().catch(() => {});
+	pressed('.sharepause', on, on ? 'Resume slides' : 'Pause slides');
+}
+document.querySelectorAll('.sharepause').forEach((b) => (b.onclick = () => sharePaused(!$('screen').paused)));
 function stopSlides() {
+	sharePaused(false);
 	slides?.getTracks().forEach((t) => t.stop());
 	slides = null;
 	$('screen').srcObject = null;
@@ -303,7 +335,7 @@ addEventListener('resize', place);
 function panel(open) {
 	$('panel').classList.toggle('hide', !open);
 	$('panel').inert = !open; // out of the tab order while minimised
-	$('open').hidden = open;
+	$('quick').hidden = open;
 	if (!open && !focusDeck()) document.activeElement?.blur(); // keys (a clicker's) go to the deck, not a button
 }
 $('hide').onclick = () => panel(false);
@@ -318,6 +350,7 @@ addEventListener('keydown', (e) => {
 	if (k === 'h') panel($('panel').classList.contains('hide'));
 	else if (k === 'escape') panel(false);
 	else if (k === 'f') full();
+	else if (k === 'p') toggleCam();
 });
 
 // The cursor, the Settings button and the resize grip fade when the mouse rests, so they are not in the shared picture.
