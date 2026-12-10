@@ -896,3 +896,21 @@ Decided by Opus 5.5, for Charles's request to "only correct a few" lines:
 - **Glossaries for the Worker come from `youtube/zh_subs/glossary_*.json`** (build.mjs writes the gitignored `src/glossary.json`); edit those.
 - **Without headphones the microphone already hears the Zoom meeting**: two-way's default is mic-only; the mic + Zoom-window mix is only for headphones (else every line twice).
 - chrome-devtools `filePath` must be inside the primary working dir; save there and move the file to the scratchpad straight away (logs contain congregants' words; never commit them).
+
+## Subtitle Studio service (2026-12-11, `app/subtitle-studio`)
+- Split planes: Worker at `/video*` on the live-translate host (route beats the custom domain) holds
+  state; a home Mac "runner" polls over HTTPS and does every download/ASR/burn/Drive/YouTube step.
+  Cloud can't fetch YouTube (bot-blocked IPs) and the Worker holds no Google tokens.
+- Local E2E recipe: `wrangler d1 migrations apply --local`, `wrangler dev --port 8795 --var DEV_NO_ACCESS:1`,
+  insert a runner row with sha256 of a dev token, run `runner/daemon.py` with `SUBS_DEV_TOKEN=dev.<token>`
+  and `SUBS_DELIVER_TO=<local dir>`, `SUBS_YOUTUBE_TRACKS=0`. Test video: `say` + ffmpeg testsrc2.
+  Never point a test at real `gdrive:`.
+- D1: a state check followed by writes is a race. Put the guard inside each statement
+  (`AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND state IN …/epoch=?)`) and group them in `db.batch`
+  (one transaction); 0 changes → 409. Both reviewers reproduced the read-then-write version.
+- Claim must carry the runner version: the first claim can beat the first heartbeat (426 on startup).
+- A restyle must be a new revision, or idempotent delivery skips it as "already delivered".
+- Runner disk sweep must only touch delivered jobs; don't delete the uploaded source from R2 at
+  fetch time — it is the only other copy. Keep re-creatable media under R2 `tmp/` (lifecycle prefix
+  rules can't match a mid-key segment).
+- Worktree isolation refuses compound shell lines containing git/heredocs: run git commands alone.
