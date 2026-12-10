@@ -20,7 +20,7 @@ Configuration that is not secret comes from the environment:
     SUBS_DELIVER_TO     rclone path for finished videos (default "gdrive:HBC Media/Translated Sermons")
     SUBS_CANARY_VIDEO   a public YouTube id fetched once a day to prove YouTube still serves this runner
 """
-import argparse, json, logging, os, pathlib, shutil, signal, subprocess, sys, threading, time
+import argparse, json, logging, os, pathlib, re, shutil, signal, subprocess, sys, threading, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -62,23 +62,78 @@ def preflight(workdir):
     return problems
 
 
+def version_tuple(v):
+    """'0.10.1' -> (0, 10, 1): "0.10.0" is newer than "0.9.0", which a string compare gets wrong."""
+    return tuple(int(x) for x in re.findall(r"\d+", str(v)))
+
+
+def _mtime_size(f):
+    try:
+        st = f.stat()
+        return st.st_mtime, st.st_size
+    except FileNotFoundError:   # another process removed it between listing and stat
+        return None
+
+
 def sweep(workdir, keep_job_ids=()):
-    """Delete the big files (source video, burns) of finished jobs, oldest first, until
-    there's room. Small files (cues, ASS, logs) stay, for debugging."""
+    """Delete the big files (source video, burns) of FINISHED jobs, oldest first, until
+    there's room. A job folder is finished when delivering left a .done marker (a stage
+    starting again clears it), so a job that is waiting on a person keeps its media.
+    Small files (cues, ASS, logs) stay, for debugging."""
     if disk_free_gb(workdir) >= KEEP_FREE_GB:
         return
     big = []
     for job_dir in pathlib.Path(workdir).iterdir():
-        if not job_dir.is_dir() or job_dir.name in keep_job_ids:
+        if not job_dir.is_dir() or job_dir.name in keep_job_ids or not (job_dir / ".done").exists():
             continue
         for f in job_dir.rglob("*"):
-            if f.is_file() and f.suffix.lower() in (".mp4", ".mov", ".mkv", ".m4v", ".wav", ".webm") and f.stat().st_size > 50e6:
-                big.append(f)
-    for f in sorted(big, key=lambda p: p.stat().st_mtime):
-        log.info("sweep: deleting %s (%.1f GB)", f, f.stat().st_size / 1e9)
-        f.unlink(missing_ok=True)
+            ms = _mtime_size(f)
+            if ms and f.is_file() and f.suffix.lower() in (".mp4", ".mov", ".mkv", ".m4v", ".wav", ".webm") and ms[1] > 50e6:
+                big.append((ms[0], f))
+    for _, f in sorted(big, key=lambda t: t[0]):
+        log.info("sweep: deleting %s", f)
+        try:
+            f.unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass
         if disk_free_gb(workdir) >= KEEP_FREE_GB:
             break
+
+
+def kill_group(pid, wait=5):
+    """SIGTERM a stage's process group, then SIGKILL what is left."""
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    for _ in range(int(wait * 10)):
+        time.sleep(0.1)
+        try:
+            os.killpg(pid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def kill_stale_stage(job_dir, marker="stages.py"):
+    """Kill a previous stage process of this job that is still running (an orphan from a
+    lost lease). The pid file names it; `ps` confirms the pid still belongs to a stage
+    runner and wasn't recycled for something else."""
+    pidf = job_dir / "stage.pid"
+    try:
+        pid = int(pidf.read_text().strip())
+    except (OSError, ValueError):
+        return False
+    pidf.unlink(missing_ok=True)
+    cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+    if marker not in cmd:
+        return False
+    log.warning("killing the previous stage of %s (pid %s) before starting a new one", job_dir.name[:8], pid)
+    kill_group(pid)
+    return True
 
 
 class Runner:
@@ -90,6 +145,7 @@ class Runner:
         self.stop = threading.Event()
         self.busy_heavy = False
         self.active = set()
+        self.children = set()   # pids of running stage processes (each leads its own group)
         self.lock = threading.Lock()
 
     # -- background chores
@@ -98,7 +154,7 @@ class Runner:
             try:
                 r = self.client.heartbeat(version=VERSION, commit=git_commit(), busy_heavy=self.busy_heavy,
                                           disk_free_gb=round(disk_free_gb(self.workdir), 1))
-                if r and r.get("min_version") and r["min_version"] > VERSION:
+                if r and r.get("min_version") and version_tuple(r["min_version"]) > version_tuple(VERSION):
                     log.error("the server wants runner %s or newer (this is %s): pull and restart", r["min_version"], VERSION)
             except Exception as e:  # keep beating through network blips
                 log.warning("heartbeat: %s", e)
@@ -140,34 +196,46 @@ class Runner:
         name = "heavy" if heavy else "light"
         while not self.stop.is_set():
             try:
-                job, epoch = self.client.claim(heavy_ok=heavy, version=VERSION)
-            except ApiError as e:
-                log.error("%s claim: %s", name, e)
-                self.stop.wait(60)
-                continue
-            except Exception as e:
-                log.warning("%s claim: %s", name, e)
+                self.slot_once(heavy, name)
+            except Exception:   # one bad iteration must not end this slot for good
+                log.exception("%s slot: iteration failed, carrying on", name)
                 self.stop.wait(POLL_S)
-                continue
-            if not job:
-                self.stop.wait(POLL_S)
-                continue
+
+    def slot_once(self, heavy, name):
+        try:
+            job, epoch = self.client.claim(heavy_ok=heavy, version=VERSION)
+        except ApiError as e:
+            log.error("%s claim: %s", name, e)
+            self.stop.wait(60)
+            return
+        except Exception as e:
+            log.warning("%s claim: %s", name, e)
+            self.stop.wait(POLL_S)
+            return
+        if not job:
+            self.stop.wait(POLL_S)
+            return
+        if heavy:
+            self.busy_heavy = True
+        try:
+            self.run_stage(job, epoch)
+        finally:
             if heavy:
-                self.busy_heavy = True
+                self.busy_heavy = False
             try:
-                self.run_stage(job, epoch)
-            finally:
-                if heavy:
-                    self.busy_heavy = False
                 with self.lock:
                     keep = set(self.active)
                 sweep(self.workdir, keep)
+            except Exception:
+                log.exception("sweep failed")
 
     def run_stage(self, job, epoch):
         jid, stage = job["id"], job["state"]
         jc = self.client.job(jid, epoch)
         job_dir = self.workdir / jid
         job_dir.mkdir(exist_ok=True)
+        kill_stale_stage(job_dir)
+        (job_dir / ".done").unlink(missing_ok=True)   # work is under way: hands off the media
         logf = open(job_dir / f"{stage}.log", "ab")
         log.info("job %s: %s (epoch %s)", jid[:8], stage, epoch)
         with self.lock:
@@ -175,6 +243,9 @@ class Runner:
         cmd = [sys.executable, str(HERE / "stages.py"), stage, jid, str(epoch),
                "--base", self.args.base, "--name", self.args.name, "--workdir", str(job_dir)]
         child = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+        (job_dir / "stage.pid").write_text(str(child.pid))
+        with self.lock:
+            self.children.add(child.pid)
         lost = False
         try:
             while True:
@@ -194,8 +265,10 @@ class Runner:
                     log.warning("renew: %s", e)
         finally:
             logf.close()
+            (job_dir / "stage.pid").unlink(missing_ok=True)
             with self.lock:
                 self.active.discard(jid)
+                self.children.discard(child.pid)
         if lost:
             return
         if child.returncode not in (0, None):
@@ -219,6 +292,15 @@ class Runner:
             except Exception:
                 pass
 
+    def shutdown(self, *_):
+        """SIGTERM/SIGINT: take the stage processes down with us. They run in their own
+        sessions, so without this they would outlive the daemon as orphans that keep burning."""
+        self.stop.set()
+        with self.lock:
+            pids = list(self.children)
+        for pid in pids:
+            kill_group(pid, wait=3)
+
     def main(self):
         problems = preflight(self.workdir)
         if problems:
@@ -231,12 +313,10 @@ class Runner:
                     threading.Thread(target=self.slot_loop, args=(False,), daemon=True)]
         for t in threads:
             t.start()
-        signal.signal(signal.SIGTERM, lambda *_: self.stop.set())
-        try:
-            while not self.stop.is_set():
-                self.stop.wait(1)
-        except KeyboardInterrupt:
-            self.stop.set()
+        signal.signal(signal.SIGTERM, self.shutdown)
+        signal.signal(signal.SIGINT, self.shutdown)
+        while not self.stop.is_set():
+            self.stop.wait(1)
 
 
 if __name__ == "__main__":

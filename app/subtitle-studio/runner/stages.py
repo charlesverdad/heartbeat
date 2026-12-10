@@ -10,7 +10,7 @@ already exist, and deliveries check their receipts before sending anything.
 
 Exit codes: 0 reported (done or failed), 3 lease lost (the daemon has gone or will go).
 """
-import argparse, concurrent.futures, json, os, pathlib, re, shutil, subprocess, sys, traceback
+import argparse, concurrent.futures, hashlib, json, os, pathlib, re, shutil, subprocess, sys, traceback
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent.parent.parent
@@ -18,7 +18,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO / "youtube" / "zh_subs"))
 sys.path.insert(0, str(REPO / "youtube" / "captions"))
 
-from client import Client, StaleEpoch, keychain_token  # noqa: E402
+from client import ApiError, Client, StaleEpoch, keychain_token  # noqa: E402
 
 BATCH = 200          # sentences per translation batch, as make_batches.py
 CONTEXT = 3          # untranslated neighbours carried across each seam
@@ -57,6 +57,39 @@ def vocab(jc):
             if l.strip() and not l.startswith("#")]
     extra = [w["to_text"] for w in jc.c.words()]
     return list(dict.fromkeys(base + extra))
+
+
+# ---------------------------------------------------------------- inputs
+
+def ensure_source(job, work, jc):
+    """The recording, fetched again if this machine no longer has it (another runner
+    ran the earlier stages, or the sweep emptied the folder)."""
+    return fetch_source(job, work, jc)[0]
+
+
+def ensure_audio(job, work, jc):
+    """sermon16k.wav and meta.json, re-extracted from the source when missing."""
+    import service
+    if not (work / "sermon16k.wav").exists() or not (work / "meta.json").exists():
+        service.extract_audio(ensure_source(job, work, jc), work)
+    return work / "sermon16k.wav"
+
+
+def ensure_asr(job, work, jc):
+    """asr_en.json, from the artifact the transcribing stage uploaded, else re-run Whisper."""
+    f = work / "asr_en.json"
+    if f.exists():
+        return f
+    tmp = work / "tmp-asr_en.json"
+    try:
+        jc.get_file("asr_en.json", tmp)
+        tmp.replace(f)
+    except Exception as e:   # an older job never uploaded it: transcribe again
+        print(f"asr_en.json not downloadable ({e}); transcribing again")
+        import service
+        ensure_audio(job, work, jc)
+        service.transcribe(work, vocab(jc))
+    return f
 
 
 # ---------------------------------------------------------------- fetching
@@ -116,8 +149,8 @@ def stage_fetching(jc, job, work):
     jc.put_file("audio-32k.m4a", a["m4a"], "audio/mp4")
     for i, f in enumerate(service.frames(src, work)):
         jc.put_file(f"frames/{i + 1:02d}.jpg", f, "image/jpeg")
-    if job["source_kind"] == "upload":
-        jc.delete_file(job["source_id"])   # the runner has it now; R2 isn't a video store
+    # An uploaded source stays in R2 under tmp/ (the Worker expires it after 90 days), so a
+    # swept copy can be fetched again.
     jc.report("fetching", ok=True, data={"duration": p["duration"], "loudness_lufs": p.get("loudness_lufs")})
 
 
@@ -125,10 +158,9 @@ def stage_fetching(jc, job, work):
 
 def stage_transcribing(jc, job, work):
     import service
-    if not (work / "sermon16k.wav").exists():
-        src, _ = fetch_source(job, work, jc)
-        service.extract_audio(src, work)
+    ensure_audio(job, work, jc)
     service.transcribe(work, vocab(jc))
+    jc.put_file("asr_en.json", work / "asr_en.json", "application/json")   # so another runner can resolve
     sents = service.make_sentences(work)
     span = service.guess_span(sents)
     jc.put_sentences([{"sid": s["sid"], "start": s["start"], "end": s["end"], "kind": s["kind"], "text": s["text"]}
@@ -143,6 +175,8 @@ def stage_transcribing(jc, job, work):
 def stage_resolving(jc, job, work):
     import service, provider as P
     vs = vocab(jc)
+    ensure_asr(job, work, jc)
+    ensure_audio(job, work, jc)   # the suspects pass re-hears the audio
     sus = service.suspects(work, vs)
     sents = service.make_sentences(work)
     suggestions = {sid: {"words": v["words"]} for sid, v in sus.items()}
@@ -217,7 +251,9 @@ def stage_translating(jc, job, work):
         n = sum(len(v) for v in missing.values())
         raise RuntimeError(f"{n} lines came back without a translation ({', '.join(f'{k}: {len(v)}' for k, v in missing.items())}); "
                            "retry translates only those")
-    jc.report("translating", ok=True)
+    u = getattr(prov, "usage", None) or {}
+    jc.report("translating", ok=True,
+              data={"usage": {"input_tokens": u.get("input", 0), "output_tokens": u.get("output", 0)}})
 
 
 # ---------------------------------------------------------------- building
@@ -233,7 +269,18 @@ def current_cues(ex):
     for t in ex["translations"]:
         if t["lang"] in tr and hashes.get(t["sid"]) == t["en_hash"]:
             tr[t["lang"]][t["sid"]] = t["text"]
-    return build_cues(sents, tr, langs, span=(job["span_start"], job["span_end"]))
+    return fix_overlaps(build_cues(sents, tr, langs, span=(job["span_start"], job["span_end"])))
+
+
+def fix_overlaps(cues):
+    """Trim a cue's end back to the next cue's start. Nobody can fix an overlap by
+    editing text, so it must not be a blocking issue; the later cue keeps its timing."""
+    for a, b in zip(cues, cues[1:]):
+        if a["end"] > b["start"]:
+            a["end"] = max(b["start"], a["start"] + 0.01)
+            if a["end"] > b["start"]:      # same start: nudge the later cue instead
+                b["start"] = a["end"]
+    return cues
 
 
 def text_qa(cues):
@@ -251,7 +298,7 @@ def stage_building(jc, job, work):
     (work / "cues.json").write_text(json.dumps(cues, ensure_ascii=False, indent=1), encoding="utf-8")
     jc.put_file("cues.json", work / "cues.json", "application/json")
     issues, warnings = text_qa(cues)
-    src, _ = fetch_source(job, work, jc)
+    src = ensure_source(job, work, jc)
     style = job["style"]
     # Contact sheets in the job's own style: a person must look at these (collisions
     # with burned-in English, the camera inset, tofu boxes are invisible to code).
@@ -268,13 +315,15 @@ def stage_building(jc, job, work):
     jc.put_file("previews/test-720p.mp4", clip, "video/mp4")
     sync_median = None
     if os.environ.get("SUBS_SYNC_CHECK", "1") == "1":
+        wav = ensure_audio(job, work, jc)     # a missing wav is re-extracted, never a silent skip
         try:
-            scores = sorted(qa_bilingual.sync(cues, work / "sermon16k.wav", 12))
+            scores = sorted(qa_bilingual.sync(cues, wav, 12))
             sync_median = scores[len(scores) // 2] if scores else None
         except Exception as e:
-            warnings.append(f"sync check did not run: {e}")
+            raise RuntimeError(f"the sync check is on (SUBS_SYNC_CHECK=1) but could not run: {e}") from e
     if sync_median is not None and sync_median < 0.6:
-        issues.append(f"sync: only {sync_median:.0%} of sampled cues' English is heard under them (offset problem?)")
+        # A warning, not an issue: no text edit fixes an offset, so it must not block Send.
+        warnings.append(f"sync: only {sync_median:.0%} of sampled cues' English is heard under them (offset problem?)")
     jc.report("building", ok=True, data={"qa": {"issues": issues[:200], "warnings": warnings[:200], "sheets": len(sheets),
                                                 "sync_median": sync_median, "cues": len(cues), "preview_at": t0}})
 
@@ -287,25 +336,50 @@ def out_name(job):
     return f"Heartbeat-{date}-sermon-{langs}-1080p.mp4"
 
 
+def probe_duration(path):
+    import service
+    return service._duration(path)
+
+
+def render_is_good(out, done, expected, tolerance=1.0):
+    """A finished burn: the file, the marker written after its rename, and a length that
+    matches the span. A half-written or wrong-span file is burned again."""
+    if not (out.exists() and done.exists()):
+        return False
+    try:
+        return abs(probe_duration(out) - expected) <= tolerance
+    except Exception:
+        return False
+
+
 def stage_rendering(jc, job, work):
     import bilingual_ass
     ex = jc.export()
     job = ex["job"]
     cues = current_cues(ex)
-    issues, _ = text_qa(cues)
+    issues, warnings = text_qa(cues)
     if issues:
-        raise RuntimeError("fix these first, then press Send again:\n" + "\n".join(issues[:30]))
+        # Back to the check screen with the list, for a person to fix. Not a failure.
+        jc.report("rendering", ok=True, goto="check",
+                  data={"qa": {"issues": issues[:200], "warnings": warnings[:200], "cues": len(cues)}})
+        return
     rev = job["render_rev"]
-    src, _ = fetch_source(job, work, jc)
+    src = ensure_source(job, work, jc)
     ass = work / f"render-r{rev}.ass"
     start, end = job["span_start"], job["span_end"]
     ass.write_text(bilingual_ass.ass(cues, start, style=job["style"]), encoding="utf-8")
     out = work / f"render-r{rev}.mp4"
-    if not out.exists():
-        tmp = work / f"tmp-render-r{rev}.mp4"
+    done = work / f"render-r{rev}.done"
+    if not render_is_good(out, done, end - start):
+        out.unlink(missing_ok=True)
+        done.unlink(missing_ok=True)
+        # The epoch is in the name so an orphaned stage from an older lease can never
+        # write into (or rename) this burn's file.
+        tmp = work / f"tmp-render-r{rev}-e{jc.epoch}.mp4"
         # The skill's delivered-burn settings; VideoToolbox only once an A/B says it's as good.
         bilingual_ass.burn(src, ass, tmp, start, end, crf=18, preset="medium")
         tmp.replace(out)
+        done.write_text(str(out.stat().st_size), encoding="utf-8")   # only after the atomic rename
     (work / f"render-r{rev}.cues.json").write_text(json.dumps(cues, ensure_ascii=False), encoding="utf-8")
     jc.report("rendering", ok=True, data={"render": {"rev": rev, "name": out_name(job), "bytes": out.stat().st_size}})
 
@@ -318,6 +392,54 @@ def rclone_size(path):
         return None
     items = json.loads(r.stdout or "[]")
     return items[0]["Size"] if items else None
+
+
+def file_md5(path):
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(8 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def is_remote(path):
+    return bool(re.match(r"^[A-Za-z0-9_.-]+:", str(path))) and not os.path.exists(path)
+
+
+def remote_md5(path):
+    """MD5 of the file at `path`, or None if it isn't there (or the backend has no hash).
+    Equal sizes prove nothing; Drive keeps an MD5 for every uploaded file."""
+    if not is_remote(path):
+        return file_md5(path) if os.path.isfile(path) else None
+    r = subprocess.run(["rclone", "md5sum", path], capture_output=True, text=True)
+    parts = r.stdout.split() if r.returncode == 0 else []
+    return parts[0].lower() if parts and re.fullmatch(r"[0-9a-fA-F]{32}", parts[0]) else None
+
+
+def tag_name(name, tag):
+    """Heartbeat-...-1080p.mp4 -> Heartbeat-...-<tag>-1080p.mp4 (before the resolution tag)."""
+    if name.endswith("-1080p.mp4"):
+        return name[:-len("-1080p.mp4")] + f"-{tag}-1080p.mp4"
+    stem, dot, ext = name.rpartition(".")
+    return f"{stem}-{tag}{dot}{ext}" if dot else f"{name}-{tag}"
+
+
+def name_taken(e):
+    return isinstance(e, ApiError) and e.status == 409 and "name_taken" in str(e.body)
+
+
+def record_intent(jc, name):
+    """Record the Drive receipt intent. Another job may hold this file name: retry once
+    with this job's id in it."""
+    try:
+        jc.delivery("drive", name, "intent")
+        return name
+    except ApiError as e:
+        if not name_taken(e):
+            raise
+    name = tag_name(name, jc.id[:6])
+    jc.delivery("drive", name, "intent")
+    return name
 
 
 def srt(cues, lang, t0):
@@ -343,19 +465,23 @@ def stage_delivering(jc, job, work):
         result["drive"] = d["ref"]
     else:
         if not out.exists():
-            raise RuntimeError("the rendered video is gone from the runner: press Send again to re-render")
-        size = out.stat().st_size
+            # Another runner rendered it, or the sweep took it: ask for a re-render.
+            jc.report("delivering", ok=True, goto="rendering")
+            return
+        md5 = file_md5(out)
         name = d["key"] if d else out_name(job)
-        there = rclone_size(f"{folder}/{name}")
-        if there is not None and there != size and not d:
+        there = remote_md5(f"{folder}/{name}")
+        if there is not None and there != md5 and not d:
             # Never overwrite a delivered file: this revision gets its own name.
-            name = name.replace("-1080p.mp4", f"-r{rev}-1080p.mp4")
-            there = rclone_size(f"{folder}/{name}")
-        jc.delivery("drive", name, "intent")
-        if there != size:
+            name = tag_name(name, f"r{rev}")
+        name = record_intent(jc, name)
+        there = remote_md5(f"{folder}/{name}")
+        if there != md5:
             subprocess.run(["rclone", "copyto", str(out), f"{folder}/{name}"], check=True)
-            if rclone_size(f"{folder}/{name}") != size:
-                raise RuntimeError("the Drive copy's size doesn't match: retry delivery")
+            got = remote_md5(f"{folder}/{name}")
+            # Same bytes, by hash. A backend with no hash falls back to the size.
+            if got != md5 and not (got is None and rclone_size(f"{folder}/{name}") == out.stat().st_size):
+                raise RuntimeError("the Drive copy's checksum doesn't match: retry delivery")
         jc.delivery("drive", name, "done", ref=f"{folder}/{name}")
         result["drive"] = f"{folder}/{name}"
 
@@ -377,6 +503,7 @@ def stage_delivering(jc, job, work):
             res = yt_captions.upload(yt, job["source_id"], f, TRACK_LANG[lang], "Heartbeat", confirm=True, draft=True)
             jc.delivery("yt", TRACK_LANG[lang], "done", lang=lang, ref=res["id"])
             result[f"yt_{lang}"] = res["id"]
+    (work / ".done").write_text(str(rev), encoding="utf-8")   # the sweep may now take the big files
     jc.report("delivering", ok=True, data={"delivered": result})
 
 

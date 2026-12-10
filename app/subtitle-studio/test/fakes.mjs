@@ -1,6 +1,6 @@
 // In-memory D1 and R2 for tests: D1 over node:sqlite (same SQLite dialect as D1), R2 over a Map.
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 
 class Stmt {
 	constructor(db, sql, args = []) {
@@ -35,7 +35,8 @@ class Stmt {
 
 export function fakeD1() {
 	const db = new DatabaseSync(':memory:');
-	db.exec(readFileSync(new URL('../migrations/0001_init.sql', import.meta.url), 'utf8'));
+	const dir = new URL('../migrations/', import.meta.url);
+	for (const f of readdirSync(dir).sort()) if (f.endsWith('.sql')) db.exec(readFileSync(new URL(f, dir), 'utf8'));
 	return {
 		_db: db,
 		prepare: (sql) => new Stmt(db, sql),
@@ -64,25 +65,34 @@ async function bytes(body) {
 
 export function fakeR2() {
 	const store = new Map();
+	const meta = new Map();
 	const uploads = new Map();
-	const obj = (data, range) => {
+	const obj = (key, data, range) => {
 		const off = range?.offset ?? 0;
 		const len = range?.length ?? data.length - off;
-		return { size: data.length, range: range ? { offset: off, length: len } : undefined, body: new Response(data.slice(off, off + len)).body };
+		return { key, size: data.length, customMetadata: meta.get(key) || {}, range: range ? { offset: off, length: len } : undefined, body: new Response(data.slice(off, off + len)).body };
 	};
 	return {
 		_store: store,
-		async put(key, body) {
+		_meta: meta,
+		_uploads: uploads,
+		async put(key, body, opts = {}) {
 			const data = await bytes(body);
 			store.set(key, data);
+			meta.set(key, opts.customMetadata || {});
 			return { key, size: data.length };
+		},
+		async head(key) {
+			const d = store.get(key);
+			return d ? { ...obj(key, d), body: undefined } : null;
 		},
 		async get(key, opts = {}) {
 			const d = store.get(key);
-			return d ? obj(d, opts.range) : null;
+			return d ? obj(key, d, opts.range) : null;
 		},
 		async delete(key) {
 			store.delete(key);
+			meta.delete(key);
 		},
 		async createMultipartUpload(key) {
 			const uploadId = 'u' + Math.random().toString(36).slice(2);
@@ -96,13 +106,16 @@ export function fakeR2() {
 					up.parts.set(n, await bytes(body));
 					return { partNumber: n, etag: 'e' + n };
 				},
+				async abort() {
+					uploads.delete(uploadId);
+				},
 				async complete(parts) {
 					const chunks = parts.sort((a, b) => a.partNumber - b.partNumber).map((p) => up.parts.get(p.partNumber));
 					const total = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
 					let o = 0;
 					for (const c of chunks) total.set(c, o), (o += c.length);
 					store.set(key, total);
-					return { key };
+					return { key, size: total.length };
 				},
 			};
 		},

@@ -943,6 +943,14 @@ def test_cues_language_agnostic():
           all(len(c["fa"]) <= build_bilingual.fa.MAX_CHARS for c in fa_only))
     sp = build_bilingual.build_cues(sents, tr, ["fa", "zh"], span=(30.0, 40.0))
     check("span keeps only sentences starting inside it", {c["id"] for c in sp} == {"s0004", "s0005"}, sp)
+    cut = [{"sid": "s0001", "start": 98.0, "end": 105.0, "kind": "speech", "text": "A line the cut lands inside."},
+           {"sid": "s0002", "start": 90.0, "end": 99.0, "kind": "speech", "text": "Ends before the span."},
+           {"sid": "s0003", "start": 108.0, "end": 115.0, "kind": "speech", "text": "A line running past the end."}]
+    ctr = {l: {s["sid"]: "x" if l == "fa" else "好" for s in cut} for l in ("fa", "zh")}
+    ov = build_bilingual.build_cues(cut, {"fa": {k: "سلام" for k in ctr["fa"]}, "zh": ctr["zh"]}, ["fa", "zh"], span=(100.0, 110.0))
+    check("a sentence the cut lands inside keeps its tail, clipped to the span start",
+          [c["id"] for c in ov] == ["s0001", "s0003"] and ov[0]["start"] == 100.0, ov)
+    check("a sentence running past the span end is clipped to it", ov[-1]["end"] <= 110.0, ov)
     gap = build_bilingual.build_cues(sents, {"zh": tr["zh"], "fa": {"s0001": tr["fa"]["s0001"]}}, ["fa", "zh"])
     check("a sentence missing a chosen language is skipped", {c["id"] for c in gap} == {"s0001"}, gap)
     for bad in ([], ["en"], ["fa", "xx"]):

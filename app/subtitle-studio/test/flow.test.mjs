@@ -198,7 +198,8 @@ test('an English edit while checking re-translates only that line, and a stale t
 	assert.equal(line.tr.fa.text, 'fa:s0003');
 	assert.equal(line.tr.fa.stale, false);
 	// A person fixes the Farsi of line 1: it's theirs now.
-	await call('POST', `/api/jobs/${id}/edits`, { edits: [{ sid: 's0001', field: 'fa', text: 'human fa', base_hash: s.body.sentences[0].tr.fa.hash }] });
+	const fa1 = await call('POST', `/api/jobs/${id}/edits`, { edits: [{ sid: 's0001', field: 'fa', text: 'human fa', base_hash: s.body.sentences[0].tr.fa.hash, en_hash: s.body.sentences[0].hash }] });
+	assert.deepEqual(fa1.body.applied, ['s0001']);
 	// And the English of line 3: the job goes back through translation.
 	const e = await call('POST', `/api/jobs/${id}/edits`, { edits: [{ sid: 's0003', field: 'en', text: 'Jesus loved Lazarus.', base_hash: line.hash }] });
 	assert.deepEqual(e.body.applied, ['s0003']);
@@ -273,4 +274,291 @@ test('uploads go to R2 in parts and become a fetching job; artifacts serve byte 
 	const rr = await call('GET', `/api/jobs/${id}/artifact/audio-32k.m4a`, undefined, { headers: { range: 'bytes=2-5' } });
 	assert.equal(rr.status, 206);
 	assert.equal((await call('GET', `/api/jobs/${id}/artifact/..%2Fx`)).status, 400);
+});
+
+// ---------------------------------------------------------------- review fixes
+
+/** Make the next D1 batch see a different world first: what another request would have done in between. */
+function beforeNextBatch(env, sql, ...args) {
+	const real = env.DB.batch;
+	env.DB.batch = async (stmts) => {
+		env.DB.batch = real;
+		env.DB._db.prepare(sql).run(...args);
+		return real(stmts);
+	};
+}
+
+test('an edit that loses the race to Send writes nothing and gets 409 (no silently untranslated line)', async () => {
+	const { call, env } = await setup();
+	const id = await toCheck(call);
+	const s = await call('GET', `/api/jobs/${id}/sentences`);
+	const line = s.body.sentences.find((x) => x.sid === 's0003');
+	const rev0 = (await call('GET', `/api/jobs/${id}`)).body.job.rev;
+	// Send lands between the edit's state check and its writes.
+	beforeNextBatch(env, `UPDATE jobs SET state = 'rendering', render_rev = rev WHERE id = ?`, id);
+	const e = await call('POST', `/api/jobs/${id}/edits`, { edits: [{ sid: 's0003', field: 'en', text: 'Jesus loved Lazarus.', base_hash: line.hash }] });
+	assert.equal(e.status, 409);
+	assert.equal(e.body.code, 'locked');
+	const after = await call('GET', `/api/jobs/${id}/sentences`);
+	assert.equal(after.body.sentences.find((x) => x.sid === 's0003').text, 'Jesus loved laser us.');
+	const j = (await call('GET', `/api/jobs/${id}`)).body.job;
+	assert.equal(j.state, 'rendering', 'the job was not sent back to translating');
+	assert.equal(j.rev, rev0, 'the revision was not bumped either');
+	assert.equal(env.DB._db.prepare('SELECT count(*) n FROM edits WHERE job = ?').get(id).n, 0);
+});
+
+test('an English edit and its move to translating are one transaction; the audit row is written with it', async () => {
+	const { call, env } = await setup();
+	const id = await toCheck(call);
+	const s = await call('GET', `/api/jobs/${id}/sentences`);
+	const line = s.body.sentences.find((x) => x.sid === 's0003');
+	const e = await call('POST', `/api/jobs/${id}/edits`, { edits: [{ sid: 's0003', field: 'en', text: 'Jesus loved Lazarus.', base_hash: line.hash }] });
+	assert.deepEqual(e.body.applied, ['s0003']);
+	assert.equal((await call('GET', `/api/jobs/${id}`)).body.job.state, 'translating');
+	assert.equal(env.DB._db.prepare('SELECT count(*) n FROM edits WHERE job = ? AND rev = ?').get(id, e.body.rev).n, 1);
+	// A conflicting second edit leaves no audit row.
+	const c = await call('POST', `/api/jobs/${id}/edits`, { edits: [{ sid: 's0003', field: 'en', text: 'x', base_hash: line.hash }] });
+	assert.equal(c.status, 409, 'translating: the English is locked');
+	assert.equal(env.DB._db.prepare('SELECT count(*) n FROM edits WHERE job = ?').get(id).n, 1);
+});
+
+test('a translation edit must carry the English it was written against', async () => {
+	const { call } = await setup();
+	const id = await toCheck(call);
+	const s = await call('GET', `/api/jobs/${id}/sentences`);
+	const line = s.body.sentences.find((x) => x.sid === 's0001');
+	const tr = line.tr.fa;
+	const edit = { sid: 's0001', field: 'fa', text: 'human fa', base_hash: tr.hash };
+	assert.equal((await call('POST', `/api/jobs/${id}/edits`, { edits: [edit] })).status, 400, 'en_hash is required');
+	const old = await call('POST', `/api/jobs/${id}/edits`, { edits: [{ ...edit, en_hash: await textHash('Hello church. (old)') }] });
+	assert.equal(old.status, 409);
+	assert.equal(old.body.code, 'conflict');
+	const ok = await call('POST', `/api/jobs/${id}/edits`, { edits: [{ ...edit, en_hash: line.hash }] });
+	assert.deepEqual(ok.body.applied, ['s0001']);
+	assert.equal((await call('GET', `/api/jobs/${id}/sentences`)).body.sentences[0].tr.fa.text, 'human fa');
+});
+
+test('Send and restyle in check both refuse while a line is untranslated', async () => {
+	const { call, env } = await setup();
+	const id = await toCheck(call);
+	env.DB._db.exec(`DELETE FROM translations WHERE sid = 's0001' AND lang = 'fa'`);
+	const send = await call('POST', `/api/jobs/${id}/advance`, { from: 'check' });
+	assert.equal(send.status, 409);
+	assert.equal(send.body.code, 'untranslated');
+	const rs = await call('POST', `/api/jobs/${id}/restyle`, { style: STYLE });
+	assert.equal(rs.status, 409);
+	assert.equal(rs.body.code, 'untranslated');
+	assert.equal((await call('GET', `/api/jobs/${id}`)).body.job.state, 'check');
+});
+
+/** toCheck, then Send, then the runner claims the render. */
+async function toRendering(call) {
+	const id = await toCheck(call);
+	assert.equal((await call('POST', `/api/jobs/${id}/advance`, { from: 'check' })).status, 200);
+	const r = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+	assert.equal(r.body.job.state, 'rendering');
+	return { id, epoch: r.body.epoch };
+}
+
+test('report goto: rendering can send the job back to check with the QA issues; delivering back to rendering', async () => {
+	const { call } = await setup();
+	const { id, epoch } = await toRendering(call);
+	const rep = (b, runner = 'mini') => call('POST', `/api/runner/jobs/${id}/report`, { epoch, ...b }, { runner });
+	assert.equal((await rep({ stage: 'rendering', ok: true, goto: 'rendering' })).status, 400);
+	assert.equal((await rep({ stage: 'rendering', ok: false, goto: 'check' })).status, 400);
+	assert.equal((await rep({ stage: 'rendering', ok: true, goto: 'nowhere' })).status, 400);
+	const back = await rep({ stage: 'rendering', ok: true, goto: 'check', data: { qa: { issues: ['line 3 too long'] } } });
+	assert.equal(back.status, 200, JSON.stringify(back.body));
+	assert.equal(back.body.job.state, 'check');
+	assert.equal(back.body.job.render_rev, null);
+	assert.deepEqual(back.body.job.data.qa, { issues: ['line 3 too long'] });
+	// A person sends it again; the render is claimed; this time it renders and delivery needs it again.
+	assert.equal((await call('POST', `/api/jobs/${id}/advance`, { from: 'check' })).status, 200);
+	const r2 = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+	await call('POST', `/api/runner/jobs/${id}/report`, { epoch: r2.body.epoch, stage: 'rendering', ok: true }, { runner: 'mini' });
+	const d = await call('POST', '/api/runner/claim', { heavy_ok: false }, { runner: 'mini' });
+	assert.equal(d.body.job.state, 'delivering');
+	const before = d.body.job.render_rev;
+	const bad = await call('POST', `/api/runner/jobs/${id}/report`, { epoch: d.body.epoch, stage: 'delivering', ok: true, goto: 'check' }, { runner: 'mini' });
+	assert.equal(bad.status, 400);
+	const re = await call('POST', `/api/runner/jobs/${id}/report`, { epoch: d.body.epoch, stage: 'delivering', ok: true, goto: 'rendering' }, { runner: 'mini' });
+	assert.equal(re.body.job.state, 'rendering');
+	assert.equal(re.body.job.render_rev, before, 'the revision stands');
+	// Fenced like every report.
+	assert.equal((await call('POST', `/api/runner/jobs/${id}/report`, { epoch: d.body.epoch, stage: 'rendering', ok: true, goto: 'check' }, { runner: 'mini' })).status, 409);
+});
+
+test('a job that failed while rendering is retried from check; other stages retry in place', async () => {
+	const { call } = await setup();
+	const { id, epoch } = await toRendering(call);
+	await call('POST', `/api/runner/jobs/${id}/report`, { epoch, stage: 'rendering', ok: false, error: 'text does not fit' }, { runner: 'mini' });
+	const j = (await call('POST', `/api/jobs/${id}/retry`)).body.job;
+	assert.equal(j.state, 'check');
+	assert.equal(j.render_rev, null);
+	assert.equal((await call('POST', `/api/jobs/${id}/advance`, { from: 'check' })).status, 200, 'a person can fix the text and Send again');
+});
+
+test('the epoch fence is in the write itself: a lease lost between the check and the write writes nothing', async () => {
+	const { call, env } = await setup();
+	await seedRecording(call);
+	const id = (await call('POST', '/api/jobs', { source: { kind: 'drive', id: 'driveFileId_0123456789' }, title: 'S' })).body.job.id;
+	for (const stage of ['fetching', 'transcribing']) {
+		const c = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+		if (stage === 'transcribing') {
+			// The lease is taken over right after the early fence check passed.
+			beforeNextBatch(env, `UPDATE jobs SET epoch = epoch + 1, runner = 'mac2' WHERE id = ?`, id);
+			const w = await call('PUT', `/api/runner/jobs/${id}/sentences`, { epoch: c.body.epoch, sentences: sentences(['Hello.']) }, { runner: 'mini' });
+			assert.equal(w.status, 409);
+			assert.equal(w.body.code, 'stale_epoch');
+			assert.equal(env.DB._db.prepare('SELECT count(*) n FROM sentences WHERE job = ?').get(id).n, 0);
+		} else {
+			await call('POST', `/api/runner/jobs/${id}/report`, { epoch: c.body.epoch, stage, ok: true }, { runner: 'mini' });
+		}
+	}
+});
+
+test('translations and delivery receipts are fenced in the statement too', async () => {
+	const { call, env } = await setup();
+	const id = await toEnglish(call);
+	await call('POST', `/api/jobs/${id}/advance`, { from: 'english' });
+	await call('POST', `/api/jobs/${id}/advance`, { from: 'style', style: STYLE });
+	const c = await call('POST', '/api/runner/claim', { heavy_ok: false }, { runner: 'mini' });
+	const h = (await call('GET', `/api/jobs/${id}/sentences`)).body.sentences[0].hash;
+	beforeNextBatch(env, `UPDATE jobs SET epoch = epoch + 1 WHERE id = ?`, id);
+	const t = await call('PUT', `/api/runner/jobs/${id}/translations`, { epoch: c.body.epoch, lang: 'fa', items: [{ sid: 's0001', text: 'x', en_hash: h }] }, { runner: 'mini' });
+	assert.equal(t.status, 409);
+	assert.equal(env.DB._db.prepare('SELECT count(*) n FROM translations WHERE job = ?').get(id).n, 0);
+	// Delivery receipt: the row is written only while the lease holds.
+	const d = await call('POST', `/api/runner/jobs/${id}/delivery`, { epoch: c.body.epoch, kind: 'drive', key: 'a.mp4', state: 'intent' }, { runner: 'mini' });
+	assert.equal(d.status, 409);
+	assert.equal(env.DB._db.prepare('SELECT count(*) n FROM deliveries').get().n, 0);
+});
+
+test('runner artifact reads need the epoch and the lease; writes record the epoch and never overwrite a newer one', async () => {
+	const { call, env, tick } = await setup();
+	await seedRecording(call);
+	const id = (await call('POST', '/api/jobs', { source: { kind: 'drive', id: 'driveFileId_0123456789' }, title: 'S' })).body.job.id;
+	const a = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+	const put = (runner, epoch, raw) => call('PUT', `/api/runner/jobs/${id}/artifact/frames/1.jpg`, undefined, { runner, headers: { 'x-epoch': String(epoch) }, raw });
+	assert.equal((await put('mini', a.body.epoch, 'one')).status, 200);
+	assert.equal(env.MEDIA._meta.get(`tmp/${id}/frames/1.jpg`).epoch, String(a.body.epoch));
+	const get = (runner, headers) => call('GET', `/api/runner/jobs/${id}/artifact/frames/1.jpg`, undefined, { runner, headers });
+	assert.equal((await get('mini', {})).status, 400, 'X-Epoch is required');
+	assert.equal((await get('mini', { 'x-epoch': String(a.body.epoch) })).status, 200);
+	tick(91_000);
+	const b = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mac2' });
+	assert.equal((await get('mini', { 'x-epoch': String(a.body.epoch) })).status, 409, 'a runner that lost the lease cannot read');
+	assert.equal((await put('mac2', b.body.epoch, 'two')).status, 200);
+	// An object written at a higher epoch is not overwritten from a lower one, even if the fence passed.
+	env.MEDIA._meta.set(`tmp/${id}/frames/1.jpg`, { epoch: String(b.body.epoch + 5) });
+	const low = await put('mac2', b.body.epoch, 'three');
+	assert.equal(low.status, 409);
+	assert.equal(low.body.code, 'stale_epoch');
+	assert.equal(new TextDecoder().decode(env.MEDIA._store.get(`tmp/${id}/frames/1.jpg`)), 'two');
+});
+
+test('multipart complete: the parts list must be exactly 1..N and the size must match', async () => {
+	const { call, env } = await setup();
+	const u = await call('POST', '/api/uploads', { name: 'a.mp4', size: 10, title: 'T' });
+	const id = u.body.job_id;
+	const p = await call('PUT', `/api/uploads/${id}/1`, undefined, { raw: '01234', headers: { 'content-length': '5' } });
+	const part = { n: 1, etag: p.body.etag };
+	assert.equal((await call('POST', `/api/uploads/${id}/complete`, { parts: [] })).status, 400);
+	assert.equal((await call('POST', `/api/uploads/${id}/complete`, { parts: [part, part] })).status, 400, 'duplicates');
+	assert.equal((await call('POST', `/api/uploads/${id}/complete`, { parts: [{ n: 2, etag: 'e2' }] })).status, 400, 'wrong number');
+	// The part is 5 bytes but 10 were announced: the finished object is deleted and the upload is dropped.
+	const bad = await call('POST', `/api/uploads/${id}/complete`, { parts: [part] });
+	assert.equal(bad.status, 400);
+	assert.equal(env.MEDIA._store.has(`tmp/${id}/source.mp4`), false);
+	assert.equal((await call('GET', `/api/jobs/${id}`)).status, 404);
+});
+
+test('multipart complete recovers when R2 finished but D1 failed', async () => {
+	const { call, env } = await setup();
+	const u = await call('POST', '/api/uploads', { name: 'a.mp4', size: 10, title: 'T' });
+	const id = u.body.job_id;
+	const p = await call('PUT', `/api/uploads/${id}/1`, undefined, { raw: '0123456789', headers: { 'content-length': '10' } });
+	const real = env.DB.batch;
+	env.DB.batch = async () => {
+		env.DB.batch = real;
+		throw new Error('D1 unavailable');
+	};
+	await assert.rejects(call('POST', `/api/uploads/${id}/complete`, { parts: [{ n: 1, etag: p.body.etag }] }));
+	assert.equal(env.MEDIA._store.has(`tmp/${id}/source.mp4`), true);
+	// The retry needs no parts: the file is already there.
+	const again = await call('POST', `/api/uploads/${id}/complete`, { parts: [] });
+	assert.equal(again.status, 200, JSON.stringify(again.body));
+	assert.equal(again.body.job.state, 'fetching');
+	assert.equal((await call('POST', `/api/uploads/${id}/complete`, { parts: [] })).status, 200, 'and a repeat is harmless');
+});
+
+test('an upload can be aborted while uploading, and not once it is running', async () => {
+	const { call, env } = await setup();
+	const u = await call('POST', '/api/uploads', { name: 'a.mp4', size: 10, title: 'T' });
+	const id = u.body.job_id;
+	await call('PUT', `/api/uploads/${id}/1`, undefined, { raw: '0123456789', headers: { 'content-length': '10' } });
+	assert.equal((await call('DELETE', `/api/uploads/${id}`)).status, 200);
+	assert.equal((await call('GET', `/api/jobs/${id}`)).status, 404);
+	assert.equal(env.DB._db.prepare('SELECT count(*) n FROM uploads').get().n, 0);
+	assert.equal((await call('PUT', `/api/uploads/${id}/1`, undefined, { raw: '0123456789', headers: { 'content-length': '10' } })).status, 404);
+	const v = await call('POST', '/api/uploads', { name: 'a.mp4', size: 10, title: 'T' });
+	const p = await call('PUT', `/api/uploads/${v.body.job_id}/1`, undefined, { raw: '0123456789', headers: { 'content-length': '10' } });
+	await call('POST', `/api/uploads/${v.body.job_id}/complete`, { parts: [{ n: 1, etag: p.body.etag }] });
+	assert.equal((await call('DELETE', `/api/uploads/${v.body.job_id}`)).status, 409);
+});
+
+test('a Drive file name belongs to one job: another job gets name_taken, the same job may repeat itself', async () => {
+	const { call } = await setup();
+	await seedRecording(call);
+	const mk = async () => (await call('POST', '/api/jobs', { source: { kind: 'drive', id: 'driveFileId_0123456789' }, title: 'S' })).body.job.id;
+	const a = await mk();
+	const b = await mk();
+	const ca = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+	const cb = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mac2' });
+	assert.equal(ca.body.job.id, a);
+	assert.equal(cb.body.job.id, b);
+	const send = (id, c, runner, b2) => call('POST', `/api/runner/jobs/${id}/delivery`, { epoch: c.body.epoch, kind: 'drive', ...b2 }, { runner });
+	assert.equal((await send(a, ca, 'mini', { key: 'Sermon.mp4', state: 'intent' })).status, 200);
+	assert.equal((await send(a, ca, 'mini', { key: 'Sermon.mp4', state: 'done', ref: 'id1' })).status, 200, 'its own intent, then done');
+	const taken = await send(b, cb, 'mac2', { key: 'Sermon.mp4', state: 'intent' });
+	assert.equal(taken.status, 409);
+	assert.equal(taken.body.code, 'name_taken');
+	assert.equal((await send(b, cb, 'mac2', { key: `Sermon-${b.slice(0, 8)}.mp4`, state: 'intent' })).status, 200);
+	// YouTube receipts are not unique across jobs.
+	assert.equal((await send(b, cb, 'mac2', { kind: 'yt', lang: 'fa', key: 'fa', state: 'intent' })).status, 200);
+});
+
+test('stage affinity: a later stage waits for the runner that holds the files, unless it has gone quiet', async () => {
+	const { call, tick } = await setup();
+	await seedRecording(call);
+	const id = (await call('POST', '/api/jobs', { source: { kind: 'drive', id: 'driveFileId_0123456789' }, title: 'S' })).body.job.id;
+	const a = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+	await call('POST', `/api/runner/jobs/${id}/report`, { epoch: a.body.epoch, stage: 'fetching', ok: true }, { runner: 'mini' });
+	// Transcribing is up for grabs, but mini is fresh and has the files.
+	assert.equal((await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mac2' })).status, 204);
+	tick(5 * 60_000);
+	assert.equal((await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mac2' })).status, 204, 'still within ten minutes');
+	tick(6 * 60_000);
+	const b = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mac2' });
+	assert.equal(b.status, 200, 'mini has not been seen for ten minutes');
+	assert.equal(b.body.job.id, id);
+	assert.equal(b.body.job.home, undefined, 'home is not shown to pages');
+});
+
+test('the home runner claims its own next stage straight away', async () => {
+	const { call } = await setup();
+	await seedRecording(call);
+	await call('POST', '/api/jobs', { source: { kind: 'drive', id: 'driveFileId_0123456789' }, title: 'S' });
+	const a = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+	await call('POST', `/api/runner/jobs/${a.body.job.id}/report`, { epoch: a.body.epoch, stage: 'fetching', ok: true }, { runner: 'mini' });
+	assert.equal((await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' })).body.job.state, 'transcribing');
+});
+
+test('report data is merged whole, usage included', async () => {
+	const { call } = await setup();
+	await seedRecording(call);
+	const id = (await call('POST', '/api/jobs', { source: { kind: 'drive', id: 'driveFileId_0123456789' }, title: 'S' })).body.job.id;
+	const a = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+	const r = await call('POST', `/api/runner/jobs/${id}/report`, { epoch: a.body.epoch, stage: 'fetching', ok: true, data: { usage: { input_tokens: 10, output_tokens: 5 } } }, { runner: 'mini' });
+	assert.deepEqual(r.body.job.data.usage, { input_tokens: 10, output_tokens: 5 });
 });

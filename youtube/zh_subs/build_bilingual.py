@@ -157,6 +157,21 @@ def build(marked, zh, fat, offset, variant="tw", zh_max=ZH_MAX, fa_max=fa.MAX_CH
              **({"fa": c[3]} if c[3] is not None else {}),
              "en": c[4], "id": c[5]} for c in cues]
 
+def _in_span(sentences, span):
+    """Sentences overlapping span, with times clipped to it. A cut that lands inside
+    a sentence (98-105 s, span from 100) keeps that sentence's tail instead of
+    dropping a line the viewer can hear."""
+    if span is None:
+        return list(sentences)
+    out = []
+    for s in sentences:
+        if s["end"] <= span[0] + 1e-6 or s["start"] >= span[1]:
+            continue
+        if s["start"] < span[0] or s["end"] > span[1]:
+            s = {**s, "start": max(s["start"], span[0]), "end": min(s["end"], span[1])}
+        out.append(s)
+    return out
+
 def build_cues(sentences, translations, langs, span=None, variant="tw",
                zh_max=ZH_MAX, fa_max=fa.MAX_CHARS, linger=0.0):
     """Cues for the service: sentences keyed by stable `sid`, translations by sid.
@@ -164,14 +179,13 @@ def build_cues(sentences, translations, langs, span=None, variant="tw",
     langs is any non-empty subset of ("fa", "zh"); the cue holds a key only for
     the languages asked for. Sentence times are full-recording time (offset 0),
     so cues come out in full-video time; `span` = (start, end) keeps the
-    sentences that begin inside the sermon. A sentence missing a chosen
+    sentences that overlap the sermon, clipped to it. A sentence missing a chosen
     language's translation is skipped, as in the CLI. `id` in each cue is the sid.
     """
     langs = list(dict.fromkeys(langs))
     if not langs or any(l not in ("fa", "zh") for l in langs):
         raise ValueError(f"langs must be a non-empty subset of fa, zh: {langs!r}")
-    sents = [s for s in sentences
-             if span is None or span[0] - 1e-6 <= s["start"] < span[1]]
+    sents = _in_span(sentences, span)
     pick = lambda lang: ({i: translations[lang][s["sid"]] for i, s in enumerate(sents)
                           if str(translations.get(lang, {}).get(s["sid"], "")).strip()}
                          if lang in langs else None)

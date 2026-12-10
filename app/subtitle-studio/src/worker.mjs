@@ -138,6 +138,7 @@ async function pageApi(request, env, path, who, now) {
 	if (path === '/uploads' && method === 'POST') return startUpload(request, env, who, now);
 	if ((r = m(path, /^\/uploads\/([0-9a-f]{32})\/(\d{1,5})$/)) && method === 'PUT') return putPart(request, env, r[1], Number(r[2]));
 	if ((r = m(path, /^\/uploads\/([0-9a-f]{32})\/complete$/)) && method === 'POST') return completeUpload(request, env, r[1], now);
+	if ((r = m(path, /^\/uploads\/([0-9a-f]{32})$/)) && method === 'DELETE') return abortUpload(env, r[1]);
 	if (path === '/recordings' && method === 'GET') {
 		const row = await db.prepare(`SELECT value, at FROM kv WHERE key = 'recordings'`).first();
 		return json({ items: row ? JSON.parse(row.value) : [], at: row?.at ?? null });
@@ -223,12 +224,50 @@ async function putPart(request, env, job, n) {
 	return json({ n, etag: part.etag });
 }
 
+/** Drop an unusable upload: its R2 pieces, the upload row, and the job (which has no work yet). */
+async function dropUpload(env, up) {
+	try {
+		await env.MEDIA.resumeMultipartUpload(up.r2_key, up.upload_id).abort();
+	} catch {
+		// Already completed or already gone: nothing left to abort.
+	}
+	await env.MEDIA.delete(up.r2_key);
+	await env.DB.batch([
+		env.DB.prepare('DELETE FROM uploads WHERE job = ?').bind(up.job),
+		env.DB.prepare(`DELETE FROM jobs WHERE id = ? AND state = 'uploading'`).bind(up.job),
+	]);
+}
+
+/** Give up on an upload (the person cancelled, or a part is lost): the job disappears. */
+async function abortUpload(env, job) {
+	const up = await env.DB.prepare('SELECT * FROM uploads WHERE job = ?').bind(job).first();
+	if (!up) throw new HttpError(404, 'no such upload');
+	if (up.done) throw new HttpError(409, 'the upload is finished: the job is already running');
+	await dropUpload(env, up);
+	return json({ ok: true });
+}
+
 async function completeUpload(request, env, job, now) {
-	const up = await uploadRow(env, job);
-	const body = await readJson(request);
-	const parts = (body.parts || []).map((p) => ({ partNumber: Number(p.n), etag: String(p.etag) }));
-	if (!parts.length) throw new HttpError(400, 'parts');
-	await env.MEDIA.resumeMultipartUpload(up.r2_key, up.upload_id).complete(parts);
+	const up = await env.DB.prepare('SELECT * FROM uploads WHERE job = ?').bind(job).first();
+	if (!up) throw new HttpError(404, 'no upload in progress');
+	if (up.done) return json({ job: S.publicJob(await S.getJob(env.DB, job)) }); // a repeated complete
+	// A previous complete may have finished in R2 and then failed in D1: the file is there,
+	// so just move the job on instead of asking the client for parts R2 no longer has.
+	const have = await env.MEDIA.head(up.r2_key);
+	if (!(have && have.size === up.size)) {
+		const body = await readJson(request);
+		const parts = (Array.isArray(body.parts) ? body.parts : []).map((p) => ({ partNumber: Number(p?.n), etag: String(p?.etag ?? '') }));
+		// Exactly parts 1..N, each once: a missing or extra part would silently change the file.
+		const want = Math.ceil(up.size / PART_SIZE);
+		const nums = parts.map((p) => p.partNumber).sort((a, b) => a - b);
+		if (nums.length !== want || nums.some((n, i) => n !== i + 1) || parts.some((p) => !p.etag)) throw new HttpError(400, `parts must be exactly 1..${want}`);
+		const done = await env.MEDIA.resumeMultipartUpload(up.r2_key, up.upload_id).complete(parts);
+		const size = done?.size ?? (await env.MEDIA.head(up.r2_key))?.size;
+		if (size !== up.size) {
+			await dropUpload(env, up);
+			throw new HttpError(400, `the file is ${size} bytes, not the ${up.size} announced: upload it again`);
+		}
+	}
 	await env.DB.batch([
 		env.DB.prepare('UPDATE uploads SET done = 1 WHERE job = ?').bind(job),
 		env.DB.prepare(`UPDATE jobs SET state = 'fetching', updated_at = ? WHERE id = ? AND state = 'uploading'`).bind(now, job),
@@ -338,12 +377,12 @@ async function runnerApi(request, env, path, now) {
 	if (rest === 'sentences' && method === 'PUT') {
 		const b = await readJson(request, 20_000_000);
 		const job = await S.fenced(db, id, runner.name, b.epoch);
-		return json({ count: await S.putSentences(db, job, b.sentences) });
+		return json({ count: await S.putSentences(db, job, b.sentences, now) });
 	}
 	if (rest === 'suggestions' && method === 'PUT') {
 		const b = await readJson(request, 20_000_000);
 		const job = await S.fenced(db, id, runner.name, b.epoch);
-		return json({ count: await S.putSuggestions(db, job, b.items) });
+		return json({ count: await S.putSuggestions(db, job, b.items, now) });
 	}
 	if (rest === 'translations' && method === 'PUT') {
 		const b = await readJson(request, 20_000_000);
@@ -355,13 +394,31 @@ async function runnerApi(request, env, path, now) {
 		const job = await S.fenced(db, id, runner.name, b.epoch);
 		if (!['drive', 'yt'].includes(b.kind) || !['intent', 'done'].includes(b.state)) throw new HttpError(400, 'delivery');
 		const rev = job.render_rev ?? job.rev;
-		await db
-			.prepare(
-				`INSERT INTO deliveries (job, kind, lang, rev, key, state, ref, at) VALUES (?,?,?,?,?,?,?,?)
-				 ON CONFLICT (job, kind, lang, rev) DO UPDATE SET key = excluded.key, state = excluded.state, ref = COALESCE(excluded.ref, deliveries.ref), at = excluded.at`,
-			)
-			.bind(id, b.kind, String(b.lang || ''), rev, String(b.key || '').slice(0, 300), b.state, b.ref ? String(b.ref).slice(0, 300) : null, now)
-			.run();
+		const key = String(b.key || '').slice(0, 300);
+		// A Drive file name belongs to one job (unique index): if another job holds it, the
+		// runner picks another name. Checked first for a clear answer; the index is the real guard.
+		if (b.kind === 'drive') {
+			const held = await db.prepare(`SELECT job FROM deliveries WHERE kind = 'drive' AND key = ? AND job != ?`).bind(key, id).first();
+			if (held) throw new HttpError(409, 'that Drive file name belongs to another job', 'name_taken');
+		}
+		const f = S.fenceSql(job);
+		let r;
+		try {
+			// The fence is in the statement: a runner that lost its lease just now writes nothing.
+			// (SELECT .. FROM jobs: the row's own revision, and the WHERE is what the fence hangs on.)
+			r = await db
+				.prepare(
+					`INSERT INTO deliveries (job, kind, lang, rev, key, state, ref, at)
+					 SELECT ?, ?, ?, COALESCE(render_rev, rev), ?, ?, ?, ? FROM jobs WHERE id = ? AND ${f.sql}
+					 ON CONFLICT (job, kind, lang, rev) DO UPDATE SET key = excluded.key, state = excluded.state, ref = COALESCE(excluded.ref, deliveries.ref), at = excluded.at`,
+				)
+				.bind(id, b.kind, String(b.lang || ''), key, b.state, b.ref ? String(b.ref).slice(0, 300) : null, now, id, ...f.args)
+				.run();
+		} catch (e) {
+			if (/UNIQUE constraint failed/i.test(String(e?.message))) throw new HttpError(409, 'that Drive file name belongs to another job', 'name_taken');
+			throw e;
+		}
+		if (!r.meta.changes) throw S.staleEpoch();
 		return json({ ok: true, rev });
 	}
 	if (rest === 'deliveries' && method === 'GET') {
@@ -372,13 +429,21 @@ async function runnerApi(request, env, path, now) {
 	let a;
 	if ((a = /^artifact\/(.+)$/.exec(rest))) {
 		const key = checkKey(a[1]);
-		if (method === 'GET' || method === 'HEAD') {
-			await S.getJob(db, id);
-			return serveObject(env, r2Key(id, key), request);
-		}
-		await S.fenced(db, id, runner.name, request.headers.get('x-epoch'));
+		const epoch = request.headers.get('x-epoch');
+		if (epoch == null) throw new HttpError(400, 'X-Epoch required');
+		const job = await S.fenced(db, id, runner.name, epoch);
+		if (method === 'GET' || method === 'HEAD') return serveObject(env, r2Key(id, key), request);
 		if (method === 'PUT') {
-			const obj = await env.MEDIA.put(r2Key(id, key), request.body);
+			const k = r2Key(id, key);
+			// A newer holder's file stays: refuse to overwrite an object written at a higher epoch.
+			const have = await env.MEDIA.head(k);
+			if (Number(have?.customMetadata?.epoch ?? 0) > job.epoch) throw S.staleEpoch();
+			const obj = await env.MEDIA.put(k, request.body, { customMetadata: { epoch: String(job.epoch) } });
+			// Lost the lease while uploading? Say so. We don't delete: the newer holder may
+			// have written meanwhile. (Remaining tiny race: it can write between our fence
+			// check and our put landing; its file then loses to ours until it writes again,
+			// and it will, since its own upload is fenced the same way.)
+			await S.fenced(db, id, runner.name, epoch);
 			return json({ key, size: obj?.size ?? null });
 		}
 		if (method === 'DELETE') {

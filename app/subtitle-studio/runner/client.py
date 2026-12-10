@@ -94,7 +94,7 @@ class JobClient:
     def renew(self):
         return self.c._req("POST", self.p + "/renew", {"epoch": self.epoch}, retries=1)
 
-    def report(self, stage, ok=None, progress=None, error=None, data=None):
+    def report(self, stage, ok=None, progress=None, error=None, data=None, goto=None):
         body = {"epoch": self.epoch, "stage": stage}
         if ok is not None:
             body["ok"] = ok
@@ -104,6 +104,8 @@ class JobClient:
             body["error"] = error
         if data is not None:
             body["data"] = data
+        if goto is not None:   # ok=True plus goto: send the job to an earlier stage instead of onward
+            body["goto"] = goto
         return self.c._req("POST", self.p + "/report", body)
 
     def export(self):
@@ -134,7 +136,8 @@ class JobClient:
     def get_file(self, key, dest, chunk=8 << 20):
         """Stream an artifact (e.g. an uploaded source) to disk."""
         req = urllib.request.Request(f"{self.c.base}{self.p}/artifact/{key}",
-                                     headers={"Authorization": self.c._auth, "User-Agent": UA})
+                                     headers={"Authorization": self.c._auth, "User-Agent": UA,
+                                              "X-Epoch": str(self.epoch)})
         with self.c._open(req, timeout=600) as res, open(dest, "wb") as out:
             while True:
                 b = res.read(chunk)
