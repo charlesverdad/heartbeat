@@ -6,14 +6,14 @@ const $ = (id) => document.getElementById(id);
 const body = document.body;
 const room = location.pathname.split('/').filter(Boolean)[1];
 // Caption settings live in the link, as on the Heartbeat screens: change them in the card, then Copy link.
-const DEFAULTS = { lang: 'vi', lang2: '', lines: '2', size: '46', bg: '1', en: '0', hold: '10', freeze: '0' };
+const DEFAULTS = { lang: 'vi', lang2: '', lines: '2', size: '46', bg: '1', en: '0', hold: '10', freeze: '0', pace: '700', interim: '1', pop: '1' };
 const q = new URLSearchParams(location.search);
 for (const [k, v] of Object.entries(DEFAULTS)) if (!q.has(k)) q.set(k, v);
 // A hand-edited link can't put values the controls can't show.
 const LANGS = ['vi', 'fa', 'zh-Hant', 'en'];
 if (!LANGS.includes(q.get('lang'))) q.set('lang', DEFAULTS.lang);
 if (!LANGS.includes(q.get('lang2')) || q.get('lang2') === q.get('lang')) q.set('lang2', '');
-for (const [k, lo, hi] of [['lines', 1, 6], ['size', 12, 200]]) {
+for (const [k, lo, hi] of [['lines', 1, 6], ['size', 12, 200], ['hold', 0, 120]]) {
 	const n = Math.round(+q.get(k));
 	q.set(k, Number.isFinite(n) && n >= lo && n <= hi ? String(n) : DEFAULTS[k]);
 }
@@ -39,7 +39,8 @@ function captions() {
 	history.replaceState(null, '', `${location.pathname}${link.size ? `?${link}` : ''}`);
 }
 captions();
-const fields = { 'c-lang': 'lang', 'c-lang2': 'lang2', 'c-lines': 'lines', 'c-size': 'size' };
+if (!['0', '400', '700', '1000', '1500'].includes(q.get('pace'))) q.set('pace', DEFAULTS.pace);
+const fields = { 'c-lang': 'lang', 'c-lang2': 'lang2', 'c-lines': 'lines', 'c-size': 'size', 'c-hold': 'hold', 'c-pace': 'pace' };
 for (const [id, k] of Object.entries(fields)) {
 	$(id).value = q.get(k);
 	$(id).onchange = (e) => {
@@ -49,7 +50,7 @@ for (const [id, k] of Object.entries(fields)) {
 		captions();
 	};
 }
-for (const [id, k] of Object.entries({ 'c-bg': 'bg', 'c-en': 'en', 'c-freeze': 'freeze' })) {
+for (const [id, k] of Object.entries({ 'c-bg': 'bg', 'c-en': 'en', 'c-freeze': 'freeze', 'c-interim': 'interim', 'c-pop': 'pop' })) {
 	$(id).checked = q.get(k) === '1';
 	$(id).onchange = (e) => {
 		q.set(k, e.target.checked ? '1' : '0');

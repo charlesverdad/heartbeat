@@ -31,7 +31,7 @@ export const LANG_RULES = {
 	'zh-Hant': [
 		'Chinese, written in Traditional characters:',
 		'- Neutral Chinese vocabulary, not Taiwan- or Hong Kong-specific words. The glossary is in Simplified: write its terms in Traditional characters.',
-		'- God is 神/上帝 (pronoun 祂), Jesus is 耶穌. Scripture follows 和合本 (CUV).',
+		'- God is 神/上帝, Jesus is 耶穌. Their pronoun is ALWAYS 祂, also when the English just says "he"/"him" (never 他 for God or Jesus; 他/她 are for people). Scripture follows 和合本 (CUV).',
 		'- Full-width punctuation (，。！？：), no spaces between characters, no quotation marks the speaker did not use.',
 	].join('\n'),
 };

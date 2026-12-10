@@ -109,6 +109,13 @@
 				<label class="check"><input id="c-en" type="checkbox" /> English too</label>
 				<label class="check" title="Lines of an unfinished sentence stop changing once they move up. Steadier with a fast speaker, but they keep the first wording."><input id="c-freeze" type="checkbox" /> Freeze lines</label>
 			</div>
+			<span class="k">Timing</span>
+			<div class="v">
+				<label class="check" title="How often a sentence still being spoken is redrawn: slower is calmer, faster shows words sooner">Redraw <select id="c-pace"><option value="0">Every change</option><option value="400">0.4 s</option><option value="700">0.7 s</option><option value="1000">1 s</option><option value="1500">1.5 s</option></select></label>
+				<label class="check" title="Seconds of silence before the captions fade (0: never)">Fade after <input id="c-hold" type="number" min="0" max="120" /> s</label>
+				<label class="check" title="Show words while the sentence is still being spoken (off: only finished sentences)"><input id="c-interim" type="checkbox" /> Live words</label>
+				<label class="check" title="Words pop in and lines slide up"><input id="c-pop" type="checkbox" /> Animation</label>
+			</div>
 			<span class="k">Slides</span>
 			<div class="v">
 				<input id="deckurl" type="text" placeholder="Google Slides link" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" />
