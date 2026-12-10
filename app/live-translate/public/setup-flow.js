@@ -14,6 +14,7 @@ const DEST_LABEL = { phones: 'Phones', projector: 'Projector (FreeShow)', livest
 const NATIVE = { vi: 'Tiếng Việt', fa: 'فارسی', 'zh-Hant': '繁體中文' };
 const STEPS = ['room', 'dest', 'lang', 'audio', 'today', 'done'];
 const DEFAULT_DEST = ['phones', 'projector'];
+const SECTION_OF = { phones: 'sec-phones', projector: 'sec-freeshow', livestream: 'sec-freeshow', zoom: 'sec-zoom' };
 
 /** api: { $, settings, save, isRunning }. Returns { apply, open }. */
 export function initSetup({ $, settings, save, isRunning }) {
@@ -65,6 +66,8 @@ export function initSetup({ $, settings, save, isRunning }) {
 		$('fs-title').textContent = projector ? 'FreeShow overlay' : d.includes('livestream') ? 'Livestream overlay' : 'Caption look';
 		$('fs-hint').hidden = $('fs-file-row').hidden = $('fs-howto').hidden = !projector;
 		$('ls-hint').hidden = !d.includes('livestream');
+		// The overlay link is for FreeShow or stream software; for Zoom alone the camera page link is the one to use.
+		$('overlay-row').hidden = !projector && !d.includes('livestream');
 		// A Zoom link left behind with its section hidden would keep sending captions that nobody can see or stop.
 		if (!sec.zoom && settings.zoomUrl) $('zoom-clear').click();
 		// Two-way likewise: Start would ask for a Zoom window, with the tick that turns it off out of sight.
@@ -72,7 +75,26 @@ export function initSetup({ $, settings, save, isRunning }) {
 			$('two-way').checked = false;
 			$('two-way').dispatchEvent(new Event('change'));
 		}
+		$('cam-look').textContent = $('fs-title').textContent;
 		$('setup-open').textContent = done ? 'Set up again' : 'Set up';
+		// What setup left out can be added back from the console, without going through setup again.
+		const missing = done ? DESTS.filter((k) => !d.includes(k)) : [];
+		$('sec-more').hidden = !missing.length;
+		$('more-dests').replaceChildren(
+			...missing.map((k) => {
+				const b = document.createElement('button');
+				b.type = 'button';
+				b.textContent = `+ ${DEST_LABEL[k]}`;
+				b.title = DEST_INFO[k][1];
+				b.onclick = () => {
+					settings.setup = { ...settings.setup, dest: normalizeDest([...d, k]) };
+					save();
+					apply();
+					$(SECTION_OF[k])?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+				};
+				return b;
+			}),
+		);
 	}
 
 	// ---- steps

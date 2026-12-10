@@ -81,6 +81,30 @@
 				</div>
 			</section>
 
+			<section class="section" id="sec-zoom">
+				<h2>Zoom <a class="small muted" href="/guide#zoom" target="_blank" rel="noopener" style="font-weight:400">how to</a></h2>
+				<div class="camcard">
+					<h3>Camera with captions</h3>
+					<p class="hint">The speaker's webcam with the translation burned in. In Zoom, <em>Share Screen</em> → that window, with <em>Optimize for video clip</em> ticked. Viewers see the captions with no delay and no Zoom setting.</p>
+					<p class="camopen"><a id="cam-link" class="button primary" href="#" target="_blank" rel="noopener">Open camera with captions</a></p>
+					<label>Link <span class="muted">(open it on the computer that shares into Zoom)</span>
+						<div class="copyrow"><input id="cam-url" readonly /><button data-copy="cam-url">Copy</button></div>
+					</label>
+					<p class="hint">Uses the caption look set under <span id="cam-look">Caption look</span>.</p>
+				</div>
+				<h3 class="sub">Zoom's own captions <span class="muted">(optional)</span></h3>
+				<p class="hint">Captions in Zoom's caption bar, which each viewer turns on. In Zoom: <em>Captions → Set up manual captioner → Copy the API token</em>, and paste it here.</p>
+				<div id="zoom-fields">
+				<label>Zoom caption link
+					<div class="copyrow"><input id="zoom-url" type="text" style="-webkit-text-security: disc" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" placeholder="https://wmcc.zoom.us/closedcaption?id=…" /><button id="zoom-clear" title="Stop sending to Zoom">Clear</button></div>
+				</label>
+				<p id="zoom-note" class="hint"></p>
+				</div>
+				<h3 class="sub">Two-way <span class="muted">(optional)</span></h3>
+				<label class="inline"><input id="two-way" type="checkbox" /> Also caption the people in the meeting (<span id="two-way-pair"></span>)</label>
+				<p id="two-way-note" class="hint"></p>
+			</section>
+
 			<section class="section" id="sec-freeshow">
 				<h2><span id="fs-title">FreeShow overlay</span> <a id="fs-howto" class="small muted" href="/guide" target="_blank" rel="noopener" style="font-weight:400">how to</a></h2>
 				<p id="fs-hint" class="hint">Download the overlay file and import it into FreeShow once (Import → More options → Overlay). The link inside stays the same every week.</p>
@@ -92,26 +116,19 @@
 					<label>Background <select id="o-bg"><option value="0">Outline</option><option value="1">Dark box</option></select></label>
 				</div>
 				<label class="inline" style="margin-top:12px"><input id="o-en" type="checkbox" /> English underneath</label>
-				<label>Link
+				<label id="overlay-row">Link
 					<div class="copyrow"><input id="overlay-url" readonly /><button data-copy="overlay-url">Copy</button></div>
 				</label>
 				<p id="fs-file-row" style="margin:12px 0 0"><a id="fs-file" class="button primary" download>Download FreeShow overlay</a></p>
 				<div class="preview" id="preview"><iframe id="preview-frame" title="Overlay preview" tabindex="-1"></iframe></div>
 			</section>
 
-			<section class="section" id="sec-zoom">
-				<h2>Zoom captions <a class="small muted" href="/guide#zoom" target="_blank" rel="noopener" style="font-weight:400">how to</a></h2>
-				<p class="hint">Show the captions inside a Zoom meeting, for everyone including phones. In Zoom: <em>Captions → Set up manual captioner → Copy the API token</em>, and paste it here.</p>
-				<div id="zoom-fields">
-				<label>Zoom caption link
-					<div class="copyrow"><input id="zoom-url" type="text" style="-webkit-text-security: disc" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" placeholder="https://wmcc.zoom.us/closedcaption?id=…" /><button id="zoom-clear" title="Stop sending to Zoom">Clear</button></div>
-				</label>
-				<p id="zoom-note" class="hint"></p>
-				</div>
-				<label class="inline"><input id="two-way" type="checkbox" /> Two-way: also caption the people in the meeting (<span id="two-way-pair"></span>)</label>
-				<p id="two-way-note" class="hint"></p>
-				<p class="hint"><a id="cam-link" href="#" target="_blank" rel="noopener">Camera with captions</a>: opens the webcam with the captions burned in. In Zoom, <em>Share Screen</em> → that window, with <em>Optimize for video clip</em> ticked; viewers see the captions with no delay and no Zoom setting. Uses the caption look set in the overlay options.</p>
+			<section class="section" id="sec-more" hidden>
+				<h2>Also send captions to</h2>
+				<p class="hint">Hidden by setup. Add one back here, or use <strong>Set up again</strong>.</p>
+				<div id="more-dests" class="moredests"></div>
 			</section>
+
 
 			<details class="section">
 				<summary>Settings</summary>
@@ -187,7 +204,7 @@
 					<div id="setup-zoom-slot" class="setup-panel" hidden>
 						<h2>Zoom</h2>
 						<p class="hint">In Zoom: <em>Captions → Set up manual captioner → Copy the API token</em>, and paste it here. Leave it empty if you will only share the camera page.</p>
-						<p class="hint">The <a id="setup-cam" href="#" target="_blank" rel="noopener">camera page</a> shows the webcam with the captions burned in. Share that window in Zoom; it stays in the console under Zoom captions.</p>
+						<p class="hint">The <a id="setup-cam" href="#" target="_blank" rel="noopener">camera page</a> shows the webcam with the captions burned in. Share that window in Zoom; it is the first thing under Zoom in the console.</p>
 					</div>
 				</section>
 

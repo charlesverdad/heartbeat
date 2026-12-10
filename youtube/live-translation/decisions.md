@@ -85,3 +85,4 @@ confirms.
 5. Do we know a Vietnamese reader who could do a 30-minute blind comparison of
    translations in Phase 0?
 | D44 | Camera page "pause the camera feed" read as: **Pause camera** (button in the card and beside Settings, key P) releases the webcam (light off); full screen shows the Heartbeat lockup, with slides the small picture goes; not remembered across reloads. Also **Pause slides** for a shared window: holds the last frame like Zoom's Pause Share (not offered for a Google Slides deck) | Opus 5.5 | ☐ |
+| D45 | Console Zoom section leads with the camera page (card, primary *Open camera with captions*, copyable link) and moves above the caption-look section; Zoom's own caption token becomes an optional sub-part. Overlay link row hidden unless Projector or Livestream is chosen. Destinations left out in setup can be added back from an *Also send captions to* section (saved to the setup) | Opus 5.5 | ☐ |
