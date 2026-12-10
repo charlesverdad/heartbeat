@@ -34,6 +34,7 @@ const DEFAULTS = {
 	extra: '',
 	passage: '',
 	zoomUrl: '', // a Zoom meeting's caption API link (per meeting; it expires)
+	twoWayMix: false, // two-way with headphones: also capture the Zoom window (with speakers the microphone hears it)
 	twoWay: false, // Zoom both ways: this microphone plus the Zoom window, English <-> the first language, detected per sentence
 	notes: '', // tonight's context for the AI (the occasion, the speaker, the topic), sent with each correction
 	agc: true, // Chrome's automatic gain: a quiet desk feed otherwise reaches Azure as silence (Sydney, 2026-12-08)
@@ -318,12 +319,17 @@ function overlayUrl({ demo = false, preview = false } = {}) {
 
 function showTwoWay() {
 	const ok = !!SPOKEN[settings.targets[0]];
+	// Zoom's own captions and two-way stay in view while in use, even with Advanced off.
+	$('zoom-adv').classList.toggle('adv', !settings.twoWay && !settings.zoomUrl);
+	$('two-way-mix').parentElement.hidden = !settings.twoWay;
 	$('two-way-pair').textContent = pairText();
 	$('two-way-note').textContent = !settings.twoWay
 		? ''
 		: !ok
 			? 'Two-way needs a first language other than English.'
-			: `Start asks for the Zoom window (tick "Share audio"), then listens to it and the microphone chosen above. Each sentence goes to Zoom in the other language; the camera page shows both sides. Use headphones.`;
+			: settings.twoWayMix
+				? 'Start asks for the Zoom window (tick "Share audio"), then listens to it and the microphone chosen above. Each sentence goes to Zoom in the other language; the camera page shows both sides. The presenter must wear headphones, or every line comes twice.'
+				: 'The microphone hears the presenter and, through the speakers, the people in the meeting. Each sentence goes to Zoom in the other language; the camera page shows both sides.';
 }
 
 function renderLinks() {
@@ -420,11 +426,28 @@ function bindSettings() {
 		renderLinks();
 		if (!running) openInput(); // two-way opens its sound at Start; until then the meter shows the microphone
 	};
+	$('two-way-mix').value = settings.twoWayMix ? 'headphones' : 'speakers';
+	$('two-way-mix').onchange = (e) => {
+		settings.twoWayMix = e.target.value === 'headphones';
+		save();
+		showTwoWay();
+		if (!running) openInput();
+	};
 	showTwoWay();
+	// Advanced: everything past the everyday controls, shown with the Advanced button (remembered on this computer).
+	const adv = (on) => {
+		document.body.classList.toggle('adv-on', on);
+		$('adv-toggle').setAttribute('aria-pressed', String(on));
+		$('adv-toggle').textContent = on ? 'Hide advanced' : 'Advanced';
+		localStorage.setItem('lt.adv', on ? '1' : '0');
+	};
+	adv(localStorage.getItem('lt.adv') === '1');
+	$('adv-toggle').onclick = () => adv(!document.body.classList.contains('adv-on'));
 	$('zoom-url').onchange = (e) => {
 		settings.zoomUrl = e.target.value.trim();
 		e.target.value = settings.zoomUrl;
 		save();
+		showTwoWay();
 		zoomSent = 0;
 		const looksRight = /^https:\/\/[^/]*zoom(gov)?\.(us|com)\/closedcaption/.test(settings.zoomUrl);
 		$('zoom-note').textContent = !settings.zoomUrl
@@ -439,6 +462,7 @@ function bindSettings() {
 		$('zoom-url').value = '';
 		save();
 		$('zoom-note').textContent = '';
+		showTwoWay();
 		onViewers();
 	};
 	on('agc', (t) => {
@@ -1149,7 +1173,7 @@ async function start() {
 	setState('Starting…');
 	try {
 		// The desk feed is already mixed: openInput() switches off the browser's voice-call processing.
-		if (twoWay()) {
+		if (twoWay() && settings.twoWayMix) {
 			if (!mixCtx || !displayStream) await openTwoWay();
 		} else if (!mediaStream || mixCtx || mediaStream.getAudioTracks().every((t) => t.readyState !== 'live')) await openInput();
 		if (!mediaStream) throw new Error('no audio input');
@@ -1166,7 +1190,7 @@ async function start() {
 		$('fixed').textContent = settings.correct ? '0/0' : 'off';
 		$('lag50').textContent = '–';
 		$('summary').innerHTML = '';
-		$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = true;
+		$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = $('two-way-mix').disabled = true;
 		// Nobody watching yet: wait for the first phone or overlay instead of paying for an empty room.
 		if (wantsAudio()) await openRecognizer();
 		else {
@@ -1186,7 +1210,7 @@ async function start() {
 		running = false;
 		paused = false;
 		await closeRecognizer();
-		$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = false;
+		$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = $('two-way-mix').disabled = false;
 		setState(e instanceof LimitError ? e.message : `Could not start: ${e.message || e}`);
 	} finally {
 		$('start').disabled = false;
@@ -1220,7 +1244,7 @@ async function stop(message, reason) {
 	hidden = false;
 	$('hide').textContent = 'Hide from screens';
 	$('hide').classList.remove('hiding');
-	$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = false;
+	$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = $('two-way-mix').disabled = false;
 	$('headline').textContent = 'Ready when you are';
 	setState(message);
 	showNow();

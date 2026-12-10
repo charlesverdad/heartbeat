@@ -57,6 +57,14 @@ for (const [id, k] of Object.entries({ 'c-bg': 'bg', 'c-en': 'en', 'c-freeze': '
 		captions();
 	};
 }
+// Advanced: the less used options, behind the Advanced button (remembered on this computer).
+const adv = (on) => {
+	body.classList.toggle('adv-on', on);
+	$('adv').setAttribute('aria-pressed', String(on));
+	localStorage.setItem('lt.cam.adv', on ? '1' : '0');
+};
+adv(localStorage.getItem('lt.cam.adv') === '1');
+$('adv').onclick = () => adv(!body.classList.contains('adv-on'));
 $('copy').onclick = async () => {
 	await navigator.clipboard.writeText(location.href).catch(() => {});
 	$('copy').textContent = 'Copied';
