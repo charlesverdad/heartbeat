@@ -14,10 +14,9 @@ const DEST_LABEL = { phones: 'Phones', projector: 'Projector (FreeShow)', livest
 const NATIVE = { vi: 'Tiếng Việt', fa: 'فارسی', 'zh-Hant': '繁體中文' };
 const STEPS = ['room', 'dest', 'lang', 'audio', 'today', 'done'];
 const DEFAULT_DEST = ['phones', 'projector'];
-const SECTION_OF = { phones: 'sec-phones', projector: 'sec-freeshow', livestream: 'sec-freeshow', zoom: 'sec-zoom' };
 
-/** api: { $, settings, save, isRunning }. Returns { apply, open }. */
-export function initSetup({ $, settings, save, isRunning }) {
+/** api: { $, settings, save, isRunning, forcedDest }. Returns { apply, open }. */
+export function initSetup({ $, settings, save, isRunning, forcedDest = null, onApply = null }) {
 	const root = $('setup');
 	const homes = new Map(); // moved element -> the placeholder left where it lived
 	let step = 0;
@@ -54,20 +53,17 @@ export function initSetup({ $, settings, save, isRunning }) {
 	}
 
 	// ---- applying a saved setup to the console
+	// The cards for places that were not chosen are hidden; the same switches in the console turn them back on.
 	function apply() {
 		const done = !!normalizeDest(settings.setup?.dest);
-		const d = normalizeDest(settings.setup?.dest) || DESTS;
+		const d = forcedDest?.() || normalizeDest(settings.setup?.dest) || DESTS;
 		const sec = sectionsFor(d);
 		$('sec-phones').hidden = !sec.phones;
 		$('sec-freeshow').hidden = !sec.freeshow;
 		$('sec-zoom').hidden = !sec.zoom;
 		const projector = d.includes('projector');
-		// Zoom alone still needs this section: its look options (lines, size, box) style the camera page too.
-		$('fs-title').textContent = projector ? 'FreeShow overlay' : d.includes('livestream') ? 'Livestream overlay' : 'Caption look';
-		$('fs-hint').hidden = $('fs-file-row').hidden = $('fs-howto').hidden = !projector;
-		$('ls-hint').hidden = !d.includes('livestream');
-		// The overlay link is for FreeShow or stream software; for Zoom alone the camera page link is the one to use.
-		$('overlay-row').hidden = !projector && !d.includes('livestream');
+		// Zoom alone still needs the preview: its look options (lines, size, box) style the camera page too.
+		$('fs-title').textContent = projector ? 'What the projector will show' : d.includes('livestream') ? 'What the livestream will show' : 'What your students see';
 		// A Zoom link left behind with its section hidden would keep sending captions that nobody can see or stop.
 		if (!sec.zoom && settings.zoomUrl) $('zoom-clear').click();
 		// Two-way likewise: Start would ask for a Zoom window, with the tick that turns it off out of sight.
@@ -75,26 +71,7 @@ export function initSetup({ $, settings, save, isRunning }) {
 			$('two-way').checked = false;
 			$('two-way').dispatchEvent(new Event('change'));
 		}
-		$('cam-look').textContent = $('fs-title').textContent;
 		$('setup-open').textContent = done ? 'Set up again' : 'Set up';
-		// What setup left out can be added back from the console, without going through setup again.
-		const missing = done ? DESTS.filter((k) => !d.includes(k)) : [];
-		$('sec-more').hidden = !missing.length;
-		$('more-dests').replaceChildren(
-			...missing.map((k) => {
-				const b = document.createElement('button');
-				b.type = 'button';
-				b.textContent = `+ ${DEST_LABEL[k]}`;
-				b.title = DEST_INFO[k][1];
-				b.onclick = () => {
-					settings.setup = { ...settings.setup, dest: normalizeDest([...d, k]) };
-					save();
-					apply();
-					$(SECTION_OF[k])?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-				};
-				return b;
-			}),
-		);
 	}
 
 	// ---- steps
@@ -129,7 +106,7 @@ export function initSetup({ $, settings, save, isRunning }) {
 		const boxes = [...document.querySelectorAll('input[name=target]')];
 		$('lang-choices').replaceChildren(
 			...boxes.map((cb) => {
-				const name = cb.parentElement.textContent.trim();
+				const name = cb.dataset.name || cb.value;
 				return card('group', name, NATIVE[cb.value] || '', cb.checked, () => {
 					const want = !cb.checked;
 					cb.click(); // the console's own handler enforces "1 to 2"
@@ -152,7 +129,7 @@ export function initSetup({ $, settings, save, isRunning }) {
 		rows.push(['Room', $('room').selectedOptions[0]?.textContent || ''], ['Captions go to', dest.map((d) => DEST_LABEL[d]).join(', ')]);
 		if (dest.includes('zoom')) rows.push(['Zoom link', settings.zoomUrl ? 'Pasted' : 'None yet (fine if you share the camera page)']);
 		rows.push(
-			['Languages', settings.targets.map((t) => document.querySelector(`input[name=target][value="${t}"]`)?.parentElement.textContent.trim() || t).join(', ')],
+			['Languages', settings.targets.map((t) => document.querySelector(`input[name=target][value="${t}"]`)?.dataset.name || t).join(', ')],
 			['Audio input', mic || 'Not chosen yet'],
 			['Passage', $('passage').value.trim() || 'None'],
 			['Context and names', `${$('notes').value.trim() ? 'Context given' : 'No context'}, ${names} name${names === 1 ? '' : 's'}`],
@@ -195,7 +172,7 @@ export function initSetup({ $, settings, save, isRunning }) {
 	}
 
 	// ---- open / close
-	const page = () => document.querySelectorAll('.topbar, .hero, .layout');
+	const page = () => document.querySelectorAll('.topbar, .page');
 	function open() {
 		if (isRunning() || !root.hidden) return;
 		dest = normalizeDest(settings.setup?.dest) || normalizeDest([...DEFAULT_DEST, ...(settings.zoomUrl ? ['zoom'] : [])]);
@@ -221,6 +198,7 @@ export function initSetup({ $, settings, save, isRunning }) {
 		save();
 		close();
 		apply();
+		onApply?.();
 	}
 
 	$('setup-open').onclick = open;

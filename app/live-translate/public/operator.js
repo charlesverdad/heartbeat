@@ -8,6 +8,7 @@ import { RTL } from '/viewer.mjs';
 import { duration, FinalQueue, splitLong, usd, worthCorrecting } from '/pipeline.mjs';
 import { initSetup } from '/setup-flow.js';
 import { normalizeDest } from '/setup.mjs';
+import { getMode, initConsoleUi, READY } from '/console-ui.js';
 
 const SDK = window.SpeechSDK;
 const $ = (id) => document.getElementById(id);
@@ -38,10 +39,15 @@ const DEFAULTS = {
 	twoWay: false, // Zoom both ways: this microphone plus the Zoom window, English <-> the first language, detected per sentence
 	notes: '', // tonight's context for the AI (the occasion, the speaker, the topic), sent with each correction
 	agc: true, // Chrome's automatic gain: a quiet desk feed otherwise reaches Azure as silence (Sydney, 2026-12-08)
-	overlay: { lines: '2', size: '54', pos: 'bottom', bg: '0', en: false },
+	overlay: { lines: '2', size: '54', pos: 'bottom', bg: '0', en: false, interim: true, hold: 12 },
 	setup: null, // { v, dest: [...] } once the guided setup has been finished (or skipped); null opens it
 };
-const stored = JSON.parse(localStorage.getItem('lt.settings') || '{}');
+// The Zoom-class lens (/operator#zoom) keeps its own settings, seeded from the Sunday ones, so teaching a class never
+// changes what Sunday opens with.
+const MODE = getMode();
+const KEY = MODE === 'zoom' ? 'lt.settings.zoom' : 'lt.settings';
+const stored = JSON.parse(localStorage.getItem(KEY) || (MODE === 'zoom' ? localStorage.getItem('lt.settings') : null) || '{}');
+if (MODE === 'zoom' && !localStorage.getItem(KEY)) Object.assign(stored, { room: 'online', setup: null, twoWay: false, targets: ['vi'], overlay: { ...(stored.overlay || {}), en: false } });
 delete stored.channel; // pre-rooms versions kept a random channel id
 // 2026-12-09: Semantic segmentation was the default; pause-based (300 ms) settles lines about twice as fast.
 if (!stored.segV2 && stored.strategy === 'Semantic') Object.assign(stored, { strategy: 'Time', silence: 300 });
@@ -49,7 +55,9 @@ stored.segV2 = true;
 // 2026-12-10: two-way first always mixed in the Zoom window (headphones); a setup saved then keeps doing so.
 if (stored.twoWay && !('twoWayMix' in stored)) stored.twoWayMix = true;
 const settings = { ...DEFAULTS, ...stored, overlay: { ...DEFAULTS.overlay, ...(stored.overlay || {}) } };
-const save = () => localStorage.setItem('lt.settings', JSON.stringify(settings));
+const save = () => localStorage.setItem(KEY, JSON.stringify(settings));
+let ui = null; // the console's chrome (console-ui.js), set at boot
+let setupFlow = null; // the guided setup (setup-flow.js)
 
 let config = { phrases: [], rooms: [], customSpeechEndpointId: '', user: '' };
 
@@ -108,6 +116,7 @@ const pendingFinals = [];
 function setConn(text, cls) {
 	$('conn').textContent = text;
 	$('conn').className = `pill ${cls || ''}`;
+	ui?.onNet(text);
 }
 
 function connectPublisher() {
@@ -271,10 +280,11 @@ function showPaused() {
 	$('force').hidden = !(running && paused);
 	sendStatus();
 	if (running && paused) {
-		$('headline').textContent = `${roomName(settings.room)}: paused`;
-		setState('Nobody is watching (no phone or FreeShow overlay is open), so translation is paused and costs nothing. It starts again by itself when one opens.');
+		$('headline').textContent = 'Waiting for someone to read';
+		ui?.setLive(true, { paused: true });
 	} else if (running) {
-		$('headline').textContent = `Captioning ${roomName(settings.room)}`;
+		$('headline').textContent = 'Captions are live';
+		ui?.setLive(true, { places: ui.places() });
 	}
 }
 
@@ -303,8 +313,7 @@ function publish(msg) {
 
 function sendStatus() {
 	publish({ t: 'status', live: running, hidden });
-	$('livepill').textContent = !running ? 'Not live' : paused ? 'Paused: nobody watching' : hidden ? 'Hidden from screens' : 'Live';
-	$('livepill').className = `pill ${running && !hidden && !paused ? 'live' : running ? 'warn' : ''}`;
+	ui?.setPill(!running ? 'Not live' : paused ? 'Paused: nobody reading' : hidden ? 'Hidden from screens' : 'Live', running && !hidden && !paused ? 'live' : running ? 'warn' : '');
 }
 
 // ---------------------------------------------------------------- links, overlay builder, QR
@@ -314,6 +323,8 @@ function overlayUrl({ demo = false, preview = false } = {}) {
 	if (o.pos !== 'bottom') q.set('pos', o.pos);
 	if (o.bg === '1') q.set('bg', '1');
 	if (o.en) q.set('en', '1');
+	if (o.interim === false) q.set('interim', '0');
+	if (Number.isFinite(+o.hold) && +o.hold !== 12) q.set('hold', String(Math.max(0, Math.min(120, Math.round(+o.hold)))));
 	if (demo) q.set('demo', '1');
 	if (preview) q.set('preview', '1');
 	return `${location.origin}/o/${settings.room}?${q}`;
@@ -321,8 +332,6 @@ function overlayUrl({ demo = false, preview = false } = {}) {
 
 function showTwoWay() {
 	const ok = !!SPOKEN[settings.targets[0]];
-	// Zoom's own captions and two-way stay in view while in use, even with Advanced off.
-	$('zoom-adv').classList.toggle('adv', !settings.twoWay && !settings.zoomUrl);
 	$('two-way-mix').parentElement.hidden = !settings.twoWay;
 	$('two-way-pair').textContent = pairText();
 	$('two-way-note').textContent = !settings.twoWay
@@ -375,8 +384,8 @@ function fitPreview() {
 function renderSettings() {
 	$('source').value = settings.source;
 	$('strategy').value = settings.strategy;
-	$('silence').value = settings.silence;
-	$('maxms').value = settings.maxms;
+	$('silence').value = settings.silence / 1000; // shown in seconds, kept in ms
+	$('maxms').value = settings.maxms / 1000;
 	$('stable').checked = settings.stable;
 	$('always').checked = settings.always;
 	$('correct').checked = settings.correct;
@@ -399,6 +408,8 @@ $('zoom-url').onblur = (e) => (e.target.style.webkitTextSecurity = 'disc');
 	$('o-pos').value = o.pos;
 	$('o-bg').value = o.bg;
 	$('o-en').checked = o.en;
+	$('o-interim').checked = o.interim !== false;
+	$('o-hold').value = o.hold;
 }
 
 function clamp(v, lo, hi, def) {
@@ -409,8 +420,8 @@ function bindSettings() {
 	const on = (id, fn) => ($(id).onchange = (e) => (fn(e.target), save()));
 	on('source', (t) => (settings.source = t.value));
 	on('strategy', (t) => (settings.strategy = t.value));
-	on('silence', (t) => (settings.silence = clamp(+t.value, 100, 5000, 500)));
-	on('maxms', (t) => (settings.maxms = clamp(+t.value, 20000, 70000, 20000)));
+	on('silence', (t) => ((settings.silence = clamp(Math.round(+t.value * 1000), 100, 5000, 500)), (t.value = settings.silence / 1000)));
+	on('maxms', (t) => ((settings.maxms = clamp(Math.round(+t.value * 1000), 20000, 70000, 20000)), (t.value = settings.maxms / 1000)));
 	on('stable', (t) => (settings.stable = t.checked));
 	on('always', (t) => {
 		settings.always = t.checked;
@@ -418,7 +429,7 @@ function bindSettings() {
 	});
 	on('correct', (t) => (settings.correct = t.checked));
 	on('maxhours', (t) => (settings.maxhours = clamp(+t.value, 0.5, 4, 3)));
-	on('idlemin', (t) => (settings.idlemin = clamp(+t.value, 5, 60, 20)));
+	on('idlemin', (t) => ((settings.idlemin = clamp(+t.value, 5, 60, 20)), ui?.refresh()));
 	$('extra').oninput = (e) => ((settings.extra = e.target.value.slice(0, 3000)), save());
 	$('passage').oninput = (e) => ((settings.passage = e.target.value.slice(0, 120)), save());
 	$('notes').oninput = (e) => ((settings.notes = e.target.value.slice(0, 500)), save());
@@ -438,15 +449,6 @@ function bindSettings() {
 		if (!running) openInput();
 	};
 	showTwoWay();
-	// Advanced: everything past the everyday controls, shown with the Advanced button (remembered on this computer).
-	const adv = (on) => {
-		document.body.classList.toggle('adv-on', on);
-		$('adv-toggle').setAttribute('aria-pressed', String(on));
-		$('adv-toggle').textContent = on ? 'Hide advanced' : 'Advanced';
-		localStorage.setItem('lt.adv', on ? '1' : '0');
-	};
-	adv(localStorage.getItem('lt.adv') === '1');
-	$('adv-toggle').onclick = () => adv(!document.body.classList.contains('adv-on'));
 	$('zoom-url').onchange = (e) => {
 		settings.zoomUrl = e.target.value.trim();
 		e.target.value = settings.zoomUrl;
@@ -474,9 +476,11 @@ function bindSettings() {
 		if (!running) openInput(); // the level bar shows the difference straight away
 	});
 	for (const [id, key] of [['o-lines', 'lines'], ['o-size', 'size'], ['o-pos', 'pos'], ['o-bg', 'bg']]) {
-		$(id).onchange = (e) => ((settings.overlay[key] = e.target.value), save(), renderLinks());
+		$(id).onchange = (e) => ((settings.overlay[key] = e.target.value), save(), renderLinks(), ui?.refresh());
 	}
-	$('o-en').onchange = (e) => ((settings.overlay.en = e.target.checked), save(), renderLinks());
+	$('o-en').onchange = (e) => ((settings.overlay.en = e.target.checked), save(), renderLinks(), ui?.refresh());
+	$('o-interim').onchange = (e) => ((settings.overlay.interim = e.target.checked), save(), renderLinks());
+	$('o-hold').onchange = (e) => ((settings.overlay.hold = clamp(Math.round(+e.target.value), 0, 120, 12)), (e.target.value = settings.overlay.hold), save(), renderLinks());
 	$('room').onchange = (e) => !running && switchRoom(e.target.value);
 	$('mic').onchange = async (e) => {
 		if (running) return;
@@ -504,6 +508,7 @@ function bindSettings() {
 			renderLinks();
 			sendOffer();
 			onLangs();
+			ui?.refresh();
 		};
 	}
 	for (const b of document.querySelectorAll('[data-copy]')) {
@@ -681,8 +686,10 @@ function startMeter(stream) {
 		let sum = 0;
 		for (const v of buf) sum += v * v;
 		const db = 20 * Math.log10(Math.sqrt(sum / buf.length) + 1e-9);
-		$('level').style.width = `${Math.max(0, Math.min(100, ((db + 60) / 60) * 100))}%`;
-		$('level').className = db > -3 ? 'clip' : db < -50 ? 'quiet' : '';
+		const pct = `${Math.max(0, Math.min(100, ((db + 60) / 60) * 100))}%`;
+		$('level').style.width = $('level2').style.width = pct;
+		$('level').className = $('level2').className = db > -3 ? 'clip' : db < -50 ? 'quiet' : '';
+		ui?.onLevel(db);
 		requestAnimationFrame(tick);
 	};
 	tick();
@@ -699,7 +706,7 @@ function cleanupAudio() {
 	mixCtx = null;
 	audioCtx?.close();
 	audioCtx = null;
-	$('level').style.width = '0';
+	$('level').style.width = $('level2').style.width = '0';
 }
 
 // ---------------------------------------------------------------- Azure Speech
@@ -785,9 +792,8 @@ async function openRecognizer() {
 	rec.sessionStarted = () => {
 		streamStartMs = performance.now();
 		privateBefore = 0; // offsets restart with each recognizer (while hidden, everything is private anyway)
-		setState(both
-			? `Listening both ways: ${pairText()}, detected sentence by sentence${settings.correct ? ' (AI correction on English sentences)' : ''}.`
-			: `Listening: ${settings.source} → ${targets().map((t) => LANG_NAMES[t]).join(', ')}${settings.correct ? ', with AI correction' : ''}.`);
+		ui?.setLive(true, { places: ui.places() }); // the plain sentence; Advanced holds the details
+		if (both) setState(`Listening both ways: ${pairText()}, detected sentence by sentence. You can leave this running.`);
 	};
 	rec.recognizing = (_s, e) => {
 		if (!running || mine !== recSession) return;
@@ -1034,6 +1040,7 @@ function publishFinal(item) {
 	if (lags.length > 100) lags.shift();
 	segCount += 1;
 	$('lag50').textContent = `${(percentile(lags, 50) / 1000).toFixed(1)} s`;
+	ui?.onLag(percentile(lags, 50) / 1000);
 	$('segs').textContent = segCount;
 	published.push(out.en);
 	if (published.length > 5) published.shift();
@@ -1208,7 +1215,7 @@ async function start() {
 		$('start').textContent = 'Stop captions';
 		$('start').classList.replace('primary', 'stop');
 		$('hide').disabled = false;
-		$('headline').textContent = `Captioning ${roomName(settings.room)}`;
+		$('headline').textContent = 'Captions are live';
 		guardTimer = setInterval(checkGuards, 30000);
 		reportTimer = setInterval(() => report(), REPORT_EVERY_MS);
 		sendStatus();
@@ -1253,7 +1260,8 @@ async function stop(message, reason) {
 	$('hide').textContent = 'Hide from screens';
 	$('hide').classList.remove('hiding');
 	$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = $('two-way-mix').disabled = false;
-	$('headline').textContent = 'Ready when you are';
+	$('headline').textContent = READY[MODE].headline;
+	ui?.setLive(false);
 	setState(message);
 	showNow();
 	sendStatus();
@@ -1301,9 +1309,9 @@ async function loadUsage() {
 		const res = await fetch('/api/usage');
 		if (!res.ok) return;
 		const { today, sessions } = await res.json();
-		$('today').textContent = `Today: ${today.speechMinutes} of ${today.speechCapMinutes} min of translation, ${today.llmCalls} of ${today.llmCapCalls} AI corrections. Costs are Azure list prices in USD.`;
+		$('today').textContent = `Today: ${duration(today.speechMinutes * 60)} of the ${duration(today.speechCapMinutes * 60)} daily limit, and ${today.llmCalls} of ${today.llmCapCalls} AI corrections. Costs are Azure list prices in USD.`;
 		const t = $('sessions');
-		t.innerHTML = '<thead><tr><th>When</th><th>Room</th><th>Length</th><th>AI</th><th>Cost</th></tr></thead>';
+		t.innerHTML = '<thead><tr><th scope="col">When</th><th scope="col">Room</th><th scope="col">Listening</th><th scope="col">AI fixes</th><th scope="col">Cost</th></tr></thead>';
 		const tb = document.createElement('tbody');
 		for (const s of sessions.slice(0, 12)) {
 			const tr = document.createElement('tr');
@@ -1341,14 +1349,25 @@ async function loadUsage() {
 	if (!rooms.includes(settings.room)) settings.room = rooms[0];
 	$('room').value = settings.room;
 	save();
+	ui = initConsoleUi({
+		$,
+		settings,
+		save,
+		storageKey: KEY,
+		state: () => ({ running, paused }),
+		elapsedMs: () => (running ? performance.now() - runStartedAt - pausedMs - (paused ? performance.now() - pausedAt : 0) : 0),
+		getSetup: () => setupFlow,
+		loadUsage: () => loadUsage(),
+	});
 	renderLinks();
 	fitPreview();
 	new ResizeObserver(fitPreview).observe($('preview'));
 	connectPublisher();
 	loadUsage();
 	// The guided setup: no saved setup opens it; otherwise the console shows only the chosen destinations.
-	const setup = initSetup({ $, settings, save, isRunning: () => running });
-	if (!normalizeDest(settings.setup?.dest)) setup.open();
+	setupFlow = initSetup({ $, settings, save, isRunning: () => running, forcedDest: () => (MODE === 'zoom' ? ['zoom'] : null), onApply: () => ui.refresh() });
+	if (MODE === 'sunday' && !normalizeDest(settings.setup?.dest)) setupFlow.open();
+	ui.refresh();
 	await listMics();
 	// Chrome may start an AudioContext suspended until the first click; the meter must not look dead.
 	document.addEventListener('pointerdown', () => audioCtx?.state === 'suspended' && audioCtx.resume());
