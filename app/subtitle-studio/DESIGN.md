@@ -1,245 +1,323 @@
-# Subtitle Studio: design
+# Recorded video subtitles ("Subtitle Studio"): design
 
-A web service that turns a sermon video (a YouTube link, a Google Drive file or an
-upload) into reviewed subtitles in up to two languages. It delivers them as a
-burned video in Google Drive, as a YouTube watch page with our own caption
-layout, or as caption tracks on the YouTube video itself. It is the
-`/sermon-farsi-subtitles` skill turned into a service: the same Python pipeline,
-briefs and glossaries, with the steps a person did in the terminal moved to web
-pages.
+The `/sermon-farsi-subtitles` skill as a service. A team member picks a streamed
+service, checks the English, and chooses up to two languages and a style. They
+get back a burned video in Google Drive and, optionally, caption tracks on the
+YouTube video, usually within one to two hours. It uses the same Python
+pipeline, briefs and glossaries as the skill.
 
-Status: draft v1, Opus 5.5, 2026-12-11. Reviews: GLM-5.4 and gpt-6-astra (Codex);
-their findings are folded in under "Review changes" at the end.
+- **Version:** v2 (2026-12-11), by Opus 5.5, revised after adversarial reviews
+  by **gpt-6-astra (Codex)** and **GLM-5.4**. "Review changes" at the end lists
+  what changed and why.
+- **UI:** follows the "Live translation redesign" canvas, boards *Recorded
+  video 1–3*. Board 4, "Check and send", is not drawn yet; this doc specifies its
+  behaviour.
 
-## Goals and limits
+## Goals
 
 | Need | How it is met |
 |---|---|
-| Good translation | The skill's briefs, glossaries and Bible-version rules, sent to a strong LLM one sentence-batch at a time with context across the batch seam. The model is chosen by an eval against past human-reviewed sermons (step 0). |
-| Fixing mis-heard English | An editor page: the audio plays beside the English; suspect words are highlighted; find-and-replace across the sermon; edits re-translate only the touched sentences. |
-| Ready in 1–2 hours | 2-hour video: fetch 5 min, ASR 4 min, translation ~5 min (batches in parallel), human check (the only open-ended step), burn 15–25 min with hardware encoding, Drive upload 5 min. |
-| Drive or YouTube output | Drive: burned MP4. YouTube: a watch page (YouTube player + our overlay) needing no download or re-upload, plus optional real caption tracks. |
-| Up to two languages | The cue model is already bilingual (`build_bilingual.py`). One language is the same path with one line. |
-| Style customisation | A style form with live preview over real frames from the video, plus a 20-second rendered preview clip before the full burn. Presets: "House split" (FA top / ZH bottom), "Stacked", "Single". |
+| Good translation | The skill's briefs, glossaries and Bible-version rules, sent batch by batch to a strong LLM, with context carried across batch seams. The default model is picked by an eval against past sermons that a person reviewed. |
+| Fixing mis-heard English | Screen 2. Audio plays beside each line, suspect words are marked, and the ASR resolver has already proposed fixes. "Change it everywhere" applies a fix across the sermon. Lines the song filter dropped can be brought back. Fixed names go into the church word list. |
+| Ready in 1–2 h | Machine time is ~35 min in the best case and ~75 min in the worst (table below). Within a 2-hour target that leaves 45–85 min for a person to check. |
+| Drive or YouTube | A burned MP4 in the HBC Media › Translated Sermons drive. Optionally, one caption track per language on the YouTube video, uploaded as **drafts** and published only on request. |
+| Up to two languages | v1 offers Farsi, Traditional Chinese, or both. More languages need a brief and a language-agnostic cue builder (build step 1b). |
+| Style customisation | Screen 3: per-language size, position, outline or box, and colour, plus presets ("House style" split, "Both at the bottom", "Your own"). A live preview over a real frame, a rendered 20-second test clip, and restyling without re-translating. |
 
-**Not in v1:** accounts for other churches, billing, and languages that have no
-brief yet. The data model has an `org` column so these can come later.
+## Where the video comes from
 
-## The download problem, and the answer
+YouTube decides by IP address first. From datacenter IPs (Cloudflare, AWS, Fly)
+yt-dlp gets "Sign in to confirm you're not a bot". Cookies don't reliably help,
+and PO tokens are now bound to each video, so a cloud download needs a
+residential proxy plus a cookie farm. Both are fragile and against YouTube's
+terms. A Worker also can't run ffmpeg, Whisper or a 30-minute burn.
 
-YouTube checks the IP address before anything else. From datacenter IPs (Cloudflare,
-AWS, Fly, and others) yt-dlp gets "Sign in to confirm you're not a bot". Cookies
-alone often fail there, and PO tokens are now per video. The usual workarounds are
-a residential proxy or a farm of signed-in cookies. Both are fragile, cost money,
-and break YouTube's terms. Workers also cannot run ffmpeg, Whisper or a 30-minute
-burn.
+**The answer: don't download from YouTube on the main path.**
 
-**Answer: split the control plane from the media plane.**
+1. **Primary: the stream recording on Drive.** The streaming computer's recording
+   (the master, sharper than YouTube's copy) lands in a Drive folder. Screen 1
+   shows the newest one first. Nothing comes from YouTube.
+   ☐ To confirm with the media team: that the recording is uploaded, and to which
+   folder. Until it is, someone drags it in, or uses option 2.
+2. **Upload a file.** For example the MP4 from YouTube Studio's own download
+   button, which works for any video on our channel. It goes straight from the
+   browser to R2 in multipart pieces.
+3. **A YouTube link, best effort.** The runner fetches it from the church
+   network with yt-dlp, as the skill does today. It can still break, through a
+   client change, a bot check or a stale yt-dlp. A daily canary reports
+   "YouTube is refusing this runner" before Sunday, not during it.
 
-- **Control plane, Cloudflare (always on, short requests):** the web UI, jobs (D1),
-  small files (R2), the editor, sign-in (Cloudflare Access), OAuth to
-  Google/YouTube, and delivery calls.
-- **Media plane, one or more "runners":** a small Python daemon on a Mac with a
-  home or office internet line (the user's Mac now, a church Mac mini later).
-  It polls the Worker over HTTPS and needs no inbound port. It runs yt-dlp,
-  mlx-whisper, the pipeline scripts, ffmpeg with VideoToolbox, and the Drive
-  upload. A residential IP makes YouTube work as it does today. Apple silicon
-  makes ASR about 40× realtime and the burn several times realtime.
-- **Inputs that don't need YouTube** (Drive file, direct upload) work the same way.
-  The runner fetches the Drive file through a short-lived URL the Worker signs.
-  A browser upload goes to R2 in multipart pieces, and the runner pulls it from
-  there. This keeps a later **cloud runner** possible: the same image on
-  Cloudflare Containers (custom instance, ≤20 GB disk) handling non-YouTube jobs,
-  with cloud ASR. It is not built in v1.
+All three are handled by a **runner**: a Python daemon on an always-on Mac (the
+church Mac mini, or the user's Mac until then). It polls the Worker over HTTPS
+and needs no inbound port. It runs the pipeline with mlx-whisper and ffmpeg, and
+does the Google delivery with the tools that already work: **rclone** for Drive
+and **`yt_captions.py`** for YouTube, already authorised and tested. The Worker
+holds **no Google tokens**.
 
-When no runner is online, the UI says so: jobs queue and show "waiting for a
-runner".
+This is the user's model (2026-12-11): **local compute does the heavy work, and
+the website is only the UI.** The local machine downloads, transcribes, burns
+and delivers; the website shows progress and takes the human decisions. Burning
+in the browser with ffmpeg.wasm was considered and rejected: a 40-minute 1080p
+burn runs single-threaded in a tab, takes hours, and stops if the tab closes.
+
+**Later:** the same runner image could run in Cloudflare Containers (custom
+instance, 20 GB disk) for Drive and upload jobs, with cloud ASR. Nothing in the
+protocol assumes a Mac.
 
 Rejected:
-- Residential proxy plus cookies in a container: a moving target, it breaks
-  YouTube's terms, and an outage would land on a Sunday.
-- Browser-side download: YouTube media has no CORS.
-- Owner download through the YouTube API: the API has no download.
+- Proxy plus cookies in the cloud: breaks the terms and is a moving target.
+- Browser download: YouTube media has no CORS headers.
+- The YouTube API: it has no download.
 
 ## Architecture
 
 ```
-browser ──Access──► Worker (subtitle-studio)
-                     ├─ D1: jobs, stages, edits, styles, runners
-                     ├─ R2: audio.m4a (editor playback), frames/, words.json,
-                     │      sentences.json, batches/, cues.json, previews/
-                     ├─ OAuth: Google Drive + YouTube (tokens in D1, encrypted with a Worker secret)
-                     └─ /watch/<job>: public watch page (YouTube iframe + overlay)
-runner (Mac, launchd) ──HTTPS poll, bearer token──► Worker /api/runner/*
-   yt-dlp → ffmpeg → asr.py → sentences/filter → [suspects] → translate → build_bilingual
-   → qa_bilingual (text) → bilingual_ass.py burn → Drive resumable PUT
+team browser ──Access──► live-translate.heartbeatchurch.com.au
+                          ├─ /…          live-translate Worker (unchanged)
+                          └─ /video/*    video Worker  (route on the same host, deployed separately)
+                                ├─ D1: jobs, sentences, edits, revisions, deliveries, runners, word list
+                                ├─ R2: audio-32k.m4a, frames/, asr.json, sentences.json,
+                                │      translations/, cues/, qa/, previews/
+                                └─ /video/api/runner/*  (runner token, not Access)
+runner (Mac, launchd, own venv, no nix-shell) ──poll──► /video/api/runner
+   fetch → probe → ASR → sentences → song filter → suspects + resolver
+   → [human: English] → translate → build cues → QA (text + contact sheets + sync)
+   → [human: check and send] → burn → rclone to Drive → yt_captions drafts
 ```
 
-**Who does what.** Python code stays Python. The runner imports
-`youtube/zh_subs/*` as a library, so the skill and the service share one pipeline
-and one test suite. The Worker never runs pipeline logic. It stores state, serves
-pages, and makes delivery calls that need OAuth (YouTube `captions.insert`, Drive
-folder lookup, creating a Drive resumable-upload session whose URL is handed to the
-runner). The runner therefore never holds a Google token.
+- **Same site, separate Worker.** The redesign puts *Recorded video* on the same
+  home page as Sunday and Zoom, so it shares the host and its Access app. As its
+  own Worker it deploys without touching live captions. That matters because
+  live deploys are paused on service days.
+- **The pipeline stays Python.** The runner imports `youtube/zh_subs/*`, so the
+  skill and the service run the same code under the same tests. The Worker holds
+  state and serves pages; it never runs pipeline logic.
+- **The church word list.** It is a D1 table, seeded from `asr_vocab.txt` and the
+  glossaries. Screen 2 adds to it, and a "Remember" choice is stored with each
+  correction. The ASR prompt and the resolver read it. Live captions take it at
+  their next build (`vocab-extra.txt`), through an export the runner commits
+  as a PR, never to main directly.
 
-**Translation runs on the runner** through a provider interface:
-- `claude`: an Anthropic key from the runner's keychain.
-- `azure`: the Azure OpenAI deployment already in `terraform/live-translate`; a
-  stronger model can be added with tofu.
+## The job, screen by screen
 
-The eval picks the default. The briefs say "no translation API" because the skill
-uses the session's own model. A service has no session, so it uses the same model
-family through the API, given the briefs word for word.
+| State | Who | What happens |
+|---|---|---|
+| `fetching` | runner | Fetches the source, then **verifies it**: duration from ffprobe against what Drive or YouTube reports, and a loudness check so a silent stream fails here. Uploads `audio-32k.m4a` and 12 frames. |
+| `transcribing` | runner | `asr.py` over the **whole recording**, so the sermon's ends can be picked afterwards, with the word list as its prompt. Then `sentences.py` and `filter_song.py`. A first guess at the sermon span: the longest stretch of speech after the first song block. |
+| `resolving` | runner | `asr_suspects.py` (re-hears unsure windows), then the **resolver** from `ASR_RESOLVER_BRIEF.md` through the LLM provider. Suggestions are stored per line, never applied silently. |
+| `english` | person | Screens 1–2: confirm the sermon start and end (play each end), then check lines, "Needs a look" first. One click accepts a suggestion; "change it everywhere" fixes all matches; song-dropped lines can be restored. **Every edit autosaves to D1.** "Next" locks the English revision. |
+| `style` | person | Screen 3: languages and style. "Translate" starts translation. The style can change later without re-translating. |
+| `translating` | runner | Batches of about 200 sentences, two per language in parallel, with context at each seam. `check_batches.py` runs after each batch; missing ids are retried. |
+| `building` | runner | `build_bilingual.py` (s2tw for zh-Hant), then `qa_bilingual.py`: text checks, **contact sheets**, and a Whisper **sync** spot-check. Failures block. |
+| `check` | person | Screen 4: the contact sheets to **look at** (the skill's rule: code can't see a collision with burned English, a camera inset or a tofu box), QA warnings with jump links, a 20-second test clip, and a per-language line editor. Edit a translation: kept word for word. Edit the English: that line is re-translated in both languages. × removes it. "Send" fixes the revision being delivered. |
+| `rendering` | runner | `bilingual_ass.py --style job-style.json` on the start–end cut, with x264 (the skill's settings) by default. VideoToolbox only once the A/B in build step 1 shows equal quality at a set bitrate. |
+| `delivering` | runner | rclone copy to Drive, then `rclone check --checksum`. Caption tracks go up through `yt_captions.py` as drafts, updated in place if a track exists. |
+| `done` | | Drive link and track ids shown. "Publish tracks" is a separate explicit action. |
 
-## Job lifecycle
+Any machine state can fail. **Retry** resumes from that stage. Human states wait
+without a deadline. The job page shows "waiting for you since 1:05" and an
+optional email reminder (Resend) after 30 min.
 
-```
-queued → fetching → transcribing → needs_review (English) → translating
-      → needs_review (translation, optional) → building → previewing (optional)
-      → rendering → delivering → done        (any → failed, with retry from that stage)
-```
+### Time budget, 2-hour service, 40-minute sermon
 
-1. **New job** (form): source (YouTube URL / Drive link / upload), title, date,
-   languages (1–2 of fa, zh-Hant, zh-Hans, vi, ko), sermon start/end, outputs
-   (Drive MP4, watch page, YouTube tracks), style preset, and "skip English review
-   after N minutes" (default: off, so it waits). Start and end are filled in after
-   ASR: the page shows the transcript and the user clicks the first and last lines.
-   The skill's rule applies: start when the pastor takes the stage after the
-   reading, end after the closing prayer.
-2. **fetching**: the runner downloads audio first (small, fast), uploads
-   `audio.m4a` (32k mono for the editor) and 12 frames to R2, then fetches the
-   1080p video in the background for the burn.
-3. **transcribing**: `asr.py` with the custom vocabulary (`asr_vocab.txt` plus
-   per-job extra words), then `sentences.py` and `filter_song.py`.
-   `asr_suspects.py` marks likely mis-hearings (names, glossary near-misses,
-   low-confidence words).
-4. **English review (editor)**: the English column is editable, audio plays from
-   R2, suspects are underlined. There is find-and-replace with a preview count,
-   for example "Wongi → Wonki" in all 14 places, and one click makes a replacement
-   a permanent vocabulary entry. Sentences can be deleted (×). Translation
-   **starts speculatively as soon as ASR ends**. Pressing "English is good" only
-   re-translates the sentences edited since then, which is the existing
-   `apply_edits.py` precedence. This keeps a human check from costing the whole
-   translation time.
-5. **translating**: batches of about 200 sentences, two or three in parallel per
-   language, context carried across the seam, `check_batches.py` after each,
-   retries on missing ids.
-6. **Translation review (optional)**: the same editor, adding the target columns.
-   A Chinese edit is kept word for word. An English edit re-queues the line. ×
-   drops the line. This is the existing editor model, ported to the web page.
-7. **building**: `build_bilingual.py`, then `to_traditional.py` (s2tw) for
-   zh-Hant, then `qa_bilingual.py` text checks. Failures block. Warnings are shown
-   with a jump link.
-8. **previewing**: style preview, below.
-9. **rendering**: `bilingual_ass.py` with `h264_videotoolbox` (a new `--encoder`
-   flag; libx264 stays the default for the skill), cut to start and end.
-10. **delivering**: a Drive resumable upload into the chosen folder (default
-    HBC Media › Translated Sermons), named `Heartbeat-<date>-sermon-<langs>-1080p.mp4`.
-    An existing name gets `-v2`, never an overwrite (house rule). YouTube caption
-    tracks are created as **drafts** (`isDraft=true`) unless the user ticks
-    "publish". The watch page goes live when the cues are built.
+| Step | Best | Worst | Note |
+|---|---|---|---|
+| Fetch | 2 min (Drive) | 15 min (YouTube) | 11 min measured for YouTube audio |
+| ASR, whole recording | 4 min | 20 min | 5–10× realtime with heavy singing |
+| Suspects + resolver | 5 min | 10 min | about 6 min of re-hearing per hour of sermon |
+| Translate, 2 languages | 5 min | 15 min | retries, throttling |
+| Build + QA | 2 min | 5 min | |
+| Burn 40 min at 1080p | 10 min | 25 min | to measure on the runner (build step 1) |
+| Drive upload, ~1.2 GB | 3 min | 15 min | depends on the church upstream |
+| **Machine total** | **~31 min** | **~105 min** | |
 
-Every stage writes its output to R2 before reporting done, so a crashed or
-restarted runner resumes at the last finished stage. A runner claims a job with a
-lease that it renews every 30 s. A lease that is not renewed lets another runner
-take the job.
+The worst case misses one hour and only just makes two. Build step 1 replaces
+these numbers with measurements from the real Mac and network. "Uploaded" and
+"plays in Drive" are reported separately, because Drive takes a few minutes to
+process a large video.
 
-## Output: YouTube
+## Data that must not be lost
 
-**Watch page** (`/watch/<id>`, public, no sign-in):
-- It shows the YouTube IFrame player with our caption overlay drawn over it,
-  synced through `getCurrentTime()` on requestAnimationFrame.
-- It uses the same style options as the burn, rendered by CSS. Fonts are
-  Vazirmatn and Noto Sans TC from R2, so it looks the same on phones.
-- Two languages show at once, which YouTube's own player cannot do.
-- Nothing is downloaded or re-encoded, so it is ready minutes after translation.
-- The viewer can switch either language off.
-- It needs no YouTube permission at all.
-- Fullscreen uses a fullscreen container, not the iframe's own button, so the
-  overlay stays.
+- **Revisions:**
+  - English edits and translation edits are D1 rows: `(job, sentence_id,
+    field, text, base_hash, rev, author, at)`.
+  - `sentence_id` is stable, assigned when transcribing and never renumbered.
+  - `base_hash` is the hash of the text the person was editing. An edit whose
+    base no longer matches is refused with a conflict, never applied to another
+    line.
+  - The server assigns `rev`; browser clocks are never used.
+  - Translation results carry the English revision they came from. A stale
+    result is discarded.
+  - A delivery records the exact revision it rendered.
+- **Retention:**
+  - The source video and the rendered MP4 never go to R2. They stay on the
+    runner until delivery is checked, then are deleted (a disk sweep keeps under
+    30 GB free).
+  - Transcripts, edits, translations, cues and styles are **kept** in R2 and D1,
+    with no lifecycle rule, so a reviewed sermon can be re-burned years later
+    without re-translating.
+  - Only `audio-32k.m4a`, `frames/` and `previews/` expire, after 90 days.
+- **Delivery receipts:**
+  - Before an external call, the runner writes a `delivery` row
+    (`intent → done`).
+  - Drive: the target name is decided from the revision (`…-fa-zhHant-1080p.mp4`,
+    or `-r<rev>` when one is already there), and a retry checks the name and size
+    before copying again.
+  - YouTube: `yt_captions.py` already lists and updates in place, never inserting
+    a duplicate.
+  - Quota (about 20 inserts a day) is checked before sending.
 
-**Caption tracks** (optional, needs the channel's OAuth):
-- One track per language, using the `captions.insert` logic from `yt_captions.py`
-  ported to the Worker.
-- The YouTube player shows one track at a time and ignores our style, so this is
-  for discoverability, not for the house look.
-- A combined two-language track in `srv3`, with positions, is a later experiment.
-  The API documents only a generic upload, so it needs testing first.
+## Runner protocol
 
-## Style customisation
-
-A style is JSON stored per job and saveable as a named preset:
-- per language: font, size (px at 1080p), colour, outline width and colour,
-  shadow, box (on/off, opacity), and position (top / bottom / above-other), with a
-  margin.
-- layout: `split` or `stacked`.
-- max line width: % of frame width.
-
-The same JSON drives `bilingual_ass.py`, which grows `--style style.json` mapped
-to the ASS styles, and the CSS overlay.
-
-The **preview** draws the CSS overlay on the 12 frames in the browser, instantly,
-using the widest and fastest cues from QA. **"Render test clip"** asks the runner
-for a 20-second burn of the widest cue for the exact libass result, because CSS and
-libass size fonts differently. The README documents this gap.
+- **Claim:** `UPDATE jobs SET runner=?, epoch=epoch+1, lease_until=now+90s
+  WHERE id=? AND (lease_until < now OR runner=?) RETURNING epoch`. It is atomic,
+  and the runner keeps the returned epoch.
+- **Writes carry the epoch:** every stage report and artifact write includes it,
+  and the Worker rejects a write with an old epoch. A runner that loses its lease
+  (on renew it gets 409) kills its stage process.
+- **One heavy stage at a time per runner** (ASR, resolver re-hearing, burn).
+  Translation, which is network-bound, may overlap with them.
+- **Versions:** each runner reports its git commit and pipeline version. The
+  Worker refuses jobs to runners older than the job's minimum.
+- **Credentials:** one token per runner, stored as a hash in D1, revocable, and
+  allowed to touch only jobs it has claimed. The token is in the runner's
+  keychain and read by the daemon, never in argv or `.env`.
+- **Health:**
+  - a heartbeat every 30 s, which drives "Runner online" on the home page;
+  - a preflight at start (ffmpeg, fonts, yt-dlp version, disk, keychain items);
+  - the daily canary (fetch 10 s of a known public video).
+- **Environment:** a dedicated venv with yt-dlp pinned, upgraded in a staged
+  step that runs the canary first. There is no `nix-shell` on the daemon path,
+  because it can hang. A launchd plist with KeepAlive.
 
 ## Security and privacy
 
-- **Pages:** Access covers everything except `/watch/*` and the runner API.
-- **Runner API:** a bearer token, kept in the runner's keychain and as a Worker
-  secret.
-- **OAuth tokens:** in D1, AES-GCM with a key from a Worker secret.
-- **Secrets on the runner:** in the keychain only (house rule), read by the daemon.
-  Never in argv or .env.
-- **Watch pages:** they publish the sermon's subtitles, which are public anyway
-  because the sermon is public. Each id is unguessable (128-bit).
-- **Congregants' words:** transcripts are of public sermons. R2 objects older than
-  90 days are deleted by a lifecycle rule. Nothing is committed to the repo.
+- **Pages:** everything under `/video` is behind Access. The JWT check is
+  live-translate's fail-closed `access.mjs` (copied, not imported across Workers).
+  Mutations check `Origin`.
+- **Nothing is public by default:**
+  - Drive output goes to the church's shared drive.
+  - YouTube tracks are drafts.
+  - There is no public watch page in v1: YouTube's player terms forbid drawing
+    over the embedded player, and anything else is an outside page.
+  - A later "captions under the player" page would be opt-in per job.
+- **Input validation:**
+  - YouTube ids against `^[A-Za-z0-9_-]{11}$`.
+  - Drive ids from the folder listing the runner reports.
+  - Uploads capped at 8 GB.
+  - No arbitrary URLs, so the runner can't be pointed at the home network.
+- **Escaping:**
+  - Transcript text is escaped in HTML and in ASS (`{`, `}`, `\`).
+  - Style values are enumerated or clamped before they reach `bilingual_ass.py`.
+  - Subprocess calls use argument lists only.
+- **Cost:**
+  - a per-job token cap on LLM spend;
+  - spend is logged per job, like live-translate's budget;
+  - an hourly cap on new jobs.
 
-## Cost per 2-hour sermon (estimate)
+## Translation provider
 
-| Item | Cost |
-|---|---|
-| ASR | Local, $0 |
-| Translation, two languages | ~25k English words → ~35k input tokens per language plus the briefs (cached) → **≈ $1–4** with a top model |
-| Cloudflare | Within the existing plan |
-| Drive | Free |
+The runner calls the LLM through `provider.py`, with `claude` and `azure`
+backends. The briefs and glossaries are sent word for word, and the system
+prompt is cached.
+
+The skill rule "no translation API" assumed the session's own model would
+translate. A service has no session, so it uses the same family of model through
+the API.
+
+**Build step 0** picks the default:
+1. Re-translate two past sermons that a person reviewed.
+2. Score against the reviewed lines: the glossary-term hit rate, an LLM judge,
+   and a **held-out set of Bible quotations** checked against NMV / CUV.
+3. The first native-speaker spot-check is part of the first real job, not
+   assumed.
+
+**Cost**, for two languages and a 40-minute sermon (~6k words): about 25k input
+and 25k output tokens per language, plus retries, so **≈ $1–3 on a top model**.
+Logged per job.
 
 ## Build plan
 
-0. **Eval harness:** re-translate two past sermons that have human-reviewed edits
-   with each candidate model. Score the result against the reviewed lines with an
-   LLM judge plus a glossary-term check. This picks the default provider and model.
-1. **Pipeline library:** a `zh_subs/service.py` facade (stage functions with
-   explicit paths), the `--encoder` and `--style` flags, and translation through
-   the provider interface. It is covered by the existing `test_pipeline.py` plus
-   new tests.
-2. **Worker:** D1 schema, the job and runner APIs, R2 artifact proxy, and Access
-   check. `wrangler dev` tests use Miniflare.
-3. **Runner daemon:** poll/lease, the stage runner, upload and download, and a
-   launchd plist. An integration test runs it against `wrangler dev` with a
-   3-minute clip.
-4. **UI:** the new-job form, job page with progress, editor (from
-   `editor_template.html`), style page, and watch page.
-5. **Delivery:** Google OAuth (Drive and YouTube), a resumable Drive session, and
-   caption tracks as drafts.
-6. **Infrastructure:** tofu for the domain, Access app, R2 bucket and lifecycle,
-   and D1. The deploy script follows live-translate's.
+0. **Eval:** the provider eval (above) on past sermons. It picks the model and
+   prices it.
+1. **Pipeline as a library:**
+   - (a) `zh_subs/service.py`: stage functions with explicit paths, stable
+     sentence ids, duration and loudness checks.
+   - (b) a language-agnostic cue builder and edit application (1 or 2 languages
+     from `{fa, zh-Hant}`), keeping the current outputs byte-identical.
+   - (c) `--style` JSON for `bilingual_ass.py`, validated.
+   - (d) the resolver through `provider.py`.
+   - (e) a measured burn A/B (x264 against VideoToolbox) and the timing benchmark
+     on a full recording.
 
-What needs the user, which unattended work stops short of:
-- creating the Google OAuth client and consenting with the channel account;
-- an Anthropic API key in the keychain, if Claude wins the eval;
-- choosing which Mac is the runner;
-- the first real-job check.
+   All of this is tested in `test_pipeline.py`.
+2. **Worker `/video`:**
+   - D1 schema and migrations;
+   - the job, edit and revision APIs with conflict handling;
+   - the runner API (claim, renew, epoch, report, artifact put/get through R2);
+   - Access;
+   - tests under `vitest-pool-workers` or Miniflare.
+3. **Runner daemon:**
+   - poll, lease and stage runner;
+   - preflight, canary, disk sweep, launchd;
+   - failure-injection tests: kill mid-stage, a stale-epoch write, a lost
+     acknowledgement after delivery.
+4. **UI**, from the redesign boards:
+   - Screen 1 (which service), 2 (check the English), 3 (languages and style),
+     and 4 (check and send), which I design to match;
+   - the job list on the home card.
+5. **Delivery:** rclone plus `yt_captions.py` with receipts.
+6. **Infra:** tofu for the `/video*` route, the D1 and R2 resources, and the
+   Access policy path. The deploy script follows live-translate's and
+   **respects service-day deploy pauses**.
+7. **Acceptance:** one full 2-hour recording end to end, including a runner
+   restart mid-ASR and a network drop during upload. It is not a 3-minute clip.
 
-## Decisions (decided by Opus 5.5 unless noted; ☐ = awaiting the user's OK)
+**Needs the user**, which unattended work stops short of:
+- an Anthropic key in the keychain (`heartbeat-subtitles-anthropic-key`), if
+  Claude is to be eval'd or used;
+- which Mac runs the runner;
+- the media team's Drive folder for recordings;
+- the first real job and its native read;
+- prod deploy timing.
 
-- ☐ S1: a home runner for media rather than cloud download through a proxy.
-- ☐ S2: the Python pipeline stays the single implementation; the Worker holds
-  state and does delivery.
-- ☐ S3: translation starts speculatively at the end of ASR; review only
-  re-translates edits.
-- ☐ S4: the watch page (YouTube + overlay) is the primary "inside YouTube"
-  output; native tracks are secondary, created as drafts.
-- ☐ S5: the translation model is chosen by an eval, not assumed.
-- ☐ S6: a new app at `app/subtitle-studio`, domain `subs.heartbeatchurch.com.au`.
+## Decisions (by Opus 5.5 unless noted; ☐ = awaiting the user)
+
+- ☐ **S1:** The main input is the stream recording on Drive or an upload.
+  YouTube links are best effort, through a residential runner. Cloud download is
+  rejected.
+- ☐ **S2:** The Python pipeline is the single implementation. The Worker holds
+  state and pages and has no Google tokens. Delivery uses rclone and
+  `yt_captions.py` on the runner.
+- ☐ **S3:** No speculative translation. Translation starts when the English is
+  locked; later English edits re-translate only the edited lines.
+- ☐ **S4:** "Inside YouTube" means native caption tracks, uploaded as drafts.
+  There is no overlay watch page, because YouTube's terms forbid it.
+- ☐ **S5:** The translation model is chosen by eval.
+- ☐ **S6:** `/video/*` is a separate Worker on the live-translate host, in
+  `app/subtitle-studio`.
+- ☐ **S7:** v1 languages are Farsi and Traditional Chinese, one or both.
+- ☐ **S8:** Nothing is public by default; publishing is a separate, explicit
+  step.
+
+## Review changes (v1 → v2)
+
+| Finding | From | Change |
+|---|---|---|
+| The overlay on the YouTube iframe breaks YouTube's terms | Codex P0 | The watch page is dropped; native draft tracks are used (S4) |
+| Speculative translation races with review | Codex P0 | Dropped; revisions and hashes; stale results discarded (S3) |
+| Outputs go public before review | Codex P0, GLM F1 | Private by default; explicit publish (S8) |
+| Retrying delivery duplicates outputs | Codex P1, GLM F2 | Receipts, intent rows, update in place |
+| Edits live in localStorage, keyed by index | GLM F3 | D1 revisions, stable ids, base hash |
+| The 90-day lifecycle deletes reviewed work | Codex P0, GLM F3 | Only the media expires |
+| The timing table is best case only | Codex P1, GLM F4 | Best/worst table; measure in step 1e |
+| The ASR resolver was dropped | GLM F5 | `resolving` stage added |
+| Song-filter lines can't be restored | GLM F6 | Un-drop on Screen 2 |
+| Languages offered that the pipeline can't build | GLM F7 | v1 is fa and zh-Hant (S7); step 1b |
+| The home runner is fragile too; there is a better input | Codex P1, GLM F8/F9 | Drive master first; canary, pinned venv, no nix-shell |
+| A lease without epochs | Codex P1, GLM F10 | Atomic claim and epoch fencing |
+| Google OAuth in the Worker | GLM F11 | rclone and `yt_captions.py` on the runner |
+| A shared runner token; version skew | GLM F12/F14 | A token per runner; minimum version |
+| VideoToolbox quality unknown | GLM F15 | x264 default until the A/B |
+| QA dropped contact sheets and sync | Codex P1 | Screen 4 shows sheets; sync check kept |
+| Disk, one heavy stage, waits forever | GLM F16 | Sweep, one heavy stage, reminders |
