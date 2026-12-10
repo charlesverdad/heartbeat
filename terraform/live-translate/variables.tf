@@ -56,6 +56,9 @@ variable "openai_deployments" {
   default = {
     "gpt-4.1-mini" = { model = "gpt-4.1-mini", version = "2025-04-14", sku = "Standard", capacity = 50 }
     "gpt-5.4-mini" = { model = "gpt-5.4-mini", version = "2026-03-17", sku = "GlobalStandard", capacity = 250 }
+    # Candidates for Subtitle Studio translation (pay per token, no hosting fee); eval 2026-12-11.
+    "gpt-6.2-astra" = { model = "gpt-6.2-astra", version = "2026-11-17", sku = "GlobalStandard", capacity = 100 }
+    "gpt-6.2-sol"   = { model = "gpt-6.2-sol", version = "2026-11-17", sku = "GlobalStandard", capacity = 100 }
   }
 }
 
