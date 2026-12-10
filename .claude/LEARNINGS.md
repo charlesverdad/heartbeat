@@ -878,3 +878,11 @@ Decided by Opus 5.5, for Charles's request to "only correct a few" lines:
 - A transparent iframe turns opaque white if the parent page's `color-scheme` differs from the framed page's. Put `color-scheme: dark` on a panel, not on `:root`.
 - Google Slides `/embed` (link-shared deck) can be framed. `#slide=N` works on load, but changing the hash later does nothing, and the frame can't be steered from outside. For your own controls, preload neighbouring slides in hidden frames and swap.
 - Secrets: `env NAME=value cmd` puts the value in `ps` output. Export the variable instead, and store keychain items by piping to `security -i` on stdin. Don't check for a leak with `grep "$key"`: the key is then in grep's own argv.
+
+## Live translation: two-way Zoom + loader (2026-12-09)
+- Azure JS SDK 1.53: `AutoDetectSourceLanguageConfig.fromLanguages([...])` with `mode = LanguageIdMode.Continuous` + `TranslationRecognizer.FromConfig(cfg, auto, audio)` gives per-sentence language; don't set `speechRecognitionLanguage`; the SDK switches to the v2 endpoint itself. Read it with `AutoDetectSourceLanguageResult.fromResult(result).language`. Works with a token config.
+- Zoom's own audio output never contains the local presenter: two-way needs mic + shared window mixed (one `AudioContext` → `MediaStreamDestination`). Call `getDisplayMedia` before `getUserMedia` so the Start click still counts as a gesture.
+- E2E test without real audio: patch `navigator.mediaDevices.getUserMedia/getDisplayMedia` in the page to return `MediaStreamDestination` streams playing Azure-TTS WAVs, and intercept `fetch('/api/zoom')`. chrome-devtools `evaluate_script` can't read files outside the workspace: drop the injector into `dist/` (gitignored) and `fetch`+eval it.
+- Killing only the 8794 listener leaves wrangler's parent and a second workerd holding the local SQLite: the next `dev.sh` dies with SQLITE_BUSY. Kill every process under `app/live-translate/node_modules` for this worktree.
+- Durable Object schema change: `try { ALTER TABLE ... ADD COLUMN } catch {}` in the constructor is idempotent and rollback-safe when the old code names its columns.
+- GLM adversarial review needs `--max-turns 32` for a ~20 KB branch diff (the default 15 ran out before reporting).

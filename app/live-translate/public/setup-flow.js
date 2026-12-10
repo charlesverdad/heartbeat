@@ -67,6 +67,11 @@ export function initSetup({ $, settings, save, isRunning }) {
 		$('ls-hint').hidden = !d.includes('livestream');
 		// A Zoom link left behind with its section hidden would keep sending captions that nobody can see or stop.
 		if (!sec.zoom && settings.zoomUrl) $('zoom-clear').click();
+		// Two-way likewise: Start would ask for a Zoom window, with the tick that turns it off out of sight.
+		if (!sec.zoom && settings.twoWay) {
+			$('two-way').checked = false;
+			$('two-way').dispatchEvent(new Event('change'));
+		}
 		$('setup-open').textContent = done ? 'Set up again' : 'Set up';
 	}
 

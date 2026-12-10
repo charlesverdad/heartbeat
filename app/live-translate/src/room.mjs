@@ -16,6 +16,10 @@ export class ChannelRoom extends DurableObject {
 		this.sql = ctx.storage.sql;
 		this.sql.exec(`CREATE TABLE IF NOT EXISTS cues (id INTEGER PRIMARY KEY AUTOINCREMENT, seg TEXT, en TEXT, tr TEXT, at INTEGER)`);
 		this.sql.exec(`CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)`);
+		// Two-way Zoom (2026-12): the language a line was spoken in, when not English. Rooms made before have no column.
+		try {
+			this.sql.exec(`ALTER TABLE cues ADD COLUMN src TEXT`);
+		} catch {} // already there
 		// Keep-alive pings are answered at the edge without waking the object.
 		ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
 	}
@@ -39,10 +43,10 @@ export class ChannelRoom extends DurableObject {
 		const cues = status.hidden
 			? []
 			: this.sql
-					.exec(`SELECT id, seg, en, tr, at FROM cues ORDER BY id DESC LIMIT ?`, SNAPSHOT_CUES)
+					.exec(`SELECT id, seg, en, tr, at, src FROM cues ORDER BY id DESC LIMIT ?`, SNAPSHOT_CUES)
 					.toArray()
 					.reverse()
-					.map((r) => ({ id: r.id, seg: r.seg, en: r.en, tr: JSON.parse(r.tr), at: r.at }));
+					.map((r) => ({ id: r.id, seg: r.seg, en: r.en, tr: JSON.parse(r.tr), at: r.at, ...(r.src ? { src: r.src } : {}) }));
 		const interim = status.hidden ? null : this.getMeta('interim', null);
 		return { t: 'snapshot', cues, interim, status };
 	}
@@ -148,11 +152,11 @@ export class ChannelRoom extends DurableObject {
 		}
 		// final
 		const at = Date.now();
-		this.sql.exec(`INSERT INTO cues (seg, en, tr, at) VALUES (?, ?, ?, ?)`, msg.seg, msg.en, JSON.stringify(msg.tr), at);
+		this.sql.exec(`INSERT INTO cues (seg, en, tr, at, src) VALUES (?, ?, ?, ?, ?)`, msg.seg, msg.en, JSON.stringify(msg.tr), at, msg.src || null);
 		const id = this.sql.exec(`SELECT last_insert_rowid() AS id`).one().id;
 		this.sql.exec(`DELETE FROM cues WHERE id <= ? OR at < ?`, id - KEEP_CUES, at - CUE_TTL_MS);
 		this.setMeta('interim', null);
-		this.broadcast({ t: 'final', id, seg: msg.seg, en: msg.en, tr: msg.tr, at });
+		this.broadcast({ t: 'final', id, seg: msg.seg, en: msg.en, tr: msg.tr, at, ...(msg.src ? { src: msg.src } : {}) });
 	}
 
 	async webSocketClose(ws, code, reason) {

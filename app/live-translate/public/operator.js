@@ -34,6 +34,7 @@ const DEFAULTS = {
 	extra: '',
 	passage: '',
 	zoomUrl: '', // a Zoom meeting's caption API link (per meeting; it expires)
+	twoWay: false, // Zoom both ways: this microphone plus the Zoom window, English <-> the first language, detected per sentence
 	notes: '', // tonight's context for the AI (the occasion, the speaker, the topic), sent with each correction
 	agc: true, // Chrome's automatic gain: a quiet desk feed otherwise reaches Azure as silence (Sydney, 2026-12-08)
 	overlay: { lines: '2', size: '54', pos: 'bottom', bg: '0', en: false },
@@ -55,6 +56,8 @@ let hidden = false;
 let recognizer = null;
 let mediaStream = null; // the audio that is translated
 let displayStream = null; // when the input is another app or tab: the whole capture (its video keeps it alive)
+let micStream = null; // two-way: the microphone, mixed with the shared window's sound
+let mixCtx = null; // two-way: the mixer
 const SHARE = 'share'; // the "another app or tab" choice in the input list
 // Automatic gain is a setting (on by default); ?agc=1 / ?agc=0 in the address overrides it.
 const AGC_PARAM = new URLSearchParams(location.search).get('agc');
@@ -163,6 +166,7 @@ function connectPublisher() {
 // page), with "always" on, or before the room has told us.
 let langCounts = null;
 let liveTargets = null; // the languages the running recognizer translates
+let livePair = null; // two-way: the language the running recognizer tells apart from English (null: one-way)
 let langTimer = null;
 let langRestartAt = 0;
 const LANG_RESTART_GAP_MS = 15000; // a viewer flipping languages must not keep restarting the recogniser
@@ -171,10 +175,16 @@ function activeTargets() {
 	if (!langCounts || force || settings.always) return offered;
 	const said = Object.values(langCounts).reduce((a, b) => a + b, 0);
 	if ((viewers || 0) > said) return offered;
-	const want = offered.filter((l) => langCounts[l] > 0 || (settings.zoomUrl && l === offered[0]));
+	// Zoom's language, and in two-way the language spoken back, is always needed.
+	const want = offered.filter((l) => langCounts[l] > 0 || ((settings.zoomUrl || twoWay()) && l === offered[0]));
 	return want.length ? want : offered.slice(0, 1); // English readers only: one language keeps the recogniser simple
 }
 const targets = () => liveTargets || settings.targets;
+// Two-way: English and the first language are both spoken; Azure tells them apart sentence by sentence.
+// Spoken Chinese is recognised as Mandarin (zh-CN); its text is then converted by the translation to Traditional.
+const SPOKEN = { vi: 'vi-VN', fa: 'fa-IR', 'zh-Hant': 'zh-CN' };
+const twoWay = () => !!(settings.twoWay && SPOKEN[settings.targets[0]]);
+const pairText = () => `English ↔ ${LANG_NAMES[settings.targets[0]] || ''}`;
 const sameSet = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
 function onLangs() {
 	$('langs-watched').textContent = settings.targets.map((l) => `${LANG_NAMES[l]} ${langCounts ? langCounts[l] || 0 : '–'}`).join(' · ');
@@ -306,6 +316,16 @@ function overlayUrl({ demo = false, preview = false } = {}) {
 	return `${location.origin}/o/${settings.room}?${q}`;
 }
 
+function showTwoWay() {
+	const ok = !!SPOKEN[settings.targets[0]];
+	$('two-way-pair').textContent = pairText();
+	$('two-way-note').textContent = !settings.twoWay
+		? ''
+		: !ok
+			? 'Two-way needs a first language other than English.'
+			: `Start asks for the Zoom window (tick "Share audio"), then listens to it and the microphone chosen above. Each sentence goes to Zoom in the other language; the camera page shows both sides. Use headphones.`;
+}
+
 function renderLinks() {
 	if (!settings.room) return;
 	const phone = `${location.origin}/${settings.room}`;
@@ -315,7 +335,13 @@ function renderLinks() {
 	// The same options, as a FreeShow overlay file (Import → More options → Overlay).
 	const q = new URL(overlayUrl()).search;
 	$('fs-file').href = `/freeshow/${settings.room}.fsoverlay${q}`;
-	$('cam-link').href = `/cam/${settings.room}${q}`;
+	const cq = new URLSearchParams(q);
+	if (twoWay()) {
+		cq.set('lang2', 'en');
+		cq.set('others', '1'); // each box shows only what the other side said
+		cq.delete('en');
+	}
+	$('cam-link').href = `/cam/${settings.room}?${cq}`;
 	const qr = qrcode(0, 'M');
 	qr.addData(phone);
 	qr.make();
@@ -385,6 +411,15 @@ function bindSettings() {
 	$('extra').oninput = (e) => ((settings.extra = e.target.value.slice(0, 3000)), save());
 	$('passage').oninput = (e) => ((settings.passage = e.target.value.slice(0, 120)), save());
 	$('notes').oninput = (e) => ((settings.notes = e.target.value.slice(0, 500)), save());
+	$('two-way').checked = settings.twoWay;
+	$('two-way').onchange = (e) => {
+		settings.twoWay = e.target.checked;
+		save();
+		showTwoWay();
+		renderLinks();
+		if (!running) openInput(); // two-way opens its sound at Start; until then the meter shows the microphone
+	};
+	showTwoWay();
 	$('zoom-url').onchange = (e) => {
 		settings.zoomUrl = e.target.value.trim();
 		e.target.value = settings.zoomUrl;
@@ -535,6 +570,42 @@ async function openInput() {
 
 /** Listen to another app or tab through Chrome's share picker (needs a click: the input choice or Start). */
 async function openShare() {
+	const audio = await pickShare();
+	if (!audio) return;
+	mediaStream = new MediaStream(audio);
+	startMeter(mediaStream);
+}
+
+/**
+ * Two-way Zoom: the Zoom window's sound (the people in the meeting) and this computer's microphone (the person
+ * here, whom Zoom's own output never contains), mixed into one stream. The share picker comes first, while the
+ * Start click still counts as a user gesture.
+ */
+async function openTwoWay() {
+	cleanupAudio();
+	const share = await pickShare();
+	if (!share) throw new Error('the Zoom window was not shared');
+	const id = $('mic').value;
+	try {
+		micStream = await navigator.mediaDevices.getUserMedia({
+			audio: { ...(id && id !== SHARE ? { deviceId: { exact: id } } : {}), echoCancellation: false, noiseSuppression: false, autoGainControl: agcOn(), channelCount: 1 },
+		});
+	} catch (e) {
+		cleanupAudio();
+		throw new Error(`could not open the microphone (${e.message || e})`);
+	}
+	mixCtx = new AudioContext();
+	const dest = mixCtx.createMediaStreamDestination();
+	mixCtx.createMediaStreamSource(micStream).connect(dest);
+	mixCtx.createMediaStreamSource(new MediaStream(share)).connect(dest);
+	mediaStream = dest.stream;
+	const micName = micStream.getAudioTracks()[0]?.label || 'the microphone';
+	$('mic-note').textContent = `Two-way: listening to ${micName} and ${displayStream.getVideoTracks()[0]?.label || 'the shared window'}. Use headphones, or Zoom's sound reaches the microphone too and lines come out twice.`;
+	startMeter(mediaStream);
+}
+
+/** Chrome's share picker; returns the shared audio tracks (and keeps the capture alive in displayStream), or null. */
+async function pickShare() {
 	let s;
 	try {
 		s = await navigator.mediaDevices.getDisplayMedia({
@@ -556,15 +627,15 @@ async function openShare() {
 		return;
 	}
 	displayStream = s;
-	mediaStream = new MediaStream(audio);
 	const label = s.getVideoTracks()[0]?.label || audio[0].label || 'shared audio';
 	$('mic-note').textContent = `Listening to: ${label}. Chrome's "Stop sharing" bar ends it.`;
 	audio[0].addEventListener('ended', () => {
+		if (displayStream !== s) return; // an old share, already replaced
 		displayStream = null;
 		$('mic-note').textContent = 'Sharing stopped. Press Start (or choose the input again) to pick it again.';
 		if (running) stop('Sharing stopped, so captions stopped.', 'share ended');
 	});
-	startMeter(mediaStream);
+	return audio;
 }
 
 function startMeter(stream) {
@@ -592,6 +663,10 @@ function cleanupAudio() {
 	mediaStream = null;
 	displayStream?.getTracks().forEach((t) => t.stop());
 	displayStream = null;
+	micStream?.getTracks().forEach((t) => t.stop());
+	micStream = null;
+	mixCtx?.close();
+	mixCtx = null;
 	audioCtx?.close();
 	audioCtx = null;
 	$('level').style.width = '0';
@@ -621,6 +696,22 @@ function trOf(result) {
 	return tr;
 }
 
+/**
+ * A result as { en, tr, src }: src is the language spoken ('en', or in two-way mode possibly the first language).
+ * For a sentence spoken in the first language, `en` is its English translation and tr[lang] what was said.
+ */
+function heard(result) {
+	const tr = trOf(result);
+	// The running recognizer's pair, not the settings: a language change only reaches the recognizer at its restart.
+	const pair = livePair;
+	if (!pair) return { en: result.text, tr, src: 'en' };
+	const said = SDK.AutoDetectSourceLanguageResult.fromResult(result).language || '';
+	if (!said || said.startsWith('en')) return { en: result.text, tr, src: 'en' };
+	// Chinese is heard as Simplified: keep the translation's Traditional text when there is one.
+	if (pair !== 'zh-Hant' || !tr[pair]) tr[pair] = result.text;
+	return { en: result.translations?.get('en', '') || '', tr, src: pair };
+}
+
 async function openRecognizer() {
 	const run = runId;
 	const stale = () => !running || paused || run !== runId;
@@ -630,10 +721,14 @@ async function openRecognizer() {
 	await closeRecognizer(); // never two at once (this also retires the old one's events)
 	if (stale()) return;
 	const cfg = SDK.SpeechTranslationConfig.fromAuthorizationToken(token, region);
-	cfg.speechRecognitionLanguage = settings.source;
+	const both = twoWay();
+	livePair = both ? settings.targets[0] : null;
 	liveTargets = activeTargets();
+	if (both) cfg.addTargetLanguage('en');
+	else cfg.speechRecognitionLanguage = settings.source;
 	for (const lang of liveTargets) cfg.addTargetLanguage(lang);
-	if (config.customSpeechEndpointId) cfg.endpointId = config.customSpeechEndpointId;
+	// The custom model is English-only: it can't sit behind language detection.
+	if (config.customSpeechEndpointId && !both) cfg.endpointId = config.customSpeechEndpointId;
 	if (settings.strategy !== 'Default') cfg.setProperty(SDK.PropertyId.Speech_SegmentationStrategy, settings.strategy);
 	if (settings.strategy === 'Time') {
 		cfg.setProperty(SDK.PropertyId.Speech_SegmentationSilenceTimeoutMs, String(settings.silence));
@@ -646,7 +741,12 @@ async function openRecognizer() {
 	// Each recognizer gets its own clone: closing one may stop its tracks, and a restart must not lose the desk feed.
 	const stream = mediaStream.clone();
 	const audio = SDK.AudioConfig.fromStreamInput(stream);
-	const rec = new SDK.TranslationRecognizer(cfg, audio);
+	let rec;
+	if (both) {
+		const auto = SDK.AutoDetectSourceLanguageConfig.fromLanguages([settings.source, SPOKEN[livePair]]);
+		auto.mode = SDK.LanguageIdMode.Continuous; // decide per sentence, not once at the start
+		rec = SDK.TranslationRecognizer.FromConfig(cfg, auto, audio);
+	} else rec = new SDK.TranslationRecognizer(cfg, audio);
 	const phrases = [...config.phrases, ...settings.extra.split('\n').map((s) => s.trim()).filter(Boolean)].slice(0, 500);
 	if (phrases.length) SDK.PhraseListGrammar.fromRecognizer(rec).addPhrases(phrases);
 
@@ -655,12 +755,14 @@ async function openRecognizer() {
 	rec.sessionStarted = () => {
 		streamStartMs = performance.now();
 		privateBefore = 0; // offsets restart with each recognizer (while hidden, everything is private anyway)
-		setState(`Listening: ${settings.source} → ${targets().map((t) => LANG_NAMES[t]).join(', ')}${settings.correct ? ', with AI correction' : ''}.`);
+		setState(both
+			? `Listening both ways: ${pairText()}, detected sentence by sentence${settings.correct ? ' (AI correction on English sentences)' : ''}.`
+			: `Listening: ${settings.source} → ${targets().map((t) => LANG_NAMES[t]).join(', ')}${settings.correct ? ', with AI correction' : ''}.`);
 	};
 	rec.recognizing = (_s, e) => {
 		if (!running || mine !== recSession) return;
 		lastSpeechAt = performance.now();
-		current = { en: e.result.text, tr: trOf(e.result), offset: e.result.offset };
+		current = { ...heard(e.result), offset: e.result.offset };
 		showNow();
 		publishInterim(`${mine}.${e.result.offset}`);
 	};
@@ -670,14 +772,16 @@ async function openRecognizer() {
 		lastSpeechAt = performance.now();
 		current = null;
 		let seg = `${mine}.${e.result.offset}`;
-		let en = e.result.text;
-		let tr = trOf(e.result);
+		const h = heard(e.result);
+		let en = h.en;
+		let tr = h.tr;
+		if (!en && !Object.keys(tr).length) return;
 		let priv = hidden || e.result.offset < privateBefore;
 		let held = 0;
 		// A fragment held back from the last result ("Who", "Yes, vodka.") goes in front of this one, so the AI
 		// sees the whole thought instead of guessing at a scrap.
 		const last = queue.items.at(-1);
-		if (last?.holdTimer && last.session === mine) {
+		if (last?.holdTimer && last.session === mine && last.src === h.src) {
 			clearTimeout(last.holdTimer);
 			queue.items.pop();
 			seg = last.seg;
@@ -688,6 +792,7 @@ async function openRecognizer() {
 		}
 		const item = queue.add(seg, en, tr);
 		item.session = mine;
+		item.src = h.src;
 		item.held = held;
 		item.private = priv;
 		item.lagFrom = { offset: e.result.offset, duration: e.result.duration, streamStartMs };
@@ -732,7 +837,7 @@ async function openRecognizer() {
 const ZOOM_LANG = { vi: 'vi-VN', fa: 'fa-IR', 'zh-Hant': 'zh-TW', en: 'en-US' };
 let zoomChain = Promise.resolve();
 let zoomSent = 0;
-function zoomSend(text) {
+function zoomSend(text, lang = settings.targets[0]) {
 	const url = settings.zoomUrl;
 	if (!url || !text) return;
 	zoomChain = zoomChain.then(async () => {
@@ -744,7 +849,7 @@ function zoomSend(text) {
 			const res = await fetch('/api/zoom', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ url, seq, lang: ZOOM_LANG[settings.targets[0]] || 'en-US', text }),
+				body: JSON.stringify({ url, seq, lang: ZOOM_LANG[lang] || 'en-US', text }),
 			});
 			const b = await res.json().catch(() => ({}));
 			if (!res.ok) throw new Error(b.error || `HTTP ${res.status}`);
@@ -781,7 +886,8 @@ function releaseItem(item, paused = false) {
 	if (!queue.items.includes(item)) return; // stopped meanwhile
 	// No LLM call for hidden captions or for "Mmm"-sized fragments: nothing worth correcting.
 	// While the speaker keeps going, the AI may hand back an unfinished sentence end to join onto the next result.
-	if (settings.correct && !item.private && worthCorrecting(item.en)) correctItem(item, !paused && item.en.split(/\s+/).length <= MAX_CARRY_WORDS);
+	// The correction prompt is written for an English speaker: a sentence spoken in the other language goes out as heard.
+	if (settings.correct && !item.private && (item.src || 'en') === 'en' && worthCorrecting(item.en)) correctItem(item, !paused && item.en.split(/\s+/).length <= MAX_CARRY_WORDS);
 	else {
 		queue.settle(item, null);
 		if (!item.private) logShort(item);
@@ -857,7 +963,7 @@ function carryRest(item, body) {
 	const next = queue.items[queue.items.indexOf(item) + 1];
 	const whole = !body.parts?.length;
 	if (!whole) queue.settle(item, { en: body.en, tr: body.tr, asr: heardBefore(item.en, body.rest), parts: body.parts });
-	if (next?.holdTimer) {
+	if (next?.holdTimer && (next.src || 'en') === (item.src || 'en')) {
 		// The next result is already here and waiting: the end goes in front of it.
 		next.en = `${body.rest} ${next.en}`;
 		if (whole) {
@@ -866,7 +972,7 @@ function carryRest(item, body) {
 			queue.remove(item);
 		}
 	} else if (next) {
-		// The next result is already with the AI: the end cannot join it, so it is captioned alone.
+		// The next result is already with the AI (or, in two-way, was said by the other side): the end is captioned alone.
 		if (whole) return correctItem(item, false);
 		const r = queue.insertBefore({ seg: `${item.seg}r`, en: body.rest, tr: {}, out: null, done: false }, next);
 		Object.assign(r, { session: item.session, held: MAX_HOLDS, private: false, lagFrom: item.lagFrom });
@@ -905,8 +1011,13 @@ function publishFinal(item) {
 	// Screens get caption-sized parts: the LLM's, or Azure's text split at sentence ends.
 	const parts = out.parts?.length ? out.parts : splitLong(out.en, out.tr);
 	if (!hidden && !item.private) {
-		parts.forEach((p, i) => publish({ t: 'final', seg: parts.length > 1 ? `${item.seg}.${i}` : item.seg, en: p.en, tr: { ...out.tr, ...p.tr }, lagMs }));
-		for (const p of parts) zoomSend({ ...out.tr, ...p.tr }[settings.targets[0]] || p.en);
+		const src = item.src && item.src !== 'en' ? { src: item.src } : {};
+		parts.forEach((p, i) => publish({ t: 'final', seg: parts.length > 1 ? `${item.seg}.${i}` : item.seg, en: p.en, tr: { ...out.tr, ...p.tr }, lagMs, ...src }));
+		// Zoom gets the other side's words: English for a sentence spoken in the first language.
+		for (const p of parts) {
+			if (src.src) zoomSend(p.en, 'en');
+			else zoomSend({ ...out.tr, ...p.tr }[settings.targets[0]] || p.en);
+		}
 	}
 	if (queue.size || current) publishInterim(`${item.seg}i`);
 	showNow();
@@ -916,8 +1027,11 @@ function publishInterim(seg) {
 	if (hidden) return;
 	// A private sentence is still being spoken or corrected: say nothing until it has gone by.
 	if ((current && current.offset < privateBefore) || queue.items.some((i) => i.private)) return;
-	const c = queue.compose(current, targets());
-	if (c.en) publish({ t: 'interim', seg: seg.replace(/[^\w.-]/g, '').slice(0, 64), en: tail(c.en, 'en'), tr: Object.fromEntries(Object.entries(c.tr).map(([l, t]) => [l, tail(t, l)])) });
+	// Two-way: a live line is one side's words only (the boxes on the camera page are per side): the sentence being
+	// spoken, with the other side's still-waiting sentences left out until they settle.
+	const src = current?.src || queue.items.at(-1)?.src || 'en';
+	const c = livePair ? FinalQueue.prototype.compose.call({ items: queue.items.filter((i) => (i.src || 'en') === src) }, current, targets()) : queue.compose(current, targets());
+	if (c.en) publish({ t: 'interim', seg: seg.replace(/[^\w.-]/g, '').slice(0, 64), en: tail(c.en, 'en'), tr: Object.fromEntries(Object.entries(c.tr).map(([l, t]) => [l, tail(t, l)])), ...(src && src !== 'en' ? { src } : {}) });
 }
 
 // Screens show only the latest part of the live line: a speaker who never pauses can run it past 70 words, and
@@ -1034,7 +1148,9 @@ async function start() {
 	setState('Starting…');
 	try {
 		// The desk feed is already mixed: openInput() switches off the browser's voice-call processing.
-		if (!mediaStream || mediaStream.getAudioTracks().every((t) => t.readyState !== 'live')) await openInput();
+		if (twoWay()) {
+			if (!mixCtx || !displayStream) await openTwoWay();
+		} else if (!mediaStream || mixCtx || mediaStream.getAudioTracks().every((t) => t.readyState !== 'live')) await openInput();
 		if (!mediaStream) throw new Error('no audio input');
 		sessionId = crypto.randomUUID();
 		runId += 1;
@@ -1049,7 +1165,7 @@ async function start() {
 		$('fixed').textContent = settings.correct ? '0/0' : 'off';
 		$('lag50').textContent = '–';
 		$('summary').innerHTML = '';
-		$('mic').disabled = $('room').disabled = $('setup-open').disabled = true;
+		$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = true;
 		// Nobody watching yet: wait for the first phone or overlay instead of paying for an empty room.
 		if (wantsAudio()) await openRecognizer();
 		else {
@@ -1069,7 +1185,7 @@ async function start() {
 		running = false;
 		paused = false;
 		await closeRecognizer();
-		$('mic').disabled = $('room').disabled = $('setup-open').disabled = false;
+		$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = false;
 		setState(e instanceof LimitError ? e.message : `Could not start: ${e.message || e}`);
 	} finally {
 		$('start').disabled = false;
@@ -1088,6 +1204,7 @@ async function stop(message, reason) {
 	clearTimeout(langTimer);
 	langTimer = null;
 	liveTargets = null;
+	livePair = null;
 	$('force').hidden = true;
 	clearTimeout(restartTimer);
 	clearInterval(guardTimer);
@@ -1102,7 +1219,7 @@ async function stop(message, reason) {
 	hidden = false;
 	$('hide').textContent = 'Hide from screens';
 	$('hide').classList.remove('hiding');
-	$('mic').disabled = $('room').disabled = $('setup-open').disabled = false;
+	$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = false;
 	$('headline').textContent = 'Ready when you are';
 	setState(message);
 	showNow();

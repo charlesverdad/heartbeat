@@ -58,6 +58,7 @@ confirms.
 | D40 | The console offers up to three languages (was two) and translates only those a connected viewer is reading; Zoom's language always counts, and everything counts while any viewer hasn't reported a language, with "always" on, or after "Start anyway". A newly read language starts within seconds; an unread one drops after 45 s. Phones list exactly the offered languages | Opus 5.5 | ☐ |
 | D41 | Console setup: Phones and Projector start ticked; finishing without Zoom clears the saved Zoom link; a Zoom-only setup still shows the caption look options (they style the camera page) | Sonnet, Opus 5.5 | ☐ |
 | D42 | Camera page caption box: drag/resize, position saved per computer; up to two stacked languages (`lang2`), English line only under the last | Opus 5.5 | ☐ |
+| D43 | Two-way Zoom (opt-in tick, off by default): mic + shared Zoom window mixed into one recogniser (one Azure stream, not two); continuous language ID between `source` (English) and the first language (zh spoken = zh-CN); each line carries `src`; Zoom gets the other language; camera page gets `lang2=en&others=1` so each box shows only the other side; phones unchanged (a reader sees the original when it was spoken in their language); AI correction only on English lines (prompt is English-source); custom speech model not used in two-way (English-only) | Opus 5.5 | ☐ |
 
 ## Assumptions (to verify)
 
