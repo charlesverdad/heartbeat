@@ -245,3 +245,5 @@ table.usage td { padding: 11px 12px 11px 0; border-top: 1px solid var(--line); w
 .home-foot .gk2 { font-size: 13px; font-weight: 600; color: var(--text-3); }
 .home-foot a { font-size: 13px; font-weight: 600; }
 @media (max-width: 700px) { .home-main { padding: 40px 16px 32px; } .home-intro h1 { font-size: 40px; } }
+body[data-mode='zoom'] .row.zoom-only { display: flex; }
+body.is-live .num { display: none; }

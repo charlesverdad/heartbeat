@@ -1368,6 +1368,8 @@ async function loadUsage() {
 	setupFlow = initSetup({ $, settings, save, isRunning: () => running, forcedDest: () => (MODE === 'zoom' ? ['zoom'] : null), onApply: () => ui.refresh() });
 	if (MODE === 'sunday' && !normalizeDest(settings.setup?.dest)) setupFlow.open();
 	ui.refresh();
+	// Zoom class: opening the camera window is the last step, so it also starts the captions.
+	if (MODE === 'zoom') $('cam-link').addEventListener('click', () => !running && start());
 	await listMics();
 	// Chrome may start an AudioContext suspended until the first click; the meter must not look dead.
 	document.addEventListener('pointerdown', () => audioCtx?.state === 'suspended' && audioCtx.resume());
