@@ -62,7 +62,7 @@ export function continueAfter(frozen, toks, spaced = true) {
 export class CaptionFlow {
 	// freeze: lines of a sentence still being recognised are frozen once they scroll up off the bottom line,
 	// so a re-made translation only changes the bottom line (otherwise every visible line can keep rewriting).
-	constructor({ maxChars = 60, spaced = true, keep = 8, freeze = true } = {}) {
+	constructor({ maxChars = 60, spaced = true, keep = 8, freeze = false } = {}) {
 		this.maxChars = maxChars;
 		this.spaced = spaced;
 		this.freeze = freeze;
@@ -72,6 +72,7 @@ export class CaptionFlow {
 
 	reset() {
 		this.committed = []; // array of token arrays, immutable
+		this.dropped = 0; // committed lines forgotten (past keep), so line numbers carry on
 		this.tail = []; // settled tokens not yet filling a whole line
 		this.interim = []; // tokens of the sentence still being recognised, after the frozen ones
 		this.frozen = []; // its first tokens, frozen in lines that have scrolled up
@@ -87,7 +88,7 @@ export class CaptionFlow {
 		// Every line but the last is full: commit it. The last line stays open for more words.
 		while (lines.length > 1) this.committed.push(lines.shift());
 		this.tail = lines[0] || [];
-		if (this.committed.length > this.keep) this.committed.splice(0, this.committed.length - this.keep);
+		if (this.committed.length > this.keep) this.dropped += this.committed.splice(0, this.committed.length - this.keep).length;
 	}
 
 	setInterim(text) {
@@ -105,6 +106,12 @@ export class CaptionFlow {
 	clearInterim() {
 		this.interim = [];
 		this.frozen = [];
+	}
+
+	/** The running number of the first of the newest n display lines: when it goes up, the lines scrolled up. */
+	first(n) {
+		const open = wrapTokens(this.tail.concat(this.frozen, this.interim), this.maxChars, this.spaced).length;
+		return this.dropped + Math.max(0, this.committed.length + open - n);
 	}
 
 	/** The newest n display lines, each an array of tokens. */

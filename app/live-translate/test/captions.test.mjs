@@ -51,7 +51,7 @@ test('Chinese is wrapped by character with no spaces', () => {
 });
 
 test('a re-made translation only changes the bottom line once the sentence fills more than one', () => {
-	const f = new CaptionFlow({ maxChars: 20 });
+	const f = new CaptionFlow({ maxChars: 20, freeze: true });
 	f.setInterim('aa bb cc dd ee ff gg hh');
 	const top = text(f.lines(2))[0];
 	assert.equal(top, 'aa bb cc dd ee ff gg');
@@ -65,8 +65,8 @@ test('a re-made translation only changes the bottom line once the sentence fills
 	assert.deepEqual(f.frozen, []);
 });
 
-test('freeze=false lets every line change (the old behaviour)', () => {
-	const f = new CaptionFlow({ maxChars: 20, freeze: false });
+test('without freeze (the default) every line can change', () => {
+	const f = new CaptionFlow({ maxChars: 20 });
 	f.setInterim('aa bb cc dd ee ff gg hh');
 	f.setInterim('xx bb yy dd ee ff gg hh ii jj');
 	assert.equal(text(f.lines(2))[0], 'xx bb yy dd ee ff gg');
@@ -88,10 +88,24 @@ test('continueAfter finds where the new version carries on, near the same place'
 });
 
 test('a hidden or stopped feed drops the frozen words', () => {
-	const f = new CaptionFlow({ maxChars: 20 });
+	const f = new CaptionFlow({ maxChars: 20, freeze: true });
 	f.setInterim('aa bb cc dd ee ff gg hh');
 	f.clearInterim();
 	assert.deepEqual(f.lines(2), []);
 	f.addFinal('new sentence');
 	assert.deepEqual(text(f.lines(2)), ['new sentence']);
+});
+
+test('first() counts lines as they scroll up, past the ones forgotten', () => {
+	const f = new CaptionFlow({ maxChars: 10, keep: 2 });
+	assert.equal(f.first(2), 0);
+	f.setInterim('aaaa bbbb cccc');
+	assert.equal(f.first(2), 0, 'two lines fit');
+	f.setInterim('aaaa bbbb cccc dddd eeee');
+	assert.equal(f.first(2), 1, 'a third line scrolls the first up');
+	f.addFinal('aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii');
+	assert.equal(f.first(2), 3);
+	assert.equal(f.dropped, 2);
+	f.reset();
+	assert.equal(f.first(2), 0);
 });

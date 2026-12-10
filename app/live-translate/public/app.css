@@ -208,6 +208,7 @@ table.usage td { padding: 6px 6px 6px 0; border-bottom: 1px solid var(--line); w
 .overlay[data-align='left'] .box { text-align: left; }
 .overlay[data-align='right'] .box { text-align: right; }
 .line p { margin: 0; white-space: nowrap; overflow: hidden; text-shadow: 0 0 3px #000, 0 0 3px #000, 2px 2px 4px #000; -webkit-text-stroke: 0.5px #000; }
+.line.leaving { opacity: 0.6; }
 .line .pop { display: inline-block; animation: word-pop 220ms cubic-bezier(0.2, 0.7, 0.2, 1) both; }
 @keyframes word-pop { from { opacity: 0; transform: translateY(0.18em); } to { opacity: 1; transform: none; } }
 .box > .en { margin: 0.15em 0 0; font-size: 0.55em; line-height: 1.4; opacity: 0.85; font-family: var(--ui); text-shadow: 0 0 3px #000, 0 0 3px #000, 2px 2px 4px #000; white-space: nowrap; overflow: hidden; }

@@ -8,7 +8,7 @@
 //   interim=1        show words still being recognised (0 = only settled sentences)
 //   en=0             1 = add the English underneath, smaller
 //   pop=1            0 = no word-by-word animation
-//   freeze=1         0 = let every line of an unfinished sentence keep changing (1: only the bottom line changes)
+//   freeze=0         1 = an unfinished sentence's lines stop changing once they scroll up (0: they keep improving)
 //   chars=auto       longest caption line in characters (default: fits the page width at this size)
 //   hold=12          seconds of silence before the text fades out (0 = never)
 //   color=ffffff     text colour (hex, no #)
@@ -46,10 +46,14 @@ document.body.dataset.pos = p.get('pos') === 'top' ? 'top' : 'bottom';
 document.body.classList.toggle('boxed', p.get('bg') === '1');
 document.documentElement.lang = lang;
 
-const flow = new CaptionFlow({ maxChars, spaced, freeze: p.get('freeze') !== '0' });
+const flow = new CaptionFlow({ maxChars, spaced, freeze: p.get('freeze') === '1' });
 // The frame can be resized while captions run (the camera page narrows it beside the camera): re-fit the lines.
 addEventListener('resize', () => (flow.maxChars = fitChars()));
 let shown = []; // token lines currently on screen
+let shownFirst = 0; // the running number of the top one (flow.first)
+const scroll = pop; // lines slide up a line at a time instead of jumping (off with pop=0 or reduced motion)
+const SLIDE_MS = 320;
+let slide = null; // a slide under way: { leaving: line elements above, from: px, start: ms }
 let english = '';
 let hidden = false;
 let fadeTimer = null;
@@ -58,10 +62,13 @@ function render() {
 	box.classList.remove('faded');
 	if (hidden) {
 		box.replaceChildren();
+		slide = null;
 		shown = [];
 		return;
 	}
 	const next = flow.lines(lines);
+	const first = flow.first(lines);
+	const up = scroll && shown.length ? Math.min(first - shownFirst, shown.length) : 0;
 	const fresh = pop ? diffTokens(shown, next) : next.map((l) => l.map(() => false));
 	let n = 0;
 	const els = next.map((tokens, li) => {
@@ -90,8 +97,36 @@ function render() {
 		e.textContent = english.length > maxChars * 1.6 ? `…${english.slice(-Math.floor(maxChars * 1.6))}` : english;
 		els.push(e);
 	}
-	box.replaceChildren(...els);
+	// Scrolled up: the lines that left stay above for a moment, and everything slides up from where it was. New
+	// words arrive several times a second, so a slide carries on across renders (and a further scroll adds to it).
+	const now = performance.now();
+	let carry = 0;
+	if (slide && now - slide.start >= SLIDE_MS) slide = null;
+	if (slide) {
+		const el = box.querySelector('.line:not(.leaving)');
+		carry = el ? new DOMMatrix(getComputedStyle(el).transform).m42 : 0;
+	}
+	if (up > 0) {
+		const left = [...box.querySelectorAll('.line:not(.leaving)')].slice(0, up);
+		for (const el of left) {
+			el.classList.add('leaving');
+			el.querySelectorAll('.pop').forEach((w) => w.classList.remove('pop'));
+		}
+		const lh = left[0]?.offsetHeight || 0;
+		const s = (slide = { leaving: (slide?.leaving || []).concat(left), from: carry + up * lh, start: now });
+		setTimeout(() => {
+			if (slide !== s) return;
+			s.leaving.forEach((el) => el.remove());
+			slide = null;
+		}, SLIDE_MS);
+	}
+	box.replaceChildren(...(slide?.leaving || []), ...els);
+	if (slide) {
+		const opts = { duration: SLIDE_MS, delay: slide.start - now, easing: 'cubic-bezier(0.2, 0.7, 0.2, 1)' };
+		for (const el of box.querySelectorAll('.line')) el.animate([{ transform: `translateY(${slide.from}px)` }, { transform: 'none' }], opts);
+	}
 	shown = next;
+	shownFirst = first;
 	clearTimeout(fadeTimer);
 	if (holdMs) {
 		fadeTimer = setTimeout(() => {
@@ -100,6 +135,7 @@ function render() {
 			setTimeout(() => {
 				if (box.classList.contains('faded')) {
 					flow.reset();
+					slide = null;
 					shown = [];
 					english = '';
 					box.replaceChildren();
@@ -157,6 +193,7 @@ if (p.get('demo') === '1') {
 			english = (m.interim || m.cues[m.cues.length - 1])?.en || '';
 			hidden = m.status.hidden;
 			shown = flow.lines(lines); // no animation for what was already there
+			shownFirst = flow.first(lines);
 			render();
 		},
 		onInterim: (m) => {
