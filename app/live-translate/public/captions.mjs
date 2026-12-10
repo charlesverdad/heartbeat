@@ -32,10 +32,40 @@ export function wrapTokens(tokens, maxChars, spaced = true) {
 	return lines;
 }
 
+// For matching words across two versions of a sentence: case and punctuation don't count.
+const key = (t) => t.toLowerCase().replace(/[.,!?;:"'“”‘’«»()\[\]…،؛؟。，！？、；：「」『』]/g, '');
+
+/**
+ * Where a new version of a sentence carries on after the words already frozen on screen. A translation is
+ * re-made each time the speaker adds words, so its early words can change; frozen words stay as shown and the
+ * new version continues after the place that matches the end of the frozen words, found near the same
+ * position (a few words either way). With no match, it carries on at the same word count.
+ */
+export function continueAfter(frozen, toks, spaced = true) {
+	if (!frozen.length) return toks;
+	const at = frozen.length;
+	const slack = Math.max(4, Math.round(at * 0.5));
+	const tk = toks.map(key);
+	for (const n of spaced ? [3, 2] : [4, 3, 2]) {
+		if (frozen.length < n) continue;
+		const anchor = frozen.slice(-n).map(key);
+		let best = -1;
+		for (let i = 0; i + n <= tk.length; i++) {
+			if (Math.abs(i + n - at) > slack) continue;
+			if (anchor.every((a, j) => a === tk[i + j]) && (best < 0 || Math.abs(i + n - at) < Math.abs(best - at))) best = i + n;
+		}
+		if (best >= 0) return toks.slice(best);
+	}
+	return toks.slice(Math.min(at, toks.length));
+}
+
 export class CaptionFlow {
-	constructor({ maxChars = 60, spaced = true, keep = 8 } = {}) {
+	// freeze: lines of a sentence still being recognised are frozen once they scroll up off the bottom line,
+	// so a re-made translation only changes the bottom line (otherwise every visible line can keep rewriting).
+	constructor({ maxChars = 60, spaced = true, keep = 8, freeze = true } = {}) {
 		this.maxChars = maxChars;
 		this.spaced = spaced;
+		this.freeze = freeze;
 		this.keep = keep; // committed lines kept in memory
 		this.reset();
 	}
@@ -43,13 +73,16 @@ export class CaptionFlow {
 	reset() {
 		this.committed = []; // array of token arrays, immutable
 		this.tail = []; // settled tokens not yet filling a whole line
-		this.interim = []; // tokens of the sentence still being recognised
+		this.interim = []; // tokens of the sentence still being recognised, after the frozen ones
+		this.frozen = []; // its first tokens, frozen in lines that have scrolled up
 	}
 
 	/** A sentence settled: its words join the settled tail; full lines get committed. */
 	addFinal(text) {
+		const toks = tokenize(text, this.spaced);
+		this.tail = this.tail.concat(this.frozen, continueAfter(this.frozen, toks, this.spaced));
 		this.interim = [];
-		this.tail = this.tail.concat(tokenize(text, this.spaced));
+		this.frozen = [];
 		const lines = wrapTokens(this.tail, this.maxChars, this.spaced);
 		// Every line but the last is full: commit it. The last line stays open for more words.
 		while (lines.length > 1) this.committed.push(lines.shift());
@@ -58,16 +91,25 @@ export class CaptionFlow {
 	}
 
 	setInterim(text) {
-		this.interim = tokenize(text, this.spaced);
+		this.interim = continueAfter(this.frozen, tokenize(text, this.spaced), this.spaced);
+		if (!this.freeze) return;
+		// Every open line but the bottom one is full: freeze the sentence's words in them.
+		const open = wrapTokens(this.tail.concat(this.frozen, this.interim), this.maxChars, this.spaced);
+		const upto = open.slice(0, -1).flat().length - this.tail.length - this.frozen.length;
+		if (upto > 0) {
+			this.frozen = this.frozen.concat(this.interim.slice(0, upto));
+			this.interim = this.interim.slice(upto);
+		}
 	}
 
 	clearInterim() {
 		this.interim = [];
+		this.frozen = [];
 	}
 
 	/** The newest n display lines, each an array of tokens. */
 	lines(n) {
-		const open = wrapTokens(this.tail.concat(this.interim), this.maxChars, this.spaced);
+		const open = wrapTokens(this.tail.concat(this.frozen, this.interim), this.maxChars, this.spaced);
 		return this.committed.concat(open).slice(-n);
 	}
 }

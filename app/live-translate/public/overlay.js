@@ -8,6 +8,7 @@
 //   interim=1        show words still being recognised (0 = only settled sentences)
 //   en=0             1 = add the English underneath, smaller
 //   pop=1            0 = no word-by-word animation
+//   freeze=1         0 = let every line of an unfinished sentence keep changing (1: only the bottom line changes)
 //   chars=auto       longest caption line in characters (default: fits the page width at this size)
 //   hold=12          seconds of silence before the text fades out (0 = never)
 //   color=ffffff     text colour (hex, no #)
@@ -45,7 +46,7 @@ document.body.dataset.pos = p.get('pos') === 'top' ? 'top' : 'bottom';
 document.body.classList.toggle('boxed', p.get('bg') === '1');
 document.documentElement.lang = lang;
 
-const flow = new CaptionFlow({ maxChars, spaced });
+const flow = new CaptionFlow({ maxChars, spaced, freeze: p.get('freeze') !== '0' });
 // The frame can be resized while captions run (the camera page narrows it beside the camera): re-fit the lines.
 addEventListener('resize', () => (flow.maxChars = fitChars()));
 let shown = []; // token lines currently on screen
