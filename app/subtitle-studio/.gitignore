@@ -3,3 +3,4 @@ node_modules/
 runner/.venv/
 runner/work/
 __pycache__/
+wrangler.deploy.jsonc

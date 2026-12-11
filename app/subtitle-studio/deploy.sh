@@ -26,10 +26,10 @@ npm test
 python3 runner/test_runner.py
 
 # wrangler.jsonc keeps a placeholder D1 id; the deploy config gets the real one.
-mkdir -p .wrangler
-sed "s/00000000-0000-0000-0000-000000000000/$D1_ID/" wrangler.jsonc > .wrangler/deploy.jsonc
+trap "rm -f wrangler.deploy.jsonc" EXIT
+sed "s/00000000-0000-0000-0000-000000000000/$D1_ID/" wrangler.jsonc > wrangler.deploy.jsonc
 W="npx --yes wrangler@4.171.1"
-$W d1 migrations apply hb-subtitle-studio --remote -c .wrangler/deploy.jsonc
-$W deploy -c .wrangler/deploy.jsonc \
+$W d1 migrations apply hb-subtitle-studio --remote -c wrangler.deploy.jsonc
+$W deploy -c wrangler.deploy.jsonc \
 	--var "ACCESS_TEAM_DOMAIN:$TEAM" \
 	--var "ACCESS_AUD:$ACCESS_AUD"
