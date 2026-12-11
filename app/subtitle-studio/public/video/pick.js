@@ -20,6 +20,7 @@ export async function mountHome(root, ctx) {
 		loadError = say(e);
 	}
 	const online = runners.some((r) => r.online);
+	const lowDisk = online && runners.filter((r) => r.online).every((r) => r.low_disk);
 	// Newest first: the runner lists Drive, but don't trust its order.
 	const items = [...recs.items].sort((a, b) => String(b.modified).localeCompare(String(a.modified)));
 
@@ -163,11 +164,13 @@ export async function mountHome(root, ctx) {
 		'p',
 		{ class: 'status', role: 'status' },
 		h('span', { class: 'dotlive' + (online ? '' : ' off') }),
-		online ? 'The church computer is on' : 'The church computer is off',
+		!online ? 'The church computer is off' : lowDisk ? 'The church computer is on, but low on disk' : 'The church computer is on',
 	);
-	const runnerNote = online
-		? null
-		: h('p', { class: 'hint', text: 'Videos from Drive, uploads and YouTube links all wait for it. Pick one anyway: it starts by itself once the computer is switched on.' });
+	const runnerNote = lowDisk
+		? h('p', { class: 'hint', text: 'It is nearly out of disk space, so new videos wait until space is cleared. Nothing is lost.' })
+		: online
+			? null
+			: h('p', { class: 'hint', text: 'Videos from Drive, uploads and YouTube links all wait for it. Pick one anyway: it starts by itself once the computer is switched on.' });
 
 	const recent = jobs.length
 		? h(

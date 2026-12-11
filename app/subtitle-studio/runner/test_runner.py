@@ -492,5 +492,408 @@ class ClientContract(unittest.TestCase):
         self.assertIn(b'"goto": "rendering"', seen[1].data)
 
 
+# ---------------------------------------------------------------- security-review fixes
+
+import contextlib, json as _json, threading  # noqa: E402
+from unittest import mock  # noqa: E402
+
+REPO = pathlib.Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO / "youtube" / "captions"))
+sys.path.insert(0, str(REPO / "youtube" / "zh_subs"))
+import redact  # noqa: E402
+
+
+class NoWait:
+    """Stands in for threading.Event: wait() returns at once, set after `runs` loop checks."""
+    def __init__(self, runs=1):
+        self.runs = runs
+
+    def is_set(self):
+        self.runs -= 1
+        return self.runs < 0
+
+    def wait(self, s=None):
+        return False
+
+
+def bare_runner(workdir, claim=None):
+    r = daemon.Runner.__new__(daemon.Runner)
+    r.workdir = pathlib.Path(workdir)
+    r.stop = NoWait()
+    r.lock = threading.Lock()
+    r.active, r.children, r.busy_heavy = set(), set(), False
+
+    class C:
+        claims = []
+        def claim(self, heavy_ok, version):
+            C.claims.append(heavy_ok)
+            return (None, None)
+        def heartbeat(self, **kw):
+            C.beat = kw
+            return {}
+        def expired(self):
+            return self.expired_ids
+        expired_ids = []
+    C.claims = []
+    r.client = C()
+    return r
+
+
+class DiskReserve(unittest.TestCase):
+    def test_heavy_stages_are_not_claimed_below_the_reserve(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = bare_runner(d)
+            with mock.patch.object(daemon, "disk_free_gb", lambda _p: 12.0):
+                r.slot_once(True, "heavy")
+                self.assertEqual(r.client.claims, [], "no claim at all: the heavy slot sits out")
+                r.slot_once(False, "light")
+                self.assertEqual(r.client.claims, [False], "network-bound stages still go ahead")
+            with mock.patch.object(daemon, "disk_free_gb", lambda _p: 80.0):
+                r.slot_once(True, "heavy")
+                self.assertEqual(r.client.claims, [False, True])
+
+    def test_reserve_is_a_setting_and_defaults_to_30(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = bare_runner(d)
+            os.environ.pop("SUBS_MIN_FREE_GB", None)
+            self.assertEqual(daemon.min_free_gb(), 30)
+            with mock.patch.object(daemon, "disk_free_gb", lambda _p: 40.0):
+                self.assertFalse(r.low_disk())
+                os.environ["SUBS_MIN_FREE_GB"] = "50"
+                try:
+                    self.assertTrue(r.low_disk())
+                    r.slot_once(True, "heavy")
+                    self.assertEqual(r.client.claims, [])
+                finally:
+                    os.environ.pop("SUBS_MIN_FREE_GB")
+
+    def test_low_disk_is_in_the_heartbeat(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = bare_runner(d)
+            for free, want in ((10.0, True), (60.0, False)):
+                r.stop = NoWait()
+                with mock.patch.object(daemon, "disk_free_gb", lambda _p, f=free: f), \
+                        mock.patch.object(daemon, "git_commit", lambda: "x"), mock.patch.object(daemon, "delivers", lambda: ["r2"]):
+                    r.heartbeat_loop()
+                self.assertIs(r.client.beat["low_disk"], want)
+                self.assertEqual(r.client.beat["disk_free_gb"], free)
+
+    def test_sweep_runs_before_giving_up(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = bare_runner(d)
+            p = pathlib.Path(d)
+            (p / "old").mkdir()
+            (p / "old" / ".done").write_text("1")
+            (p / "old" / "source.mp4").write_bytes(b"\0" * 60_000_001)
+            free = iter([5.0, 5.0, 99.0, 99.0, 99.0, 99.0])   # low, low (sweep), enough after the deletion
+            with mock.patch.object(daemon, "disk_free_gb", lambda _p: next(free)):
+                r.slot_once(True, "heavy")
+            self.assertFalse((p / "old" / "source.mp4").exists())
+            self.assertEqual(r.client.claims, [True])
+
+
+class ExpiredCleanup(unittest.TestCase):
+    def test_expired_jobs_workdirs_go_active_and_odd_ids_stay(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d)
+            r = bare_runner(d)
+            gone, busy, keep = "a" * 32, "b" * 32, "c" * 32
+            for j in (gone, busy, keep):
+                (p / j).mkdir()
+                (p / j / "source.mp4").write_bytes(b"x")
+            (p / "outside.txt").write_text("keep")
+            r.client.expired_ids = [gone, busy, "../outside.txt", "..", "short", 5, None]
+            r.active.add(busy)
+            self.assertEqual(r.cleanup_expired(), 1)
+            self.assertFalse((p / gone).exists())
+            self.assertTrue((p / busy).exists() and (p / keep).exists() and (p / "outside.txt").exists())
+
+
+class FakeUsageJob(FakeJob):
+    def __init__(self, used=0, budget=600000, **kw):
+        super().__init__(**kw)
+        self.used, self.budget, self.charged = used, budget, []
+
+    def usage(self, tokens=0):
+        self.used += tokens
+        if tokens:
+            self.charged.append(tokens)
+        return {"used": self.used, "budget": self.budget, "remaining": max(0, self.budget - self.used)}
+
+
+class TokenBudget(unittest.TestCase):
+    ENV = {"AZURE_OPENAI_ENDPOINT": "https://example.invalid/", "AZURE_OPENAI_DEPLOYMENT": "dep", "AZURE_OPENAI_KEY": "k" * 20}
+
+    def provider(self, tokens):
+        import provider as P
+        calls = []
+
+        def http(url, headers, body, timeout=0):
+            calls.append(1)
+            return 200, _json.dumps({"choices": [{"message": {"content": '{"translations": []}'}}],
+                                     "usage": {"prompt_tokens": tokens, "completion_tokens": 0}}).encode()
+        with mock.patch.dict(os.environ, self.ENV):
+            return P.make_provider("azure", http=http), calls
+
+    def test_every_paid_call_is_charged_and_the_stop_is_before_the_call(self):
+        prov, calls = self.provider(400_000)
+        jc = FakeUsageJob()
+        stages.guard(prov, jc)
+        with mock.patch.dict(os.environ, self.ENV):
+            prov.complete("s", "u")
+            prov.complete("s", "u")          # 800k used: over, but the call that crossed it finished
+            self.assertEqual(jc.charged, [400_000, 400_000])
+            with self.assertRaises(stages.BudgetExceeded) as cm:
+                prov.complete("s", "u")
+        self.assertEqual(len(calls), 2, "no third paid request was sent")
+        self.assertIn("used up its AI budget", str(cm.exception))
+
+    def test_budget_is_read_from_the_worker_so_a_restart_does_not_reset_it(self):
+        prov, calls = self.provider(10)
+        jc = FakeUsageJob(used=600_000)       # a previous run already spent it all
+        stages.guard(prov, jc)
+        with mock.patch.dict(os.environ, self.ENV):
+            with self.assertRaises(stages.BudgetExceeded):
+                prov.complete("s", "u")
+        self.assertEqual(calls, [])
+
+    def test_translating_fails_when_the_budget_is_gone_without_calling_the_model(self):
+        prov, calls = self.provider(10)
+        job = {"langs": ["fa"]}
+        ex = {"job": job, "todo": {"fa": ["s1"]},
+              "sentences": [{"sid": "s1", "start": 0, "end": 2, "kind": "speech", "text": "Hello.", "hash": "h"}]}
+        jc = FakeUsageJob(used=700_000, ex=ex)
+        with mock.patch.object(stages, "provider", lambda: prov), mock.patch.dict(os.environ, self.ENV):
+            with self.assertRaises(stages.BudgetExceeded):
+                stages.stage_translating(jc, job, pathlib.Path(tempfile.gettempdir()))
+        self.assertEqual(calls, [])
+        self.assertEqual(jc.reports, [])
+
+    def test_a_failed_budget_stage_reports_a_plain_failure(self):
+        jc = FakeUsageJob(used=700_000, ex={"job": {"langs": ["fa"]}, "todo": {"fa": ["s1"]}, "sentences": [
+            {"sid": "s1", "start": 0, "end": 2, "kind": "speech", "text": "Hello.", "hash": "h"}]})
+        prov, _ = self.provider(1)
+        with mock.patch.object(stages, "provider", lambda: prov), mock.patch.dict(os.environ, self.ENV), \
+                mock.patch.object(stages, "secrets_into_env"), \
+                mock.patch.object(stages, "Client", lambda *a: mock.Mock(job=lambda *b: jc)), \
+                mock.patch.object(stages, "keychain_token", lambda n: "t"), \
+                mock.patch.object(sys, "argv", ["stages.py", "translating", "j", "1", "--base", "http://x", "--name", "n", "--workdir", tempfile.gettempdir()]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            stages.main()
+        stage, kw = jc.reports[-1]
+        self.assertEqual((stage, kw["ok"]), ("translating", False))
+        self.assertIn("AI budget", kw["error"])
+
+    def test_client_usage_posts_the_epoch_and_tokens(self):
+        seen = []
+
+        class Res(io.BytesIO):
+            status, headers = 200, {"content-type": "application/json"}
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def opener(req, timeout=None):
+            seen.append(req)
+            return Res(b'{"used": 5, "budget": 9, "remaining": 4}')
+        jc = client.Client("https://x.test", "tok", opener=opener).job("j1", 4)
+        self.assertEqual(jc.usage(5)["remaining"], 4)
+        self.assertTrue(seen[0].full_url.endswith("/video/api/runner/jobs/j1/usage"))
+        self.assertEqual(_json.loads(seen[0].data), {"epoch": 4, "tokens": 5})
+
+
+class Redaction(unittest.TestCase):
+    TOKEN = "ya29.a0AfH6SMBabcdefghijklmnopqrstuvwxyz0123456789"
+    REFRESH = "1//0gABCDEFGHIJKLMNOPQRSTUVWXYZabcdefgh"
+    CREDS = '{"token": "%s", "refresh_token": "%s", "client_secret": "GOCSPX-abcdefghijklmnopqrstuvwxyz"}' % (TOKEN, REFRESH)
+
+    def failing(self):
+        try:
+            subprocess.run([sys.executable, "-c", "import sys; sys.exit(3)", self.CREDS], check=True)
+        except subprocess.CalledProcessError as e:
+            return e
+
+    def test_a_failed_subprocess_loses_its_argv(self):
+        e = self.failing()
+        self.assertIn("ya29", str(e))                         # the problem being solved
+        msg = redact.safe_message(e)
+        for secret in (self.TOKEN, self.REFRESH, "GOCSPX", "client_secret"):
+            self.assertNotIn(secret, msg)
+        self.assertEqual(msg, f"{os.path.basename(sys.executable)} failed (exit 3)")
+        self.assertNotIn("ya29", redact.redact(str(e)))
+        self.assertNotIn(self.REFRESH, redact.redact(str(e)))
+
+    def test_token_shapes_and_env_secrets(self):
+        with mock.patch.dict(os.environ, {"AZURE_OPENAI_KEY": "azure-key-value-123456"}):
+            out = redact.redact("auth failed: Authorization: Bearer abcdefghijklmnop1234 key=azure-key-value-123456 "
+                                "api_key: s3cr3tvalue x-api-key=zzzzzzzzzz sk-abcdefghijklmnop0123 "
+                                "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl")
+        for secret in ("abcdefghijklmnop1234", "azure-key-value", "s3cr3tvalue", "zzzzzzzzzz", "sk-abcdef", "eyJhbGci"):
+            self.assertNotIn(secret, out)
+        self.assertIn("auth failed", out)
+
+    def test_ordinary_messages_survive(self):
+        for m in ("the Drive file is not a video", "no runner token in the keychain for 'mini': run scripts/add-runner.sh mini",
+                  "the video is 5.0 hours long; the most allowed is 4 hours", "/Users/x/Library/hb/" + "a" * 32 + "/fetching.log"):
+            self.assertEqual(redact.redact(m), m)
+
+    def test_long_messages_are_cut_short(self):
+        self.assertLessEqual(len(redact.safe_message(RuntimeError("word " * 500))), 300)
+
+    def test_a_stage_crash_reports_only_a_safe_message_and_logs_a_redacted_traceback(self):
+        e = self.failing()
+        jc = FakeJob({"job": {"id": "j"}})
+
+        def boom(*_):
+            raise e
+        out = io.StringIO()
+        with mock.patch.dict(stages.STAGES, {"fetching": boom}), mock.patch.object(stages, "secrets_into_env"), \
+                mock.patch.object(stages, "Client", lambda *a: mock.Mock(job=lambda *b: jc)), \
+                mock.patch.object(stages, "keychain_token", lambda n: "t"), \
+                mock.patch.object(sys, "argv", ["stages.py", "fetching", "j", "1", "--base", "http://x", "--name", "n", "--workdir", tempfile.gettempdir()]), \
+                contextlib.redirect_stdout(out):
+            stages.main()
+        stage, kw = jc.reports[-1]
+        self.assertFalse(kw["ok"])
+        self.assertNotIn(self.REFRESH, kw["error"])
+        self.assertNotIn("ya29", kw["error"])
+        self.assertLess(len(kw["error"]), 300)
+        for secret in (self.REFRESH, self.TOKEN, "GOCSPX"):
+            self.assertNotIn(secret, out.getvalue())
+        self.assertIn("Traceback", out.getvalue())
+
+    def test_the_daemons_crash_report_is_redacted_and_short(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d)
+            r = bare_runner(d)
+            r.args = mock.Mock(base="http://x", name="n")
+            job_dir = p / ("d" * 32)
+            job_dir.mkdir()
+            (job_dir / "fetching.log").write_text("x" * 2000 + f"\nCommand '['security', '-w', '{self.CREDS}']' returned non-zero exit status 1.\n")
+            jc = FakeJob()
+            jc.renew = lambda: None
+            r.client = mock.Mock(job=lambda *a: jc)
+            real_popen = subprocess.Popen
+            with mock.patch.object(subprocess, "Popen", lambda *a, **k: real_popen([sys.executable, "-c", "import sys; sys.exit(5)"])):
+                r.run_stage({"id": "d" * 32, "state": "fetching"}, 1)
+            stage, kw = jc.reports[-1]
+            self.assertFalse(kw["ok"])
+            self.assertIn("crashed (exit 5)", kw["error"])
+            self.assertNotIn("ya29", kw["error"])
+            self.assertNotIn("GOCSPX", kw["error"])
+            self.assertLess(len(kw["error"]), 450)
+
+
+class KeychainStdin(unittest.TestCase):
+    def setUp(self):
+        import yt_captions
+        self.yc = yt_captions
+
+    def test_secrets_reach_security_on_stdin_never_in_argv(self):
+        value = '{"refresh_token": "1//0gSECRETSECRETSECRETSECRET", "client_secret": "GOCSPX-xyz"}'
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+            self.yc.kc_set("oauth-token", value)
+        argv, kw = run.call_args.args[0], run.call_args.kwargs
+        self.assertEqual(argv, ["security", "-i"])
+        self.assertNotIn("SECRETSECRET", " ".join(argv))
+        self.assertIn(value.encode().hex(), kw["input"])
+        self.assertTrue(kw["input"].startswith("add-generic-password -U -s heartbeat-youtube -a oauth-token -X "))
+        self.assertNotIn("SECRETSECRET", kw["input"], "hex, not text: nothing for a quoting bug to split")
+
+    def test_a_failed_write_raises_without_the_secret(self):
+        value = "1//0gSECRETSECRETSECRETSECRET"
+        for rc, err in ((1, ""), (0, "security: SecKeychainItemCreateFromContent failed")):
+            with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], rc, "", err)):
+                with self.assertRaises(RuntimeError) as cm:
+                    self.yc.kc_set("oauth-token", value)
+            self.assertNotIn("SECRETSECRET", str(cm.exception))
+            self.assertNotIn(value.encode().hex(), str(cm.exception))
+
+    def test_no_secret_is_passed_with_dash_w_anywhere_in_the_service_code(self):
+        for f in (REPO / "youtube" / "captions" / "yt_captions.py", HERE_FILE.parent / "stages.py", HERE_FILE.parent / "daemon.py",
+                  HERE_FILE.parent / "client.py"):
+            for n, line in enumerate(f.read_text().splitlines(), 1):
+                if "add-generic-password" in line and not line.lstrip().startswith(("#", '"""')) and "-w" in line:
+                    self.fail(f"{f.name}:{n} writes a secret with -w: {line.strip()}")
+
+
+HERE_FILE = pathlib.Path(__file__).resolve()
+
+
+class YouTubeBounds(unittest.TestCase):
+    JOB = {"source_kind": "youtube", "source_id": "aaaaaaaaaaa"}
+
+    def run_fetch(self, duration, work):
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen["probe"] = cmd
+            return subprocess.CompletedProcess(cmd, 0, duration, "")
+
+        def fake_bounded(cmd, timeout, **kw):
+            seen["cmd"], seen["timeout"], seen["kw"] = cmd, timeout, kw
+            (pathlib.Path(work) / "tmp-yt.mp4").write_bytes(b"v")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with mock.patch.object(subprocess, "run", fake_run), mock.patch.object(stages, "run_bounded", fake_bounded):
+            try:
+                seen["result"] = stages.fetch_source(self.JOB, pathlib.Path(work), None)
+            except RuntimeError as e:
+                seen["error"] = str(e)
+        return seen
+
+    def test_download_has_size_length_and_time_limits(self):
+        with tempfile.TemporaryDirectory() as d:
+            s = self.run_fetch("5400.0\n", d)
+        cmd = s["cmd"]
+        self.assertEqual(cmd[cmd.index("--max-filesize") + 1], "12G")
+        self.assertEqual(cmd[cmd.index("--match-filter") + 1], "duration<=14400")
+        self.assertEqual(s["timeout"], 7200)
+        self.assertIsNotNone(s["kw"]["watch"])
+
+    def test_limits_are_settings(self):
+        env = {"SUBS_YT_MAX_FILESIZE": "2G", "SUBS_YT_TIMEOUT_S": "60", "SUBS_MAX_SOURCE_HOURS": "1"}
+        with mock.patch.dict(os.environ, env), tempfile.TemporaryDirectory() as d:
+            s = self.run_fetch("1800", d)
+        self.assertIn("2G", s["cmd"])
+        self.assertIn("duration<=3600", s["cmd"])
+        self.assertEqual(s["timeout"], 60)
+
+    def test_a_video_over_four_hours_is_never_downloaded(self):
+        with tempfile.TemporaryDirectory() as d:
+            s = self.run_fetch("14401", d)
+        self.assertNotIn("cmd", s)
+        self.assertIn("hours long", s["error"])
+
+    def test_unknown_length_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            s = self.run_fetch("NA\n", d)
+        self.assertNotIn("cmd", s)
+        self.assertIn("did not say how long", s["error"])
+
+    def test_run_bounded_kills_on_timeout_and_on_growth(self):
+        with tempfile.TemporaryDirectory() as d:
+            t0 = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                stages.run_bounded([sys.executable, "-c", "import time; time.sleep(60)"], timeout=0.5, poll=0.1)
+            self.assertLess(time.monotonic() - t0, 10)
+            f = pathlib.Path(d) / "tmp-yt.part"
+            code = f"import time; open({str(f)!r}, 'wb').write(b'x' * 5000); time.sleep(60)"
+            with self.assertRaises(RuntimeError) as cm:
+                stages.run_bounded([sys.executable, "-c", code], timeout=30, watch=lambda: [f], max_bytes=1000, poll=0.1)
+            self.assertIn("grew past", str(cm.exception))
+            r = stages.run_bounded([sys.executable, "-c", "print('hi')"], timeout=10)
+            self.assertEqual(r.stdout.strip(), "hi")
+            with self.assertRaises(subprocess.CalledProcessError):
+                stages.run_bounded([sys.executable, "-c", "import sys; sys.exit(2)"], timeout=10)
+
+    def test_size_parser(self):
+        self.assertEqual(stages.size_bytes("12G"), 12 * 1024 ** 3)
+        self.assertEqual(stages.size_bytes("500M"), 500 * 1024 ** 2)
+        with self.assertRaises(ValueError):
+            stages.size_bytes("lots")
+
+    def test_version_moved_for_the_protocol_change(self):
+        self.assertGreater(daemon.version_tuple(daemon.VERSION), daemon.version_tuple("0.2.0"))
+
+
 if __name__ == "__main__":
     unittest.main()

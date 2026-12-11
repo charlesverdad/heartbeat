@@ -5,10 +5,21 @@ All paths are under `/video`.
 | Path | Auth | Caller |
 |---|---|---|
 | `/video/api/*` | Cloudflare Access JWT, plus an `Origin` check on mutations | Pages |
-| `/video/api/runner/*` | `Authorization: Bearer <runner token>` | Runner daemons |
+| `/video/api/runner` and `/video/api/runner/*` | `Authorization: Bearer <runner token>` | Runner daemons |
+
+The runner area is the exact path `/video/api/runner` and everything under it. The Worker
+answers it with runner auth or 404 and never looks at an Access JWT there (Access is bypassed
+for this prefix at the edge, so a JWT proves nothing).
 
 JSON in and out. Errors look like `{error, code}`, with HTTP status 400, 401, 403,
 404, 409 (conflict or stale epoch), 413 or 429.
+
+**429 limits** (`POST /api/jobs` and `POST /api/uploads`): `{error, code}` with a plain-words `error`
+the page shows as is. `code: 'job_limit'` is more than `MAX_OPEN_JOBS` (3) unfinished jobs (not
+`done`, not `failed`), more than `MAX_JOBS_PER_USER_DAY` (10) new jobs by this Access user in the last
+24 hours, or more than `MAX_JOBS_PER_DAY` (20) by everyone. `code: 'storage_limit'` is an upload that
+would take uploads in progress plus kept uploaded sources past `MAX_STORAGE_GB` (40). Starting an
+upload and cancelling it still counts toward the daily limits. These are Worker vars (`wrangler.jsonc`).
 
 ## Job states
 
@@ -32,7 +43,7 @@ state with `lease_until = 0`, so it becomes claimable.
 |---|---|---|---|
 | GET | `/api/jobs` | | `{jobs:[summary]}`, newest first, 50 |
 | POST | `/api/jobs` | `{source:{kind:'drive'\|'upload'\|'youtube', id}, title, date?}` | `{job}` (state `queued`) |
-| GET | `/api/jobs/:id` | | `{job, runner_online, delivers, video}`. `delivers` is what the online runners report they can deliver to (`"r2"`, `"drive"`; `[]` when none is online). `video` is the newest stored video, `{rev, key, name, size, md5, at, current}`, or null |
+| GET | `/api/jobs/:id` | | `{job, runner_online, runner_low_disk, delivers, video}`. `runner_low_disk` is true when every online runner reports it is under its disk reserve (heavy stages wait). `delivers` is what the online runners report they can deliver to (`"r2"`, `"drive"`; `[]` when none is online). `video` is the newest stored video, `{rev, key, name, size, md5, at, current}`, or null |
 | DELETE | `/api/jobs/:id/video` | | `{deleted, changed}`. Allowed in `done`. Removes the stored videos from R2; the receipts stay, marked `deleted` |
 | GET | `/api/jobs/:id/sentences` | | `{rev, sentences:[{sid, start, end, kind, text, base, hash, suggest?, edited_by?, tr?:{fa?, zh?}}]}` |
 | POST | `/api/jobs/:id/edits` | `{edits:[{sid, field:'en'\|'fa'\|'zh'\|'kind', text, base_hash, en_hash?}]}` | `{rev, applied:[sid], conflicts:[{sid, field, current}]}`. `en_hash` is required for `fa`/`zh` (see below) |
@@ -49,7 +60,7 @@ state with `lease_until = 0`, so it becomes claimable.
 | DELETE | `/api/uploads/:job` | | `{ok}`. Aborts the R2 upload and deletes the job. Allowed only while `uploading` (409 once complete) |
 | GET | `/api/recordings` | | `{items:[{id, name, size, duration?, modified}]}`, the latest Drive listing the runner reported |
 | GET | `/api/words` | | `{words:[{from?, to, added_by, at}]}` |
-| GET | `/api/runners` | | `{runners:[{name, version, last_seen, online}]}` |
+| GET | `/api/runners` | | `{runners:[{name, version, git_commit, busy_heavy, disk_free_gb, low_disk, last_seen, revoked, online}]}` |
 
 `style` is
 
@@ -70,8 +81,10 @@ language. `langs` is derived from `subs`.
 
 | Method | Path | Body | Returns |
 |---|---|---|---|
-| POST | `/api/runner/heartbeat` | `{version, commit, busy_heavy:bool, disk_free_gb, delivers?:['r2'\|'drive']}` | `{ok, min_version}`. `delivers` is the runner's configured delivery targets (`SUBS_DELIVER_TO`); the page shows Drive only while an online runner reports it |
+| POST | `/api/runner/heartbeat` | `{version, commit, busy_heavy:bool, disk_free_gb, low_disk:bool, delivers?:['r2'\|'drive']}` | `{ok, min_version}`. `low_disk` is the runner saying it is under `SUBS_MIN_FREE_GB` (default 30) and takes no heavy stage. Each heartbeat also expires idle jobs (below). `delivers` is the runner's configured delivery targets (`SUBS_DELIVER_TO`); the page shows Drive only while an online runner reports it |
 | POST | `/api/runner/claim` | `{heavy_ok:bool}` | `{job, epoch}` or 204 when there is nothing to claim. With `heavy_ok=false`, only `translating` and `delivering` are claimable |
+| POST | `/api/runner/jobs/:id/usage` | `{epoch, tokens}` | `{used, budget, remaining}`. Adds `tokens` (LLM input + output, an integer 0 to 10 million) to the job's persistent total in D1, fenced by the epoch (409 `stale_epoch`). `tokens: 0` just reads it. The budget is `JOB_TOKEN_BUDGET` (600,000). The runner reads it when a stage starts, checks `remaining > 0` before every paid call (resolver, each translation batch and retry) and reports each call's tokens; when it is used up the stage fails with a plain error. Retrying a job does not reset it |
+| GET | `/api/runner/expired` | | `{ids:[job id]}`: jobs the Worker marked `failed` with `error: 'expired'` in the last 60 days. The runner deletes those jobs' working folders |
 | POST | `/api/runner/jobs/:id/renew` | `{epoch}` | 200, or 409 when the lease is lost (the runner must kill its stage) |
 | POST | `/api/runner/jobs/:id/report` | `{epoch, stage, ok, progress?, error?, data?, goto?}` | `{job}`. `ok:true` with `stage == state` advances the job. `progress` (0–1) and `data` only update the job (`data` is merged key by key, e.g. `qa`, `usage:{input_tokens, output_tokens}`). `goto` (with `ok:true` only): `stage:'rendering'` + `goto:'check'` (text problems found; `render_rev` becomes null) or `stage:'delivering'` + `goto:'rendering'` (rendered file missing; `render_rev` kept). Anything else is 400 |
 | PUT | `/api/runner/jobs/:id/artifact/*key` | bytes, header `X-Epoch` | `{key, size}`. The epoch is stored with the object; an object written at a higher epoch is never overwritten (409 `stale_epoch`) |
@@ -102,6 +115,14 @@ The receipt is a `deliveries` row `(job, 'r2', '', rev)` with `key`, `size`, `md
 It is written only by these calls: the generic `/delivery` call refuses `kind:'r2'`. The whole-file
 MD5 is the runner's, recorded with the object; each part's MD5 was verified on arrival, and the
 total size is checked at completion.
+
+### Idle expiry
+
+A job that is not `done` or `failed` and has not been touched for `JOB_IDLE_DAYS` (14) becomes
+`failed` with `error: 'expired'` and no `failed_stage`, so it cannot be retried. The Worker does this
+on each runner heartbeat. For an uploaded source it also deletes the R2 object and the upload row, so
+the space stops counting against `MAX_STORAGE_GB`. The runner then removes the job's working folder
+(`GET /api/runner/expired`, hourly). The page says "left for too long and has been cleared".
 
 ## Epoch fencing
 

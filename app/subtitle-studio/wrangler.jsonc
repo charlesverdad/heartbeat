@@ -15,7 +15,18 @@
 		"ACCESS_TEAM_DOMAIN": "",
 		"ACCESS_AUD": "",
 		// Runners older than this are refused work (bump when the runner protocol changes).
-		"MIN_RUNNER_VERSION": "0.2.0"
+		"MIN_RUNNER_VERSION": "0.3.0",
+		// Job, spend and storage limits (decided by Opus 5.5; see DESIGN.md "Security review").
+		// Unfinished = not done and not failed.
+		"MAX_OPEN_JOBS": "3",
+		"MAX_JOBS_PER_USER_DAY": "10",
+		"MAX_JOBS_PER_DAY": "20",
+		// LLM tokens (input + output, every call) one job may use in total.
+		"JOB_TOKEN_BUDGET": "600000",
+		// Uploads in progress plus kept uploaded sources in R2.
+		"MAX_STORAGE_GB": "40",
+		// Unfinished jobs untouched this long are marked failed ("expired").
+		"JOB_IDLE_DAYS": "14"
 	},
 	"observability": { "enabled": true }
 }

@@ -39,17 +39,21 @@ def kc_get(account):
 
 
 def kc_set(account, value):
-    subprocess.run(["security", "add-generic-password", "-U",
-                    "-s", SERVICE, "-a", account, "-w", value],
-                   check=True, capture_output=True)
+    """Write a secret to the login keychain. The value goes to `security -i` on stdin (hex, so no
+    quoting can go wrong), never into argv, where any local process could read it with `ps` and
+    where a CalledProcessError would carry it into logs and job errors. `security -i` exits 0
+    even when its command failed, so failure is read from its output."""
+    line = f"add-generic-password -U -s {SERVICE} -a {account} -X {value.encode('utf-8').hex()}\n"
+    r = subprocess.run(["security", "-i"], input=line, capture_output=True, text=True)
+    if r.returncode or "security:" in (r.stderr or "") or "returned" in (r.stderr or ""):
+        raise RuntimeError(f"could not write {SERVICE}/{account} to the keychain (security exited {r.returncode})")
 
 
 def kc_help():
     return (f"Store the OAuth client first. In Google Cloud Console create an OAuth\n"
             f"client of type *Desktop app* for a project with the YouTube Data API v3\n"
             f"enabled, download the JSON, then (this does not go through the model):\n\n"
-            f"  security add-generic-password -U -s {SERVICE} -a {ACC_CLIENT} \\\n"
-            f"      -w \"$(cat ~/Downloads/client_secret_XXXX.json)\"\n\n"
+            f"  python3 yt_captions.py store-client ~/Downloads/client_secret_XXXX.json\n\n"
             f"Then run:  yt_captions.py auth")
 
 
@@ -223,6 +227,9 @@ if __name__ == "__main__":
     a = sub.add_parser("auth", help="one-time OAuth", description=kc_help(),
                        formatter_class=argparse.RawDescriptionHelpFormatter)
 
+    sc = sub.add_parser("store-client", help="put the downloaded OAuth client JSON in the keychain (via stdin)")
+    sc.add_argument("json_file")
+
     l = sub.add_parser("list", help="show a video's caption tracks")
     l.add_argument("video_id")
 
@@ -249,6 +256,11 @@ if __name__ == "__main__":
 
     if args.cmd == "auth":
         do_auth(); sys.exit(0)
+    if args.cmd == "store-client":
+        text = pathlib.Path(args.json_file).expanduser().read_text(encoding="utf-8")
+        json.loads(text)                       # fail here, not at the first upload
+        kc_set(ACC_CLIENT, text.strip())
+        print(f"OAuth client stored in the keychain under {SERVICE}/{ACC_CLIENT}"); sys.exit(0)
 
     yt = client()
     if args.cmd == "list":

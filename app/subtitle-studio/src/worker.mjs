@@ -9,6 +9,7 @@ import { verifyAccess } from './access.mjs';
 import { HttpError, json, readJson, randomId, sha256hex, safeEqual, validateStyle, checkKey, YOUTUBE_ID, DRIVE_ID } from './util.mjs';
 import * as S from './store.mjs';
 import * as D from './delivery.mjs';
+import * as L from './limits.mjs';
 
 const BASE = '/video';
 const MAX_UPLOAD = 8 * 1024 ** 3;
@@ -33,7 +34,9 @@ export async function route(request, env, ctx, now = Date.now()) {
 	if (path !== BASE && !path.startsWith(BASE + '/')) throw new HttpError(404, 'not found');
 	path = path.slice(BASE.length) || '/';
 
-	if (path.startsWith('/api/runner/')) return runnerApi(request, env, path.slice('/api/runner'.length), now);
+	// The runner area is the exact root and everything under it: runner token or 404, never the
+	// Access JWT path (terraform bypasses Access for this prefix, so a JWT here proves nothing).
+	if (path === '/api/runner' || path.startsWith('/api/runner/')) return runnerApi(request, env, path.slice('/api/runner'.length) || '/', now);
 
 	const who = await verifyAccess(request, env);
 	if (!who) throw new HttpError(401, 'sign in through Cloudflare Access');
@@ -77,13 +80,19 @@ async function pageApi(request, env, path, who, now) {
 	}
 	if (path === '/jobs' && method === 'POST') {
 		const body = await readJson(request);
-		const job = await createJob(db, body, who.email, now);
+		const job = await createJob(env, body, who.email, now);
 		return json({ job: S.publicJob(job) }, 201);
 	}
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})$/)) && method === 'GET') {
 		const job = await S.getJob(db, r[1]);
 		const online = await onlineRunners(db, now);
-		return json({ job: S.publicJob(job), runner_online: online.length > 0, delivers: deliverTargets(online), video: await D.latestVideo(db, job) });
+		return json({
+			job: S.publicJob(job),
+			runner_online: online.length > 0,
+			runner_low_disk: online.length > 0 && online.every((x) => x.low_disk),
+			delivers: deliverTargets(online),
+			video: await D.latestVideo(db, job),
+		});
 	}
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/video$/)) && method === 'DELETE') {
 		const job = await S.getJob(db, r[1]);
@@ -155,14 +164,14 @@ async function pageApi(request, env, path, who, now) {
 		return json({ words: results });
 	}
 	if (path === '/runners' && method === 'GET') {
-		const { results } = await db.prepare('SELECT name, version, git_commit, busy_heavy, disk_free_gb, last_seen, revoked FROM runners').all();
+		const { results } = await db.prepare('SELECT name, version, git_commit, busy_heavy, disk_free_gb, low_disk, last_seen, revoked FROM runners').all();
 		return json({ runners: results.map((x) => ({ ...x, online: !x.revoked && now - (x.last_seen || 0) < ONLINE_MS })) });
 	}
 	throw new HttpError(404, 'not found');
 }
 
 async function onlineRunners(db, now) {
-	const { results } = await db.prepare('SELECT name, delivers FROM runners WHERE revoked = 0 AND last_seen > ?').bind(now - ONLINE_MS).all();
+	const { results } = await db.prepare('SELECT name, delivers, low_disk FROM runners WHERE revoked = 0 AND last_seen > ?').bind(now - ONLINE_MS).all();
 	return results;
 }
 
@@ -182,7 +191,8 @@ function deliverTargets(runners) {
 	return [...out].sort();
 }
 
-async function createJob(db, body, email, now) {
+async function createJob(env, body, email, now) {
+	const db = env.DB;
 	const src = body.source || {};
 	const title = String(body.title || '').trim().slice(0, 200);
 	if (!title) throw new HttpError(400, 'title');
@@ -199,10 +209,15 @@ async function createJob(db, body, email, now) {
 		throw new HttpError(400, 'source.kind must be drive or youtube (uploads go through /uploads)');
 	}
 	const id = randomId();
-	await db
-		.prepare(`INSERT INTO jobs (id, title, date, source_kind, source_id, state, created_by, created_at, updated_at) VALUES (?,?,?,?,?, 'fetching', ?,?,?)`)
-		.bind(id, title, date, src.kind, src.id, email, now, now)
-		.run();
+	// The limits are in the INSERT's WHERE, so counting and inserting cannot be split by a second request.
+	const adm = L.admissionSql(env, email, now);
+	const [made] = await db.batch([
+		db
+			.prepare(`INSERT INTO jobs (id, title, date, source_kind, source_id, state, created_by, created_at, updated_at) SELECT ?,?,?,?,?, 'fetching', ?,?,? WHERE ${adm.sql}`)
+			.bind(id, title, date, src.kind, src.id, email, now, now, ...adm.args),
+		L.startRowStmt(db, id, email, now),
+	]);
+	if (!made.meta.changes) throw (await L.refusal(db, env, email, now)) ?? new HttpError(429, 'Too many videos are being started right now. Try again in a minute.', 'job_limit');
 	return S.getJob(db, id);
 }
 
@@ -214,11 +229,15 @@ async function startUpload(request, env, who, now) {
 	if (!ext) throw new HttpError(400, 'MP4 or MOV files only');
 	const title = String(body.title || body.name).trim().slice(0, 200);
 	const date = body.date && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : null;
+	// Refuse early (before opening anything in R2), then again atomically in the INSERT.
+	const early = await L.refusal(env.DB, env, who.email, now, size);
+	if (early) throw early;
 	const id = randomId();
 	const key = r2Key(id, `source.${ext}`);
 	const mp = await env.MEDIA.createMultipartUpload(key);
-	await env.DB.batch([
-		env.DB.prepare(`INSERT INTO jobs (id, title, date, source_kind, source_id, state, created_by, created_at, updated_at) VALUES (?,?,?, 'upload', ?, 'uploading', ?,?,?)`).bind(
+	const adm = L.admissionSql(env, who.email, now, size);
+	const [made] = await env.DB.batch([
+		env.DB.prepare(`INSERT INTO jobs (id, title, date, source_kind, source_id, state, created_by, created_at, updated_at) SELECT ?,?,?, 'upload', ?, 'uploading', ?,?,? WHERE ${adm.sql}`).bind(
 			id,
 			title,
 			date,
@@ -226,9 +245,20 @@ async function startUpload(request, env, who, now) {
 			who.email,
 			now,
 			now,
+			...adm.args,
 		),
-		env.DB.prepare('INSERT INTO uploads (job, upload_id, r2_key, size) VALUES (?,?,?,?)').bind(id, mp.uploadId, key, size),
+		L.startRowStmt(env.DB, id, who.email, now),
+		env.DB.prepare('INSERT INTO uploads (job, upload_id, r2_key, size) SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM jobs WHERE id = ?)').bind(id, mp.uploadId, key, size, id),
 	]);
+	if (!made.meta.changes) {
+		// Lost a race for the last slot: undo what R2 opened.
+		try {
+			await env.MEDIA.resumeMultipartUpload(key, mp.uploadId).abort();
+		} catch {
+			// already gone
+		}
+		throw (await L.refusal(env.DB, env, who.email, now, size)) ?? new HttpError(429, 'Too many videos are being started right now. Try again in a minute.', 'job_limit');
+	}
 	return json({ job_id: id, part_size: PART_SIZE, parts: Math.ceil(size / PART_SIZE) }, 201);
 }
 
@@ -365,10 +395,20 @@ async function runnerApi(request, env, path, now) {
 	if (path === '/heartbeat' && method === 'POST') {
 		const b = await readJson(request);
 		await db
-			.prepare('UPDATE runners SET version = ?, git_commit = ?, busy_heavy = ?, disk_free_gb = ?, last_seen = ?, delivers = COALESCE(?, delivers) WHERE name = ?')
-			.bind(String(b.version || '').slice(0, 40), String(b.commit || '').slice(0, 64), b.busy_heavy ? 1 : 0, Number(b.disk_free_gb) || null, now, Array.isArray(b.delivers) ? JSON.stringify(b.delivers.filter((x) => ['r2', 'drive'].includes(x))) : null, runner.name)
+			.prepare('UPDATE runners SET version = ?, git_commit = ?, busy_heavy = ?, disk_free_gb = ?, low_disk = ?, last_seen = ?, delivers = COALESCE(?, delivers) WHERE name = ?')
+			.bind(String(b.version || '').slice(0, 40), String(b.commit || '').slice(0, 64), b.busy_heavy ? 1 : 0, Number(b.disk_free_gb) || null, b.low_disk ? 1 : 0, now, Array.isArray(b.delivers) ? JSON.stringify(b.delivers.filter((x) => ['r2', 'drive'].includes(x))) : null, runner.name)
 			.run();
+		try {
+			await L.expireIdle(env, now); // idle unfinished jobs become failed "expired"
+		} catch (e) {
+			console.error('expireIdle', e?.message || e); // never costs the heartbeat
+		}
 		return json({ ok: true, min_version: env.MIN_RUNNER_VERSION || null });
+	}
+	if (path === '/expired' && method === 'GET') {
+		// Jobs the Worker expired: the runner deletes their working folders.
+		const { results } = await db.prepare(`SELECT id FROM jobs WHERE state = 'failed' AND error = 'expired' AND updated_at > ? ORDER BY updated_at DESC LIMIT 500`).bind(now - 60 * L.DAY_MS).all();
+		return json({ ids: results.map((r) => r.id) });
 	}
 	if (path === '/claim' && method === 'POST') {
 		const b = await readJson(request);
@@ -407,6 +447,17 @@ async function runnerApi(request, env, path, now) {
 		const b = await readJson(request);
 		const job = await S.report(db, id, runner.name, b, now);
 		return json({ job: S.publicJob(job) });
+	}
+	if (rest === 'usage' && method === 'POST') {
+		// {epoch, tokens}: add tokens (input + output) to the job's persistent total, fenced.
+		// tokens 0 just reads the budget. The runner stops paid calls when remaining reaches 0.
+		const b = await readJson(request);
+		const job = await S.fenced(db, id, runner.name, b.epoch);
+		const tokens = Number(b.tokens ?? 0);
+		if (!Number.isInteger(tokens) || tokens < 0 || tokens > 10_000_000) throw new HttpError(400, 'tokens');
+		const used = await S.addUsage(db, job, tokens);
+		const budget = L.limit(env, 'JOB_TOKEN_BUDGET');
+		return json({ used, budget, remaining: Math.max(0, budget - used) });
 	}
 	if (rest === 'export' && method === 'GET') {
 		const job = await S.fenced(db, id, runner.name, request.headers.get('x-epoch'));

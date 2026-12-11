@@ -41,7 +41,7 @@
   kill, MD5 delivery, straddling sentences kept). Re-ran the local E2E on the new contract: pass,
   usage reported; wiped the runner's job folder then restyled → re-fetched from R2, re-burned, delivered -r1.
 - Still open: UI (design canvas unchanged since version 1796910819-eea3; Video-Deliver board not drawn),
-  provider eval, burn A/B timing, per-job spend cap and job rate limit (usage reported, not capped).
+  provider eval, burn A/B timing. (The per-job spend cap and job rate limit are done: see Security review.)
 
 ## R2 delivery (2026-12-11, Sonnet-5.5)
 The user finds giving the runner Drive access too sensitive, so the burned MP4 now goes to the service's own R2
@@ -94,3 +94,18 @@ frames + audio exist), Vazirmatn/Noto Sans TC webfonts in the preview (system st
 The Drive "link" is a path (runner reports `gdrive:folder/file`), shown with a Copy button.
 Verified locally (wrangler dev :8795, seeded D1/R2 in a scratch dir): all screens at 1440 and 820 wide, upload,
 edit conflict, replace, publish, retry display. Not exercised: a real runner end to end with this UI.
+
+## Security review fixes (2026-12-11, Sonnet-5.5; reviews by GLM-5.2 and gpt-6-astra)
+Fixed before the first production deploy; details and the limit table are in DESIGN.md "Security review".
+- Worker: job and storage limits in the creating INSERT (`src/limits.mjs`), per-job token budget
+  (`jobs.tokens_used`, `POST /runner/jobs/:id/usage`), idle expiry on heartbeat, runner root routing,
+  JWKS refresh coalescing and throttling, DEV_NO_ACCESS guard. Migration `0005_limits.sql` (apply
+  before deploying the Worker; it is additive). Worker vars in `wrangler.jsonc`.
+- Runner VERSION 0.3.0, MIN_RUNNER_VERSION 0.3.0 (new `/usage` and `/expired` endpoints, `low_disk` in the
+  heartbeat): update and restart the runner first, then deploy. Disk reserve, YouTube bounds, 4 h source cap, expired-folder
+  cleanup, token guard, `runner/redact.py`, keychain writes on stdin.
+- UI: 429 `job_limit` / `storage_limit` messages, "low on disk" notes, "expired" card.
+- Tests: Worker `test/limits.test.mjs`, runner tests in `runner/test_runner.py`, `youtube/zh_subs/test_pipeline.py`.
+- To store the YouTube OAuth client from now on: `python3 youtube/captions/yt_captions.py store-client <client_secret.json>`.
+- After deploy, check by hand: `curl -i https://live-translate.heartbeatchurch.com.au/video/api/runner` (expect 401
+  "runner token", not an Access page) and a page route without credentials.

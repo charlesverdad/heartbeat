@@ -16,12 +16,21 @@ Working files, all in `workdir`:
 Times are seconds into the WHOLE recording (offset 0). The sermon span is a
 separate decision (see guess_span), applied later by build_bilingual.build_cues.
 """
-import argparse, hashlib, json, pathlib, re, subprocess, sys
+import argparse, hashlib, json, os, pathlib, re, subprocess, sys
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import asr, asr_suspects, filter_song, sentences as sentmod
 
 SILENT_LUFS = -50.0      # a real service integrates near -20; silence gates out at -70
 TRUNCATED   = 0.02       # more than 2% shorter than expected is a cut-off download
+
+# A recording longer than this is refused (SUBS_MAX_SOURCE_HOURS, default 4): a wrong or hostile
+# link must not tie the church computer up for a day. Sermon services run well under two hours.
+def max_source_seconds():
+    try:
+        h = float(os.environ.get("SUBS_MAX_SOURCE_HOURS", "4"))
+    except ValueError:
+        h = 4.0
+    return (h if h > 0 else 4.0) * 3600
 
 class SourceError(ValueError):
     """The source recording is unusable (silent or truncated)."""
@@ -51,6 +60,10 @@ def verify_source(src, expected_duration=None):
     """Fail early and clearly: silent audio makes Whisper loop a "Thank you."
     transcript that looks like a model failure, and a truncated download
     transcribes fine but ends mid-sermon. Returns the probe on success."""
+    dur = _duration(src)          # cheap, so a far-too-long file is refused before the loudness pass
+    limit = max_source_seconds()
+    if dur > limit:
+        raise SourceError(f"the recording is {dur / 3600:.1f} hours long; the most allowed is {limit / 3600:g} hours")
     p = probe(src)
     if p["duration"] <= 0:
         raise SourceError("the recording has no duration")

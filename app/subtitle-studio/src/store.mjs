@@ -125,6 +125,17 @@ async function fencedBatches(db, job, states, now, chunks) {
 	return out;
 }
 
+/** Add LLM tokens to the job's persistent total, only while this runner still holds it. Returns the new total. */
+export async function addUsage(db, job, tokens) {
+	const f = fenceSql(job);
+	const row = await db
+		.prepare(`UPDATE jobs SET tokens_used = tokens_used + ? WHERE id = ? AND ${f.sql} RETURNING tokens_used`)
+		.bind(tokens, job.id, ...f.args)
+		.first();
+	if (!row) throw staleEpoch();
+	return row.tokens_used;
+}
+
 const DATA_MAX = 32_000;
 
 /** `goto` sends a job backwards on ok:true: rendering found text problems, or delivery lost the file. */

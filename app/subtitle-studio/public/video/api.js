@@ -42,6 +42,8 @@ export function say(e) {
 	if (e.status === 403) return "That wasn't allowed. Reload the page and try again.";
 	if (e.status === 404) return "That can't be found any more.";
 	if (e.status === 413) return 'That is too big. Videos can be up to 8 GB.';
+	// The Worker's own words for a limit it enforces (too many videos, no storage room).
+	if (e.status === 429 && (e.code === 'job_limit' || e.code === 'storage_limit') && e.message) return sentence(e.message);
 	if (e.status === 429) return 'Too many requests. Wait a minute and try again.';
 	if (e.status === 409) {
 		if (e.code === 'locked') return "That step has already been finished, so it can't be changed here. Reload to see where the video is.";

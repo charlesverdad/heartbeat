@@ -71,6 +71,10 @@ line (YouTube refuses cloud IPs; a home line works).
 | `SUBS_PROVIDER` | `azure` | `azure` or `claude` |
 | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT` | | From `terraform/live-translate` outputs |
 | `SUBS_CANARY_VIDEO` | unset | A public YouTube id fetched daily; a failure logs `CANARY` |
+| `SUBS_MIN_FREE_GB` | `30` | Free-disk reserve: below it the runner takes no heavy stage (and the page says the church computer is low on disk) |
+| `SUBS_MAX_SOURCE_HOURS` | `4` | Longest recording accepted, for any source |
+| `SUBS_YT_MAX_FILESIZE` | `12G` | yt-dlp `--max-filesize` for YouTube sources |
+| `SUBS_YT_TIMEOUT_S` | `7200` | Wall-clock limit for one YouTube download |
 | `SUBS_SYNC_CHECK` | `1` | Whisper spot-check that cues line up with speech |
 
 ## How it behaves

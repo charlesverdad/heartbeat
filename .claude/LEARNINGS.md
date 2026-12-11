@@ -919,3 +919,8 @@ Decided by Opus 5.5, for Charles's request to "only correct a few" lines:
   its ETag is not MD5, so accepted parts and their MD5s are kept in D1 (`video_parts`) and each part's MD5 is
   verified in the Worker (`crypto.subtle.digest('MD5')` works in workerd; fakes.mjs teaches Node's WebCrypto it).
   Buffer a part in memory to hash it: a tee'd stream has no length, and R2 `uploadPart` needs one.
+- Security review (2026-12-11): put admission limits in the creating `INSERT ... WHERE (SELECT COUNT(*) ...) < ?` so two
+  requests cannot both pass; count a separate `job_starts` table so start-then-cancel still counts. LLM spend is guarded in
+  `provider.py` (`before_call`/`after_call`), the runner's `stages.guard` wires it to the Worker's per-job D1 total.
+  `security -i` exits 0 on a failed command: read stderr. Pass keychain secrets as `-X <hex>` on stdin. A CalledProcessError
+  str() contains the whole argv: never log or report it raw (`runner/redact.py`).

@@ -27,6 +27,7 @@ const FAILED_VIEW = { fetching: 'video', transcribing: 'video', resolving: 'vide
 const ctx = {
 	job: null,
 	online: false,
+	lowDisk: false, // the online church computer says it is nearly out of disk
 	delivers: [], // where an online runner can send finished videos: "r2", "drive"
 	video: null, // the stored video, once delivered: {name, size, key, current}
 	go: (hash) => (location.hash = hash),
@@ -76,7 +77,7 @@ function apply(job, online, more) {
 	if (!prev || prev.id !== job.id) return;
 	ctx.job = job;
 	ctx.online = online;
-	if (more) (ctx.delivers = more.delivers || []), (ctx.video = more.video || null);
+	if (more) (ctx.delivers = more.delivers || []), (ctx.video = more.video || null), (ctx.lowDisk = !!more.runner_low_disk);
 	if (prev.state !== job.state || prev.failed_stage !== job.failed_stage) handle();
 	else view?.mod?.update?.(ctx);
 }
@@ -124,6 +125,7 @@ async function handle() {
 		view = null;
 		ctx.job = r.job;
 		ctx.online = r.runner_online;
+		ctx.lowDisk = !!r.runner_low_disk;
 		ctx.delivers = r.delivers || [];
 		ctx.video = r.video || null;
 	}

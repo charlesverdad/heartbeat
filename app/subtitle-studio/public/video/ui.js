@@ -123,14 +123,25 @@ export function setProgress(bar, p) {
 	}
 }
 
-/** "The church computer is off" banner for a job that's waiting on it. */
-export function runnerNote(job, online) {
-	if (!job.waiting_for_runner || online) return null;
+/** Stages that need the church computer's disk (it takes none of them while it is nearly full). */
+const HEAVY_STATES = ['fetching', 'transcribing', 'resolving', 'building', 'rendering'];
+
+/** "The church computer is off" (or low on disk) banner for a job that's waiting on it. */
+export function runnerNote(job, online, lowDisk = false) {
+	if (!job.waiting_for_runner) return null;
+	if (online && lowDisk && HEAVY_STATES.includes(job.state)) {
+		return h('div', { class: 'note problem', role: 'status' }, h('div', { class: 'grow' }, h('b', { text: 'The church computer is low on disk space.' }), h('span', { text: 'This is waiting until some space is cleared. Nothing is lost.' })));
+	}
+	if (online) return null;
 	return h('div', { class: 'note problem', role: 'status' }, h('div', { class: 'grow' }, h('b', { text: 'The church computer is switched off.' }), h('span', { text: "This will start by itself once it's on again. Nothing is lost." })));
 }
 
 /** A failed job: what stopped, and a button to try again. */
 export function failedCard(job, onRetry) {
+	if (job.error === 'expired') {
+		// Left untouched for too long: cleared, and not something to retry.
+		return h('div', { class: 'note problem', role: 'alert' }, h('div', { class: 'grow' }, h('b', { text: 'This video was left for too long and has been cleared.' }), h('span', { class: 'small', text: 'Unfinished videos are cleared after 14 days. Start it again from the front page.' }), h('span', { class: 'row' }, h('a', { class: 'btn', href: '#/' }, 'Back to the start'))));
+	}
 	const WHAT = { fetching: 'getting the video', transcribing: 'writing out the English', resolving: 'looking for misheard words', translating: 'translating', building: 'checking the subtitles', rendering: 'making the video', delivering: 'sending it', publishing: 'publishing the tracks' };
 	const btn = h('button', { type: 'button', class: 'btn danger', onclick: () => onRetry(btn) }, 'Try again');
 	return h(

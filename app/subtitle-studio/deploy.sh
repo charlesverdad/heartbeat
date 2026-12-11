@@ -17,6 +17,12 @@ if [[ "$(TZ=Australia/Sydney date +%u)" == "7" && "${1:-}" != "--force" ]]; then
 	exit 1
 fi
 
+# The sign-in bypass is for local `wrangler dev --var` only; it must never be in a deployed config.
+if grep -q "DEV_NO_ACCESS" wrangler.jsonc; then
+	echo "wrangler.jsonc mentions DEV_NO_ACCESS: remove it before deploying (it switches off sign-in)." >&2
+	exit 1
+fi
+
 tfout() { (cd ../../terraform/subtitle-studio && tofu output -raw "$1"); }
 D1_ID=$(tfout d1_database_id)
 ACCESS_AUD=$(tfout access_aud)

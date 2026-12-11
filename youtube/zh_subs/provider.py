@@ -16,7 +16,7 @@ Keys come from the environment only (the runner loads them from the keychain),
 are never read from files and never appear in an error or a log line. HTTP is
 injectable (`http=`) so tests run with no network.
 """
-import json, os, pathlib, re, sys, time, urllib.request, urllib.error
+import json, os, pathlib, re, sys, threading, time, urllib.request, urllib.error
 
 HERE = pathlib.Path(__file__).parent
 DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
@@ -47,6 +47,17 @@ class Provider:
     def __init__(self, http=None, sleep=time.sleep, retries=3):
         self.http, self.sleep, self.retries = http or urllib_http, sleep, retries
         self.usage = {"input": 0, "output": 0}      # running token totals, for per-job cost logs
+        self._lock, self._tl = threading.Lock(), threading.local()
+        # The runner's spend guard. before_call() runs ahead of every paid request (retries
+        # included) and may raise to stop it; after_call(tokens) runs with that request's
+        # input + output tokens.
+        self.before_call = None
+        self.after_call = None
+
+    def _count(self, inp, out):
+        with self._lock:
+            self.usage["input"] += inp; self.usage["output"] += out
+        self._tl.last = inp + out
 
     def _request(self, system, user, max_tokens):
         raise NotImplementedError
@@ -57,6 +68,9 @@ class Provider:
     def complete(self, system, user, max_tokens=16000):
         url, headers, body = self._request(system, user, max_tokens)
         for attempt in range(self.retries):
+            if self.before_call:
+                self.before_call()
+            self._tl.last = 0
             status, raw = self.http(url, headers, json.dumps(body).encode("utf-8"))
             if status in (429, 500, 502, 503, 529) and attempt + 1 < self.retries:
                 self.sleep(2 ** attempt * 5)
@@ -65,7 +79,10 @@ class Provider:
                 # the body is the service's error text; headers (the key) are never echoed
                 raise ProviderError(f"{self.name} returned HTTP {status}: "
                                     f"{raw[:300].decode('utf-8', 'replace')}")
-            return self._parse(json.loads(raw))
+            text = self._parse(json.loads(raw))
+            if self.after_call:
+                self.after_call(self._tl.last)
+            return text
         raise ProviderError(f"{self.name}: out of retries")
 
 class AzureProvider(Provider):
@@ -87,7 +104,7 @@ class AzureProvider(Provider):
 
     def _parse(self, obj):
         u = obj.get("usage") or {}
-        self.usage["input"] += u.get("prompt_tokens", 0); self.usage["output"] += u.get("completion_tokens", 0)
+        self._count(u.get("prompt_tokens", 0), u.get("completion_tokens", 0))
         return obj["choices"][0]["message"]["content"] or ""
 
 class ClaudeProvider(Provider):
@@ -109,7 +126,7 @@ class ClaudeProvider(Provider):
 
     def _parse(self, obj):
         u = obj.get("usage") or {}
-        self.usage["input"] += u.get("input_tokens", 0); self.usage["output"] += u.get("output_tokens", 0)
+        self._count(u.get("input_tokens", 0), u.get("output_tokens", 0))
         return "".join(b.get("text", "") for b in obj.get("content", []) if b.get("type") == "text")
 
 def make_provider(name, **kw):

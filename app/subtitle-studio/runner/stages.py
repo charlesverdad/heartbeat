@@ -10,7 +10,7 @@ already exist, and deliveries check their receipts before sending anything.
 
 Exit codes: 0 reported (done or failed), 3 lease lost (the daemon has gone or will go).
 """
-import argparse, concurrent.futures, hashlib, json, os, pathlib, re, shutil, subprocess, sys, traceback
+import argparse, concurrent.futures, hashlib, json, os, pathlib, re, shutil, signal, subprocess, sys, threading, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent.parent.parent
@@ -19,6 +19,7 @@ sys.path.insert(0, str(REPO / "youtube" / "zh_subs"))
 sys.path.insert(0, str(REPO / "youtube" / "captions"))
 
 from client import ApiError, Client, StaleEpoch, delivery_targets, keychain_token  # noqa: E402
+from redact import redact, safe_message, safe_traceback  # noqa: E402
 
 BATCH = 200          # sentences per translation batch, as make_batches.py
 CONTEXT = 3          # untranslated neighbours carried across each seam
@@ -26,6 +27,103 @@ PARALLEL = 2         # batches in flight per language
 VIDEO_EXT = (".mp4", ".mov", ".mkv", ".m4v", ".webm")
 TRACK_LANG = {"fa": "fa", "zh": "zh-Hant"}
 FILE_LANG = {"fa": "fa", "zh": "zhHant"}
+
+
+# ---------------------------------------------------------------- bounds (DESIGN.md "Security review")
+
+def yt_max_filesize():
+    """yt-dlp --max-filesize value (SUBS_YT_MAX_FILESIZE, default 12G)."""
+    return os.environ.get("SUBS_YT_MAX_FILESIZE", "12G")
+
+
+def size_bytes(text):
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMGT]?)i?B?", str(text).strip(), re.I)
+    if not m:
+        raise ValueError(f"bad size {text!r}")
+    return int(float(m[1]) * 1024 ** ("", "K", "M", "G", "T").index(m[2].upper()))
+
+
+def yt_timeout_s():
+    """Wall-clock limit for one YouTube download (SUBS_YT_TIMEOUT_S, default 2 hours)."""
+    try:
+        return float(os.environ.get("SUBS_YT_TIMEOUT_S", "7200"))
+    except ValueError:
+        return 7200.0
+
+
+def _tree_bytes(paths):
+    n = 0
+    for p in paths:
+        try:
+            n += p.stat().st_size
+        except OSError:
+            pass
+    return n
+
+
+def run_bounded(cmd, timeout, capture=True, watch=None, max_bytes=None, poll=2.0):
+    """subprocess.run with a wall-clock limit, in its own process group so a timeout takes the
+    children (yt-dlp's ffmpeg) with it. `watch` is a callable listing files the command writes;
+    if they grow past `max_bytes` the command is killed (a backstop for downloads whose size
+    yt-dlp cannot know up front)."""
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE if capture else None, stderr=subprocess.PIPE if capture else None,
+                         text=True, start_new_session=True)
+    start = time.monotonic()
+    while True:
+        try:
+            out, err = p.communicate(timeout=poll)
+            break
+        except subprocess.TimeoutExpired:
+            over = None
+            if time.monotonic() - start > timeout:
+                over = subprocess.TimeoutExpired(cmd, timeout)
+            elif watch and max_bytes and _tree_bytes(watch()) > max_bytes:
+                over = RuntimeError(f"the download grew past {max_bytes / 1024 ** 3:.0f} GB and was stopped")
+            if over:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                p.communicate()
+                raise over
+    if p.returncode:
+        raise subprocess.CalledProcessError(p.returncode, cmd, out, err)
+    return subprocess.CompletedProcess(cmd, 0, out, err)
+
+
+class BudgetExceeded(RuntimeError):
+    """The job has used its LLM token budget: no more paid calls."""
+
+
+class Budget:
+    """The job's LLM token budget, kept by the Worker in D1 (it survives runner restarts and
+    retries). `check` runs before every paid call, `charge` after it with the tokens it used."""
+
+    def __init__(self, jc):
+        self.jc, self.lock = jc, threading.Lock()
+        self._set(jc.usage(0))
+
+    def _set(self, r):
+        self.used, self.budget, self.remaining = r["used"], r["budget"], r["remaining"]
+
+    def check(self):
+        with self.lock:
+            if self.remaining <= 0:
+                raise BudgetExceeded(f"This video has used up its AI budget ({self.used:,} of {self.budget:,} tokens), "
+                                     "so no more translating or checking is done for it. An admin can raise JOB_TOKEN_BUDGET if more is wanted.")
+
+    def charge(self, tokens):
+        if tokens:
+            r = self.jc.usage(int(tokens))
+            with self.lock:
+                self._set(r)
+
+
+def guard(prov, jc):
+    """Put the job's budget in front of every paid call the provider makes."""
+    b = Budget(jc)
+    prov.before_call, prov.after_call = b.check, b.charge
+    return prov
 
 
 def secrets_into_env():
@@ -123,17 +221,34 @@ def fetch_source(job, work, jc):
     if kind == "youtube":
         if not re.fullmatch(r"[A-Za-z0-9_-]{11}", sid):
             raise RuntimeError("bad YouTube id")
+        import service
         url = f"https://www.youtube.com/watch?v={sid}"
         rt = next((r for r in ("deno", "node", "bun") if shutil.which(r)), None)
         base = ["yt-dlp"] + (["--js-runtimes", rt] if rt else [])
-        dur = subprocess.run(base + ["--print", "duration", "--skip-download", url], capture_output=True, text=True)
-        expected = float(dur.stdout.strip()) if dur.returncode == 0 and dur.stdout.strip() else None
+        cap = service.max_source_seconds()
+        # Probe first: a video that is too long (or whose length YouTube won't say, like a live
+        # stream still running) is never downloaded.
+        dur = subprocess.run(base + ["--print", "duration", "--skip-download", url], capture_output=True, text=True, timeout=180)
+        try:
+            expected = float(dur.stdout.strip()) if dur.returncode == 0 and dur.stdout.strip() else None
+        except ValueError:
+            expected = None
+        if expected is None:
+            raise RuntimeError("YouTube did not say how long this video is, so it was not downloaded (a live stream still running?)")
+        if expected > cap:
+            raise RuntimeError(f"the video is {expected / 3600:.1f} hours long; the most allowed is {cap / 3600:g} hours")
         # H.264 so the burn and any browser preview can read it; DASH, never the muxed progressive format.
-        subprocess.run(base + ["-f", "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080]+ba",
-                               "--merge-output-format", "mp4", "-o", str(work / "tmp-yt.%(ext)s"), url], check=True)
+        # Bounds: size (yt-dlp skips what it knows is bigger; the watcher stops what it could not know),
+        # length again as a filter, and a wall-clock timeout.
+        limit = yt_max_filesize()
+        run_bounded(base + ["--max-filesize", limit, "--match-filter", f"duration<={int(cap)}",
+                            "-f", "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080]+ba",
+                            "--merge-output-format", "mp4", "-o", str(work / "tmp-yt.%(ext)s"), url],
+                    timeout=yt_timeout_s(), capture=False,
+                    watch=lambda: list(work.glob("tmp-yt*")), max_bytes=int(size_bytes(limit) * 1.1))
         got = next((f for f in work.glob("tmp-yt.*") if f.suffix.lower() in VIDEO_EXT), None)
         if not got:
-            raise RuntimeError("yt-dlp finished without a video file")
+            raise RuntimeError(f"yt-dlp did not download a video (it skips videos over {limit} or {cap / 3600:g} hours)")
         dest = work / "source.mp4"
         got.replace(dest)
         return dest, expected
@@ -186,6 +301,7 @@ def stage_resolving(jc, job, work):
         prov = None
         print(f"resolver skipped: {e}")
     if prov:
+        guard(prov, jc)      # outside the try above: a lost lease must stop the stage, not skip the resolver
         lines = []
         for s in sents:
             if s["kind"] != "speech":
@@ -214,7 +330,7 @@ def stage_translating(jc, job, work):
     by_sid = {s["sid"]: s for s in sents}
     speech = [s for s in sents if s["kind"] == "speech"]
     pos = {s["sid"]: i for i, s in enumerate(speech)}
-    prov = provider()
+    prov = guard(provider(), jc)
     total = sum(len(v) for v in todo.values()) or 1
     done = 0
     missing = {}
@@ -597,9 +713,11 @@ def main():
         print("lease lost; stopping")
         sys.exit(3)
     except Exception as e:
-        traceback.print_exc()
+        # Logs and the job page get redacted text only: a subprocess error carries its argv,
+        # which can hold credentials.
+        print(safe_traceback(), flush=True)
         try:
-            jc.report(a.stage, ok=False, error=f"{type(e).__name__}: {e}"[:2000])
+            jc.report(a.stage, ok=False, error=safe_message(e))
         except StaleEpoch:
             sys.exit(3)
 

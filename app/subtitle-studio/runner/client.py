@@ -37,7 +37,7 @@ def keychain_token(name):
     import os
     if os.environ.get("SUBS_DEV_TOKEN"):  # local `wrangler dev` testing only; never a real token
         return os.environ["SUBS_DEV_TOKEN"]
-    out =subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name, "-w"],
+    out = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name, "-w"],
                          capture_output=True, text=True)
     if out.returncode:
         raise SystemExit(f"no runner token in the keychain for '{name}': run scripts/add-runner.sh {name}")
@@ -87,6 +87,10 @@ class Client:
         r = self._req("POST", "/claim", {"heavy_ok": heavy_ok, "version": version})
         return (r["job"], r["epoch"]) if r else (None, None)
 
+    def expired(self):
+        """Ids of jobs the Worker expired (idle too long): their working folders can go."""
+        return (self._req("GET", "/expired") or {}).get("ids", [])
+
     def put_recordings(self, items):
         return self._req("PUT", "/recordings", {"items": items})
 
@@ -121,6 +125,11 @@ class JobClient:
         if goto is not None:   # ok=True plus goto: send the job to an earlier stage instead of onward
             body["goto"] = goto
         return self.c._req("POST", self.p + "/report", body)
+
+    def usage(self, tokens=0):
+        """Add LLM tokens (input + output) to the job's persistent total. tokens=0 reads it.
+        Returns {used, budget, remaining}."""
+        return self.c._req("POST", self.p + "/usage", {"epoch": self.epoch, "tokens": int(tokens)})
 
     def export(self):
         return self.c._req("GET", self.p + "/export", headers={"X-Epoch": str(self.epoch)})

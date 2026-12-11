@@ -44,7 +44,7 @@ function progress(root, ctx) {
 		}
 		setProgress(bar, failed ? 0 : typeof job.progress === 'number' ? job.progress : null);
 		bar.hidden = failed;
-		note.replaceChildren(runnerNote(job, ctx.online) || '');
+		note.replaceChildren(runnerNote(job, ctx.online, ctx.lowDisk) || '');
 		fail.replaceChildren(
 			failed
 				? failedCard(job, async (btn) => {

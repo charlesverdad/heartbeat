@@ -352,7 +352,7 @@ function progress(root, ctx) {
 		sub.textContent = shown[at][2];
 		bar.hidden = failed;
 		setProgress(bar, typeof job.progress === 'number' ? job.progress : null);
-		note.replaceChildren(runnerNote(job, ctx.online) || '');
+		note.replaceChildren(runnerNote(job, ctx.online, ctx.lowDisk) || '');
 		fail.replaceChildren(
 			failed
 				? failedCard(job, async (btn) => {

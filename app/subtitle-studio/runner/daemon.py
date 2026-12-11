@@ -21,20 +21,26 @@ Configuration that is not secret comes from the environment:
                         page), an rclone path for Google Drive, e.g. "gdrive:HBC Media/Translated Sermons",
                         or both: "r2,gdrive:HBC Media/Translated Sermons"
     SUBS_CANARY_VIDEO   a public YouTube id fetched once a day to prove YouTube still serves this runner
+    SUBS_MIN_FREE_GB    free disk (GB) below which heavy stages are not claimed (default 30)
+    SUBS_MAX_SOURCE_HOURS  longest recording accepted (default 4)
+    SUBS_YT_MAX_FILESIZE, SUBS_YT_TIMEOUT_S   YouTube download size cap (default 12G) and wall-clock limit (default 7200)
 """
 import argparse, json, logging, os, pathlib, re, shutil, signal, subprocess, sys, threading, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from client import Client, StaleEpoch, ApiError, delivery_targets, keychain_token  # noqa: E402
+from redact import redact, safe_traceback  # noqa: E402
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 POLL_S = 15
 RENEW_S = 30
 HEARTBEAT_S = 30
 RECORDINGS_S = 300
 CANARY_S = 24 * 3600
-KEEP_FREE_GB = 30
+EXPIRED_S = 3600
+KEEP_FREE_GB = 30          # default of SUBS_MIN_FREE_GB
+JOB_ID = re.compile(r"[0-9a-f]{32}")
 
 log = logging.getLogger("runner")
 
@@ -46,6 +52,15 @@ def git_commit():
 
 def disk_free_gb(path):
     return shutil.disk_usage(path).free / 1e9
+
+
+def min_free_gb():
+    """The disk reserve: below this the runner takes no heavy stage (SUBS_MIN_FREE_GB, default 30)."""
+    try:
+        v = float(os.environ.get("SUBS_MIN_FREE_GB", KEEP_FREE_GB))
+    except ValueError:
+        return float(KEEP_FREE_GB)
+    return v if v >= 0 else float(KEEP_FREE_GB)
 
 
 def preflight(workdir):
@@ -65,7 +80,7 @@ def preflight(workdir):
     fonts = HERE.parent.parent.parent / "youtube" / "zh_subs" / "fonts"
     if not fonts.is_dir() or not any(fonts.iterdir()):
         problems.append(f"no burn fonts in {fonts}: run youtube/zh_subs/fetch_fonts.py")
-    if disk_free_gb(workdir) < KEEP_FREE_GB / 2:
+    if disk_free_gb(workdir) < min_free_gb() / 2:
         problems.append(f"only {disk_free_gb(workdir):.0f} GB free in {workdir}")
     return problems
 
@@ -94,7 +109,7 @@ def sweep(workdir, keep_job_ids=()):
     there's room. A job folder is finished when delivering left a .done marker (a stage
     starting again clears it), so a job that is waiting on a person keeps its media.
     Small files (cues, ASS, logs) stay, for debugging."""
-    if disk_free_gb(workdir) >= KEEP_FREE_GB:
+    if disk_free_gb(workdir) >= min_free_gb():
         return
     big = []
     for job_dir in pathlib.Path(workdir).iterdir():
@@ -110,7 +125,7 @@ def sweep(workdir, keep_job_ids=()):
             f.unlink(missing_ok=True)
         except FileNotFoundError:
             pass
-        if disk_free_gb(workdir) >= KEEP_FREE_GB:
+        if disk_free_gb(workdir) >= min_free_gb():
             break
 
 
@@ -162,17 +177,46 @@ class Runner:
         self.children = set()   # pids of running stage processes (each leads its own group)
         self.lock = threading.Lock()
 
+    def low_disk(self):
+        return disk_free_gb(self.workdir) < min_free_gb()
+
+    def cleanup_expired(self):
+        """Delete the working folders of jobs the Worker expired (idle for too long). Only
+        folders named like a job id, and never one a stage is running in."""
+        n = 0
+        for jid in self.client.expired():
+            if not isinstance(jid, str) or not JOB_ID.fullmatch(jid):
+                continue
+            with self.lock:
+                if jid in self.active:
+                    continue
+            d = self.workdir / jid
+            if d.is_dir() and not d.is_symlink():
+                kill_stale_stage(d)
+                log.info("expired job %s: deleting its working folder", jid[:8])
+                shutil.rmtree(d, ignore_errors=True)
+                n += 1
+        return n
+
+    def cleanup_loop(self):
+        while not self.stop.is_set():
+            try:
+                self.cleanup_expired()
+            except Exception as e:
+                log.warning("cleanup: %s", redact(e))
+            self.stop.wait(EXPIRED_S)
+
     # -- background chores
     def heartbeat_loop(self):
         while not self.stop.is_set():
             try:
                 r = self.client.heartbeat(version=VERSION, commit=git_commit(), busy_heavy=self.busy_heavy,
                                           disk_free_gb=round(disk_free_gb(self.workdir), 1),
-                                          delivers=delivers())
+                                          low_disk=self.low_disk(), delivers=delivers())
                 if r and r.get("min_version") and version_tuple(r["min_version"]) > version_tuple(VERSION):
                     log.error("the server wants runner %s or newer (this is %s): pull and restart", r["min_version"], VERSION)
             except Exception as e:  # keep beating through network blips
-                log.warning("heartbeat: %s", e)
+                log.warning("heartbeat: %s", redact(e))
             self.stop.wait(HEARTBEAT_S)
 
     def recordings_loop(self):
@@ -190,7 +234,7 @@ class Runner:
                 items.sort(key=lambda f: f["modified"] or "", reverse=True)
                 self.client.put_recordings(items[:100])
             except Exception as e:
-                log.warning("recordings: %s", e)
+                log.warning("recordings: %s", redact(e))
             self.stop.wait(RECORDINGS_S)
 
     def canary_loop(self):
@@ -201,7 +245,7 @@ class Runner:
             r = subprocess.run(["yt-dlp", "--simulate", "--quiet", "--no-warnings", "-f", "bestaudio",
                                 f"https://www.youtube.com/watch?v={vid}"], capture_output=True, text=True, timeout=300)
             if r.returncode:
-                log.error("CANARY: YouTube is refusing this runner: %s", (r.stderr or "").strip()[-300:])
+                log.error("CANARY: YouTube is refusing this runner: %s", redact((r.stderr or "").strip()[-300:]))
             else:
                 log.info("canary: YouTube ok")
             self.stop.wait(CANARY_S)
@@ -213,10 +257,23 @@ class Runner:
             try:
                 self.slot_once(heavy, name)
             except Exception:   # one bad iteration must not end this slot for good
-                log.exception("%s slot: iteration failed, carrying on", name)
+                log.error("%s slot: iteration failed, carrying on\n%s", name, safe_traceback())
                 self.stop.wait(POLL_S)
 
     def slot_once(self, heavy, name):
+        if heavy and self.low_disk():
+            # Free what the sweep may take; if there is still no room, take no heavy work at all
+            # (a download or burn could fill the disk the rest of the machine lives on).
+            try:
+                with self.lock:
+                    keep = set(self.active)
+                sweep(self.workdir, keep)
+            except Exception:
+                log.error("sweep failed\n%s", safe_traceback())
+            if self.low_disk():
+                log.warning("only %.0f GB free (reserve %.0f GB): not claiming heavy stages", disk_free_gb(self.workdir), min_free_gb())
+                self.stop.wait(POLL_S)
+                return
         try:
             job, epoch = self.client.claim(heavy_ok=heavy, version=VERSION)
         except ApiError as e:
@@ -242,7 +299,7 @@ class Runner:
                     keep = set(self.active)
                 sweep(self.workdir, keep)
             except Exception:
-                log.exception("sweep failed")
+                log.error("sweep failed\n%s", safe_traceback())
 
     def run_stage(self, job, epoch):
         jid, stage = job["id"], job["state"]
@@ -288,13 +345,14 @@ class Runner:
             return
         if child.returncode not in (0, None):
             # The stage reports its own failures; this covers a crash before it could.
-            tail = (job_dir / f"{stage}.log").read_bytes()[-1500:].decode(errors="replace")
+            # Short and redacted: the job page is readable by the whole team.
+            tail = redact((job_dir / f"{stage}.log").read_bytes()[-600:].decode(errors="replace"))[-300:]
             try:
-                jc.report(stage, ok=False, error=f"{stage} crashed (exit {child.returncode}):\n{tail}")
+                jc.report(stage, ok=False, error=f"{stage} crashed (exit {child.returncode}). Last lines: {tail}")
             except (StaleEpoch, ApiError):
                 pass
             except Exception as e:
-                log.warning("report crash: %s", e)
+                log.warning("report crash: %s", redact(e))
 
     @staticmethod
     def kill(child):
@@ -323,7 +381,7 @@ class Runner:
                 log.error("preflight: %s", p)
             sys.exit(1)
         threads = [threading.Thread(target=f, daemon=True) for f in
-                   (self.heartbeat_loop, self.recordings_loop, self.canary_loop)]
+                   (self.heartbeat_loop, self.recordings_loop, self.canary_loop, self.cleanup_loop)]
         threads += [threading.Thread(target=self.slot_loop, args=(True,), daemon=True),
                     threading.Thread(target=self.slot_loop, args=(False,), daemon=True)]
         for t in threads:

@@ -8,7 +8,7 @@ assert timing invariants rather than outputs.
 
     python3 test_pipeline.py
 """
-import re, json, pathlib, subprocess, sys, tempfile, threading, urllib.request, urllib.error
+import os, re, json, pathlib, subprocess, sys, tempfile, threading, urllib.request, urllib.error
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import cjk, build_srt, bake_subs
@@ -1200,6 +1200,15 @@ def test_service_audio_checks():
         check("a truncated source is refused", m and "truncated" in m, m)
         check("1% short is tolerated, 3% short is not",
               not raises(tone, expected_duration=4.03) and raises(tone, expected_duration=4.5))
+        os.environ["SUBS_MAX_SOURCE_HOURS"] = str(2 / 3600)       # a 2-second cap
+        try:
+            m = raises(tone)
+            check("a source over the length cap is refused before anything else", m and "hours long" in m, m)
+            os.environ["SUBS_MAX_SOURCE_HOURS"] = "1"
+            check("raised, the same file passes", not raises(tone))
+        finally:
+            os.environ.pop("SUBS_MAX_SOURCE_HOURS", None)
+        check("default cap is four hours", service.max_source_seconds() == 4 * 3600)
         r = service.extract_audio(vid, w / "work")
         info = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=sample_rate,channels,codec_name",
                                "-of", "csv=p=0", str(r["wav"])], capture_output=True, text=True).stdout.strip()
@@ -1288,6 +1297,24 @@ def test_provider():
         check("azure: key in the api-key header, system + user messages",
               hd["api-key"] == "sk-azure-secret" and [m["role"] for m in body["messages"]] == ["system", "user"])
         check("azure: token usage is tallied", az.usage == {"input": 5, "output": 7}, az.usage)
+        # --- spend guard hooks: checked before every paid request, charged after
+        seen = []
+        h = _Http([(500, "boom"), _chat("a"), _chat("b")])
+        gp = P.make_provider("azure", http=h, sleep=lambda s: None)
+        gp.before_call = lambda: seen.append("check")
+        gp.after_call = lambda n: seen.append(n)
+        gp.complete("s", "u"); gp.complete("s", "u")
+        check("guard: a check before each attempt (a retry is a paid call), a charge for each reply",
+              seen == ["check", "check", 12, "check", 12], seen)
+        class Stop(RuntimeError): pass
+        def deny(): raise Stop("budget")
+        h = _Http([_chat("a")])
+        gp = P.make_provider("azure", http=h); gp.before_call = deny
+        try:
+            gp.complete("s", "u"); stopped = False
+        except Stop:
+            stopped = True
+        check("guard: a refusal stops the request before it is sent", stopped and not h.calls)
         # --- claude
         h = _Http([(200, json.dumps({"content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 3, "output_tokens": 4}}))])
         cl = P.make_provider("claude", http=h)

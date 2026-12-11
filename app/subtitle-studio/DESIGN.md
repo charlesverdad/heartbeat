@@ -225,10 +225,9 @@ process a large video.
   - Transcript text is escaped in HTML and in ASS (`{`, `}`, `\`).
   - Style values are enumerated or clamped before they reach `bilingual_ass.py`.
   - Subprocess calls use argument lists only.
-- **Cost:**
-  - a per-job token cap on LLM spend;
-  - spend is logged per job, like live-translate's budget;
-  - an hourly cap on new jobs.
+- **Cost and resources:** limits, all decided by Opus 5.5 (see "Security review" below and the
+  Decisions list): a per-job LLM token budget kept in D1, job-count limits at the Worker, an R2
+  storage cap, a runner disk reserve, download bounds and idle expiry.
 
 ## Translation provider
 
@@ -334,6 +333,14 @@ Logged per job.
   Worker can check each part's MD5 with one digest call (streaming a hash while
   also feeding R2 needs a tee and a fixed-length stream) and stay well under the
   128 MB memory limit. A 3 GB video is 96 requests.
+- **D4 (2026-12-11, decided by Opus 5.5): cost and resource limits before the first deploy.**
+  At most 3 unfinished jobs at once, 10 new jobs per Access user per day and 20 per day overall;
+  a persistent 600k-token budget per job; 40 GB of R2 for uploads in progress plus kept sources;
+  a 30 GB free-disk reserve below which the runner takes no heavy stage; YouTube downloads capped at
+  12G, 4 h and 2 h wall-clock; sources over 4 h refused; unfinished jobs idle 14 days expire. Each is
+  a Worker var or runner environment setting, listed under "Security review" below. Chosen for a small
+  church team: a normal week (one or two sermons) sits far inside every limit, and a runaway script or
+  a phished account stops within minutes of spend and a few GB of disk. Not acknowledged by the user yet.
 
 ## Review changes (v1 → v2)
 
@@ -356,3 +363,46 @@ Logged per job.
 | VideoToolbox quality unknown | GLM F15 | A/B done: x264 stays (see the timing table) |
 | QA dropped contact sheets and sync | Codex P1 | Screen 4 shows sheets; sync check kept |
 | Disk, one heavy stage, waits forever | GLM F16 | Sweep, one heavy stage, reminders |
+
+## Security review (2026-12-11)
+
+Before the first production deploy the branch was reviewed adversarially by GLM-5.2 (nano
+`adversarial-review`) and gpt-6-astra (Codex). Neither found a login bypass, path traversal, XSS,
+command injection or SSRF; both found cost and resource gaps the design had promised but not built.
+Findings and fixes (fixed by Sonnet 5.5; limits chosen by Opus 5.5):
+
+| # | Finding | Found by | Fix |
+|---|---|---|---|
+| 1 | No job-creation limit, no per-job LLM spend cap (High / P2) | GLM-5.2 F1, gpt-6-astra P2 | `src/limits.mjs`: at most 3 unfinished jobs, 10 new jobs per Access user per day, 20 per day overall, enforced in the `INSERT` that creates the job (counting and inserting cannot be split by a second request); 429 `job_limit`. Per-job token budget 600k in `jobs.tokens_used` (D1), `POST /runner/jobs/:id/usage`; the runner's provider checks it before every paid call and charges after. R2 uploads in progress plus kept sources capped at 40 GB: 429 `storage_limit` |
+| 2 | Runner disk exhaustion: unbounded YouTube download, no duration cap, claims work at any free space, unfinished jobs never cleaned (P1) | gpt-6-astra P1 | Runner takes no heavy stage under 30 GB free (heartbeat `low_disk`; the page says so). yt-dlp: probe length first, `--max-filesize 12G`, `--match-filter duration<=14400`, a size watcher, a 2 h wall-clock timeout (own process group). `service.verify_source` refuses recordings over 4 h. Idle unfinished jobs expire after 14 days (`error: 'expired'`) and the runner deletes their folders |
+| 3 | YouTube OAuth credentials in argv, logs and job errors (P2) | gpt-6-astra P2 | `yt_captions.kc_set` writes through `security -i` on stdin (hex, so no quoting), never argv; no other `security ... -w <secret>` write exists in the service code (a test scans for it); the documented store step is now `yt_captions.py store-client`. `runner/redact.py`: subprocess errors are reduced to "<tool> failed (exit N)", other text is stripped of argv, bearer/API/OAuth/JWT shapes and long opaque tokens; tracebacks are redacted before logging; only a short safe message goes to the Worker |
+| 4 | `/video/api/runner` (no trailing slash) fell into JWT verification, so a forged JWT with unknown `kid`s made the Worker fetch and import JWKS each time (P2) | gpt-6-astra P2 | The runner area is the exact path and everything under it: runner auth or 404. `access.mjs` shares one in-flight JWKS refresh and refreshes at most once per 60 s; in between an unknown `kid` is a 401 with no fetch |
+| 5 | `DEV_NO_ACCESS=1` bypasses all sign-in with no guard (Low) | GLM-5.2 F2 | With `ACCESS_TEAM_DOMAIN` or `ACCESS_AUD` set it is a 500 (and logged), not a bypass; `deploy.sh` refuses a `wrangler.jsonc` that mentions it |
+
+Not changed, by design: every Access user can see and change every job (a shared team workspace,
+noted by gpt-6-astra, not a defect); live Cloudflare header normalisation and deployed Access policy
+enforcement were not testable and stay a post-deploy check (`curl` the runner root and a page route
+without credentials).
+
+### Limits (decided by Opus 5.5)
+
+Each is a Worker var in `wrangler.jsonc` (or a runner environment setting) with the default shown.
+
+| Limit | Default | Where |
+|---|---|---|
+| Unfinished jobs (not `done`/`failed`, uploads in progress included) at once | 3 | `MAX_OPEN_JOBS` |
+| New jobs per Access user, rolling 24 h | 10 | `MAX_JOBS_PER_USER_DAY` |
+| New jobs overall, rolling 24 h | 20 | `MAX_JOBS_PER_DAY` |
+| LLM tokens (input + output, every call incl. retries) per job | 600,000 | `JOB_TOKEN_BUDGET` |
+| R2: uploads in progress + kept uploaded sources | 40 GB | `MAX_STORAGE_GB` |
+| Unfinished job idle before it expires | 14 days | `JOB_IDLE_DAYS` |
+| Runner free-disk reserve for heavy stages | 30 GB | runner `SUBS_MIN_FREE_GB` |
+| YouTube download size / wall-clock | 12G / 2 h | runner `SUBS_YT_MAX_FILESIZE`, `SUBS_YT_TIMEOUT_S` |
+| Source (any kind) and YouTube duration | 4 h | runner `SUBS_MAX_SOURCE_HOURS` |
+
+Consequences worth knowing: there is no "cancel" for a started job, so someone who abandons three
+jobs at the English check blocks new ones until they finish or expire after 14 days (the 429
+message says so). A job that hits its token budget fails with a plain message; retrying fails
+the same way until an admin raises `JOB_TOKEN_BUDGET`. A 5-hour sermon rendered for one language
+pair is far inside 600k tokens; the budget is a runaway guard, not a quota.
+
