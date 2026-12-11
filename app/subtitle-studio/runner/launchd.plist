@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Developers only: the normal path is install.command (website /video/#/setup), which writes its own agent.
+     Subtitle Studio runner. Copy to ~/Library/LaunchAgents/au.com.heartbeatchurch.subtitle-runner.plist,
+     replace /Users/YOU and the runner name, then: launchctl load -w <that file>.
+     No secrets here: the runner reads its token and the LLM key from the keychain. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key><string>au.com.heartbeatchurch.subtitle-runner</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/YOU/.heartbeat-subtitles/venv/bin/python3</string>
+		<string>/Users/YOU/work/heartbeat/app/subtitle-studio/runner/daemon.py</string>
+		<string>--base</string><string>https://live-translate.heartbeatchurch.com.au</string>
+		<string>--name</string><string>church-mini</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key><string>/Users/YOU/.heartbeat-subtitles/venv/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+		<key>SUBS_RECORDINGS</key><string>/Users/YOU/Movies</string>
+		<!-- local:<folder> (default), r2 and rclone paths are comma separated: "local:/Users/YOU/Movies/Subtitled Sermons,gdrive:HBC Media/Translated Sermons" -->
+		<key>SUBS_DELIVER_TO</key><string>local:/Users/YOU/Movies/Subtitled Sermons</string>
+		<!-- worker (default): the website translates, no key on this computer. azure and claude need a keychain key. -->
+		<key>SUBS_PROVIDER</key><string>worker</string>
+	</dict>
+	<key>RunAtLoad</key><true/>
+	<key>KeepAlive</key><true/>
+	<key>ThrottleInterval</key><integer>30</integer>
+	<key>ProcessType</key><string>Background</string>
+	<key>StandardOutPath</key><string>/Users/YOU/Library/Logs/heartbeat-subtitle-runner.log</string>
+	<key>StandardErrorPath</key><string>/Users/YOU/Library/Logs/heartbeat-subtitle-runner.log</string>
+</dict>
+</plist>

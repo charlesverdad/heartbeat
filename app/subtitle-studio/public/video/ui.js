@@ -1,0 +1,152 @@
+// Tiny DOM helpers and shared pieces. No framework, no innerHTML with data.
+
+export function h(tag, props, ...kids) {
+	const el = document.createElement(tag);
+	for (const [k, v] of Object.entries(props || {})) {
+		if (v == null || v === false) continue;
+		if (k === 'class') el.className = v;
+		else if (k === 'style') Object.assign(el.style, v);
+		else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+		else if (k === 'text') el.textContent = v;
+		else if (v === true) el.setAttribute(k, '');
+		else el.setAttribute(k, v);
+	}
+	for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+	return el;
+}
+
+export function fmt(t) {
+	t = Math.max(0, Math.round(t || 0));
+	const hh = Math.floor(t / 3600);
+	const mm = Math.floor((t % 3600) / 60);
+	const ss = t % 60;
+	return hh ? `${hh}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}` : `${mm}:${String(ss).padStart(2, '0')}`;
+}
+
+export function fmtLong(t) {
+	t = Math.round(t || 0);
+	const hh = Math.floor(t / 3600);
+	const mm = Math.floor((t % 3600) / 60);
+	const ss = t % 60;
+	return hh ? `${hh} h ${mm} min` : `${mm} min ${ss} s`;
+}
+
+/** "41:52", "1:21:30" or plain seconds -> seconds, or null. */
+export function parseTime(s) {
+	s = String(s).trim();
+	if (!s) return null;
+	if (/^\d+(\.\d+)?$/.test(s)) return Number(s);
+	const m = /^(?:(\d+):)?(\d{1,2}):(\d{1,2}(?:\.\d+)?)$/.exec(s);
+	if (!m) return null;
+	return Number(m[1] || 0) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+}
+
+export function fmtSize(b) {
+	if (!b) return '';
+	return b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.round(b / 1e6)} MB`;
+}
+
+export function fmtDate(iso) {
+	if (!iso) return '';
+	const d = new Date(/^\d{4}-\d{2}-\d{2}$/.test(iso) ? iso + 'T12:00:00' : iso);
+	return isNaN(d) ? '' : d.toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'long' });
+}
+
+export const clock = (ms) => new Date(ms).toLocaleTimeString('en-AU', { hour: 'numeric', minute: '2-digit' });
+
+const SVG = 'http://www.w3.org/2000/svg';
+export function icon(kind, size = 14) {
+	const s = document.createElementNS(SVG, 'svg');
+	s.setAttribute('viewBox', '0 0 24 24');
+	s.setAttribute('width', size);
+	s.setAttribute('height', size);
+	s.setAttribute('aria-hidden', 'true');
+	const p = document.createElementNS(SVG, 'path');
+	if (kind === 'play') (p.setAttribute('d', 'M7 4.5v15l12.5-7.5z'), p.setAttribute('fill', 'currentColor'));
+	else if (kind === 'pause') (p.setAttribute('d', 'M6 4h4v16H6zM14 4h4v16h-4z'), p.setAttribute('fill', 'currentColor'));
+	else {
+		p.setAttribute('d', 'M5 12h14M13 6l6 6-6 6');
+		p.setAttribute('fill', 'none');
+		p.setAttribute('stroke', 'currentColor');
+		p.setAttribute('stroke-width', '2');
+		p.setAttribute('stroke-linecap', 'round');
+		p.setAttribute('stroke-linejoin', 'round');
+	}
+	s.append(p);
+	return s;
+}
+
+let toastTimer;
+export function toast(text, problem = false) {
+	document.querySelector('.toast')?.remove();
+	const t = h('div', { class: 'toast' + (problem ? ' problem' : ''), role: problem ? 'alert' : 'status', text });
+	document.body.append(t);
+	clearTimeout(toastTimer);
+	toastTimer = setTimeout(() => t.remove(), problem ? 8000 : 3500);
+}
+
+/** Plain words for each job state. */
+export const STATE_WORDS = {
+	queued: 'Waiting for the church computer',
+	uploading: 'Uploading',
+	fetching: 'Getting the video',
+	transcribing: 'Writing out the English',
+	resolving: 'Looking for words we may have heard wrongly',
+	english: 'Waiting for you: check the English',
+	style: 'Waiting for you: languages and style',
+	translating: 'Translating',
+	building: 'Checking the subtitles',
+	check: 'Waiting for you: check and send',
+	rendering: 'Making the video',
+	delivering: 'Sending it',
+	publishing: 'Publishing the tracks',
+	done: 'Done',
+	failed: 'Stopped: needs a retry',
+};
+
+export function progressBar(p) {
+	const bar = h('div', { class: 'bar', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100 }, h('span'));
+	setProgress(bar, p);
+	return bar;
+}
+export function setProgress(bar, p) {
+	const known = typeof p === 'number';
+	bar.classList.toggle('busy', !known);
+	const inner = bar.firstChild;
+	if (known) {
+		bar.setAttribute('aria-valuenow', Math.round(p * 100));
+		inner.style.width = `${Math.max(2, Math.round(p * 100))}%`;
+		inner.style.marginLeft = '0';
+	} else {
+		bar.removeAttribute('aria-valuenow');
+		inner.style.width = '';
+	}
+}
+
+/** Stages that need the church computer's disk (it takes none of them while it is nearly full). */
+const HEAVY_STATES = ['fetching', 'transcribing', 'resolving', 'building', 'rendering'];
+
+/** "The church computer is off" (or low on disk) banner for a job that's waiting on it. */
+export function runnerNote(job, online, lowDisk = false) {
+	if (!job.waiting_for_runner) return null;
+	if (online && lowDisk && HEAVY_STATES.includes(job.state)) {
+		return h('div', { class: 'note problem', role: 'status' }, h('div', { class: 'grow' }, h('b', { text: 'The church computer is low on disk space.' }), h('span', { text: 'This is waiting until some space is cleared. Nothing is lost.' })));
+	}
+	if (online) return null;
+	return h('div', { class: 'note problem', role: 'status' }, h('div', { class: 'grow' }, h('b', { text: 'The church computer is switched off.' }), h('span', { text: "This will start by itself once it's on again. Nothing is lost." })));
+}
+
+/** A failed job: what stopped, and a button to try again. */
+export function failedCard(job, onRetry) {
+	if (job.error === 'expired') {
+		// Left untouched for too long: cleared, and not something to retry.
+		return h('div', { class: 'note problem', role: 'alert' }, h('div', { class: 'grow' }, h('b', { text: 'This video was left for too long and has been cleared.' }), h('span', { class: 'small', text: 'Unfinished videos are cleared after 14 days. Start it again from the front page.' }), h('span', { class: 'row' }, h('a', { class: 'btn', href: '#/' }, 'Back to the start'))));
+	}
+	const WHAT = { fetching: 'getting the video', transcribing: 'writing out the English', resolving: 'looking for misheard words', translating: 'translating', building: 'checking the subtitles', rendering: 'making the video', delivering: 'sending it', publishing: 'publishing the tracks' };
+	const btn = h('button', { type: 'button', class: 'btn danger', onclick: () => onRetry(btn) }, 'Try again');
+	return h(
+		'div',
+		{ class: 'note problem', role: 'alert' },
+		h('div', { class: 'grow' }, h('b', { text: `It stopped while ${WHAT[job.failed_stage] || 'working'}.` }), job.error ? h('span', { class: 'small', text: job.error }) : null, h('span', { class: 'row' }, btn)),
+	);
+}

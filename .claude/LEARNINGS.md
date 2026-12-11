@@ -896,3 +896,41 @@ Decided by Opus 5.5, for Charles's request to "only correct a few" lines:
 - **Glossaries for the Worker come from `youtube/zh_subs/glossary_*.json`** (build.mjs writes the gitignored `src/glossary.json`); edit those.
 - **Without headphones the microphone already hears the Zoom meeting**: two-way's default is mic-only; the mic + Zoom-window mix is only for headphones (else every line twice).
 - chrome-devtools `filePath` must be inside the primary working dir; save there and move the file to the scratchpad straight away (logs contain congregants' words; never commit them).
+
+## Subtitle Studio service (2026-12-11, `app/subtitle-studio`)
+- Split planes: Worker at `/video*` on the live-translate host (route beats the custom domain) holds
+  state; a home Mac "runner" polls over HTTPS and does every download/ASR/burn/Drive/YouTube step.
+  Cloud can't fetch YouTube (bot-blocked IPs) and the Worker holds no Google tokens.
+- Local E2E recipe: `wrangler d1 migrations apply --local`, `wrangler dev --port 8795 --var DEV_NO_ACCESS:1`,
+  insert a runner row with sha256 of a dev token, run `runner/daemon.py` with `SUBS_DEV_TOKEN=dev.<token>`
+  and `SUBS_DELIVER_TO=<local dir>`, `SUBS_YOUTUBE_TRACKS=0`. Test video: `say` + ffmpeg testsrc2.
+  Never point a test at real `gdrive:`.
+- D1: a state check followed by writes is a race. Put the guard inside each statement
+  (`AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND state IN …/epoch=?)`) and group them in `db.batch`
+  (one transaction); 0 changes → 409. Both reviewers reproduced the read-then-write version.
+- Claim must carry the runner version: the first claim can beat the first heartbeat (426 on startup).
+- A restyle must be a new revision, or idempotent delivery skips it as "already delivered".
+- Runner disk sweep must only touch delivered jobs; don't delete the uploaded source from R2 at
+  fetch time — it is the only other copy. Keep re-creatable media under R2 `tmp/` (lifecycle prefix
+  rules can't match a mid-key segment).
+- Worktree isolation refuses compound shell lines containing git/heredocs: run git commands alone.
+- Delivery defaults to R2 (`SUBS_DELIVER_TO=r2`; Drive is opt-in via an rclone path): the runner has no R2
+  credentials, so it uploads through the Worker (`/video`, parts, `complete`). R2 can't list multipart parts and
+  its ETag is not MD5, so accepted parts and their MD5s are kept in D1 (`video_parts`) and each part's MD5 is
+  verified in the Worker (`crypto.subtle.digest('MD5')` works in workerd; fakes.mjs teaches Node's WebCrypto it).
+  Buffer a part in memory to hash it: a tee'd stream has no length, and R2 `uploadPart` needs one.
+- Security review (2026-12-11): put admission limits in the creating `INSERT ... WHERE (SELECT COUNT(*) ...) < ?` so two
+  requests cannot both pass; count a separate `job_starts` table so start-then-cancel still counts. LLM spend is guarded in
+  `provider.py` (`before_call`/`after_call`), the runner's `stages.guard` wires it to the Worker's per-job D1 total.
+  `security -i` exits 0 on a failed command: read stderr. Pass keychain secrets as `-X <hex>` on stdin. A CalledProcessError
+  str() contains the whole argv: never log or report it raw (`runner/redact.py`).
+- Local-output change (2026-12-11, Charles: no Drive/R2 by default, video stays on the Mac mini): the runner's AI key
+  is gone (translation via the Worker `/llm`, key = Wrangler secret `AZURE_OPENAI_KEY`, `deploy.sh --secret`). The
+  `WorkerProvider` is `server_metered`: the Worker already charged the usage, so `stages.guard` must not charge again.
+  A Terminal `curl` has no Access cookie, so the installer embeds its bundle (base64 after `__ARCHIVE__`) rather than
+  fetching it; `curl -H @-` and `security -i` keep the key out of argv. A downloaded `.command` loses +x and is
+  quarantined: document right-click > Open and `bash ~/Downloads/install.command`. Never put `EOF` lines inside a
+  `python3 - <<'EOF'` heredoc that edits a file containing `EOF` (the shell runs the rest). Local E2E needs a fake
+  `mlx_whisper` on PYTHONPATH (canned words) and a fake chat server on 127.0.0.1 (the Worker allows an http loopback
+  endpoint only); the recording must be older than 60 s (the runner skips files still being written).
+- Security review 2 (2026-12-11): reserve the worst-case LLM spend in one guarded INSERT before the paid call (`llm_reservations`), settle after, charge by job id not epoch. The fake D1 now serialises `batch()` (one connection, concurrent batches collided). Open files with a pinned dir fd + O_NOFOLLOW/O_EXCL and fstat-compare dev/ino with what was validated; any symlink in the recordings folder is refused. `python3 -` heredocs in a compound `cd && ...` line are refused by the worktree guard: write the script to the scratchpad and run it alone.

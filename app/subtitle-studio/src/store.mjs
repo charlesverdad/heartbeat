@@ -1,0 +1,605 @@
+// Job state machine and the D1 operations that must be atomic.
+//
+// Two rules carry the whole design:
+//  - A runner's write counts only if it carries the job's current epoch (bumped on every
+//    claim), so a runner that stalled, lost its lease and woke up cannot overwrite anything.
+//  - A person's edit counts only if it was made against the text that is there now (its
+//    base hash), so an edit can never land on a line that changed underneath it.
+
+import { HttpError, textHash } from './util.mjs';
+
+export const MACHINE = ['fetching', 'transcribing', 'resolving', 'translating', 'building', 'rendering', 'delivering', 'publishing'];
+/** Stages that load the runner's CPU/GPU; a runner runs one of these at a time. */
+export const HEAVY = ['fetching', 'transcribing', 'resolving', 'building', 'rendering'];
+export const HUMAN = ['english', 'style', 'check'];
+export const NEXT = {
+	fetching: 'transcribing',
+	transcribing: 'resolving',
+	resolving: 'english',
+	translating: 'building',
+	building: 'check',
+	rendering: 'delivering',
+	delivering: 'done',
+	publishing: 'done',
+};
+export const LEASE_MS = 90_000;
+
+const inList = (xs) => xs.map(() => '?').join(',');
+
+export function parseJob(row) {
+	if (!row) return null;
+	return {
+		...row,
+		langs: row.langs ? JSON.parse(row.langs) : null,
+		style: row.style ? JSON.parse(row.style) : null,
+		data: row.data ? JSON.parse(row.data) : {},
+	};
+}
+
+/** What pages see: no runner internals beyond what the job page shows. */
+export function publicJob(job) {
+	const { epoch, lease_until, home, ...rest } = job;
+	return { ...rest, waiting_for_runner: MACHINE.includes(job.state) && !job.runner };
+}
+
+export async function getJob(db, id) {
+	const row = await db.prepare('SELECT * FROM jobs WHERE id = ?').bind(id).first();
+	if (!row) throw new HttpError(404, 'no such job');
+	return parseJob(row);
+}
+
+// ---------------------------------------------------------------- runner side
+
+/** A runner not heard from for this long no longer counts as holding a job's files. */
+export const HOME_STALE_MS = 10 * 60_000;
+
+/**
+ * Atomically claim the oldest claimable job. One statement, so two runners can't both win.
+ * heavyOk=false limits the claim to network-bound stages (translation, delivery).
+ * Affinity: fetching sets the job's home (the runner whose disk holds the files); later stages
+ * go to that runner, or to anyone once it has not been seen for HOME_STALE_MS.
+ */
+export async function claim(db, runner, { heavyOk, now }) {
+	const states = heavyOk ? MACHINE : MACHINE.filter((s) => !HEAVY.includes(s));
+	const row = await db
+		.prepare(
+			`UPDATE jobs SET runner = ?, epoch = epoch + 1, lease_until = ?, updated_at = ?,
+			   home = CASE WHEN state = 'fetching' THEN ? ELSE home END
+			 WHERE id = (SELECT j.id FROM jobs j WHERE j.state IN (${inList(states)}) AND j.lease_until < ?
+			     AND (j.state = 'fetching' OR j.home IS NULL OR j.home = ?
+			          OR NOT EXISTS (SELECT 1 FROM runners r WHERE r.name = j.home AND r.last_seen > ?))
+			   ORDER BY j.created_at LIMIT 1)
+			   AND lease_until < ?
+			 RETURNING *`,
+		)
+		.bind(runner, now + LEASE_MS, now, runner, ...states, now, runner, now - HOME_STALE_MS, now)
+		.first();
+	return parseJob(row);
+}
+
+export async function renew(db, id, runner, epoch, now) {
+	const r = await db
+		.prepare(`UPDATE jobs SET lease_until = ? WHERE id = ? AND runner = ? AND epoch = ? AND state IN (${inList(MACHINE)})`)
+		.bind(now + LEASE_MS, id, runner, epoch, ...MACHINE)
+		.run();
+	if (!r.meta.changes) throw new HttpError(409, 'lease lost', 'stale_epoch');
+}
+
+/** The job, if this runner still holds it at this epoch; otherwise 409. */
+export async function fenced(db, id, runner, epoch) {
+	const job = await getJob(db, id);
+	if (job.runner !== runner || job.epoch !== Number(epoch) || !MACHINE.includes(job.state)) {
+		throw new HttpError(409, 'lease lost', 'stale_epoch');
+	}
+	return job;
+}
+
+/**
+ * The fence as SQL, for the write statements themselves: true only while this runner still
+ * holds the job at this epoch. fenced() above is an early, friendlier check; correctness
+ * rests on this, because a lease can be lost between the read and the write.
+ */
+export function fenceSql(job, states = MACHINE) {
+	return {
+		sql: `EXISTS (SELECT 1 FROM jobs WHERE id = ? AND runner = ? AND epoch = ? AND state IN (${inList(states)}))`,
+		args: [job.id, job.runner, job.epoch, ...states],
+	};
+}
+
+export const staleEpoch = () => new HttpError(409, 'lease lost', 'stale_epoch');
+
+/**
+ * Run a runner's multi-row write in fenced chunks. Each chunk is one transaction that starts
+ * with a probe row-change on the job: 0 changes means the fence failed, and the chunk's other
+ * statements (which carry the same fence) wrote nothing. `make(fence)` builds a chunk's statements.
+ */
+async function fencedBatches(db, job, states, now, chunks) {
+	const f = fenceSql(job, states);
+	const out = [];
+	for (const make of chunks) {
+		const probe = db.prepare(`UPDATE jobs SET updated_at = ? WHERE id = ? AND ${f.sql}`).bind(now, job.id, ...f.args);
+		const rs = await db.batch([probe, ...make(f)]);
+		if (!rs[0].meta.changes) throw staleEpoch();
+		out.push(rs.slice(1));
+	}
+	return out;
+}
+
+/** Add LLM tokens to the job's persistent total, only while this runner still holds it. Returns the new total. */
+export async function addUsage(db, job, tokens) {
+	const f = fenceSql(job);
+	const row = await db
+		.prepare(`UPDATE jobs SET tokens_used = tokens_used + ? WHERE id = ? AND ${f.sql} RETURNING tokens_used`)
+		.bind(tokens, job.id, ...f.args)
+		.first();
+	if (!row) throw staleEpoch();
+	return row.tokens_used;
+}
+
+export const LLM_MAX_INFLIGHT = 2;
+export const LLM_RESERVATION_TTL_MS = 5 * 60_000;
+
+/**
+ * Settle reservations older than the TTL at their full cost (the Worker that held them may have
+ * died while Azure was billing). One transaction, so a row is charged once and removed once.
+ */
+export async function sweepLlm(db, jobId, now) {
+	const cutoff = now - LLM_RESERVATION_TTL_MS;
+	await db.batch([
+		db.prepare(`UPDATE jobs SET tokens_used = tokens_used + (SELECT COALESCE(SUM(tokens), 0) FROM llm_reservations WHERE job = ? AND created_at <= ?) WHERE id = ?`).bind(jobId, cutoff, jobId),
+		db.prepare(`DELETE FROM llm_reservations WHERE job = ? AND created_at <= ?`).bind(jobId, cutoff),
+	]);
+}
+
+/**
+ * Reserve `tokens` for one call, in one guarded INSERT: only while this runner holds the job at
+ * this epoch, fewer than LLM_MAX_INFLIGHT calls are in flight, and used + reserved + this fits the
+ * budget. Returns the reservation id, or the reason it was refused: 'stale' | 'busy' | 'budget'.
+ */
+export async function reserveLlm(db, job, tokens, budget, now) {
+	await sweepLlm(db, job.id, now);
+	const f = fenceSql(job);
+	const live = now - LLM_RESERVATION_TTL_MS;
+	const row = await db
+		.prepare(
+			`INSERT INTO llm_reservations (job, tokens, created_at)
+			 SELECT ?, ?, ?
+			 WHERE ${f.sql}
+			   AND (SELECT COUNT(*) FROM llm_reservations WHERE job = ? AND created_at > ?) < ?
+			   AND (SELECT tokens_used FROM jobs WHERE id = ?) + (SELECT COALESCE(SUM(tokens), 0) FROM llm_reservations WHERE job = ? AND created_at > ?) + ? <= ?
+			 RETURNING id`,
+		)
+		.bind(job.id, tokens, now, ...f.args, job.id, live, LLM_MAX_INFLIGHT, job.id, job.id, live, tokens, budget)
+		.first();
+	if (row) return { id: row.id };
+	// Refused: say why (these reads only choose the message; the INSERT above was the decision).
+	const cur = await db.prepare(`SELECT runner, epoch, state, tokens_used FROM jobs WHERE id = ?`).bind(job.id).first();
+	if (!cur || cur.runner !== job.runner || cur.epoch !== job.epoch || !MACHINE.includes(cur.state)) return { refused: 'stale' };
+	const n = (await db.prepare(`SELECT COUNT(*) n FROM llm_reservations WHERE job = ? AND created_at > ?`).bind(job.id, live).first()).n;
+	return n >= LLM_MAX_INFLIGHT ? { refused: 'busy' } : { refused: 'budget', used: cur.tokens_used };
+}
+
+/**
+ * End a reservation: charge `tokens` (actual usage, or the full reservation on a failure that may
+ * still have been billed) and drop the row. Keyed by the reservation and the job id only, never by
+ * the epoch: a successful upstream call is charged even if the runner lost its lease meanwhile.
+ * If the sweep already settled the row at full cost, nothing more is charged. Returns the new total.
+ */
+export async function settleLlm(db, jobId, resId, tokens) {
+	const rs = await db.batch([
+		db.prepare(`UPDATE jobs SET tokens_used = tokens_used + ? WHERE id = ? AND EXISTS (SELECT 1 FROM llm_reservations WHERE id = ?)`).bind(tokens, jobId, resId),
+		db.prepare(`DELETE FROM llm_reservations WHERE id = ?`).bind(resId),
+	]);
+	void rs;
+	return (await db.prepare(`SELECT tokens_used FROM jobs WHERE id = ?`).bind(jobId).first())?.tokens_used ?? 0;
+}
+
+const DATA_MAX = 32_000;
+
+/** `goto` sends a job backwards on ok:true: rendering found text problems, or delivery lost the file. */
+const GOTO = { rendering: 'check', delivering: 'rendering' };
+
+/** A runner's stage report: progress, done (advance), or failed. */
+export async function report(db, id, runner, { epoch, stage, ok, progress, error, data, goto }, now) {
+	if (goto !== undefined && (ok !== true || GOTO[stage] !== goto)) throw new HttpError(400, 'goto');
+	const job = await fenced(db, id, runner, epoch);
+	if (stage !== job.state) throw new HttpError(409, `job is in ${job.state}, not ${stage}`, 'wrong_stage');
+	const merged = { ...job.data, ...(data && typeof data === 'object' ? data : {}) };
+	const mergedText = JSON.stringify(merged);
+	if (mergedText.length > DATA_MAX) throw new HttpError(413, 'data too large');
+
+	let sql, args;
+	if (ok === false) {
+		sql = `UPDATE jobs SET state = 'failed', failed_stage = ?, error = ?, runner = NULL, lease_until = 0, progress = NULL, data = ?, updated_at = ?`;
+		args = [stage, String(error || 'failed').slice(0, 2000), mergedText, now];
+	} else if (ok === true) {
+		const next = goto ?? NEXT[stage];
+		const extra = [];
+		const extraArgs = [];
+		// Back to checking: the render no longer stands for any revision. (Back to rendering keeps it.)
+		if (goto === 'check') extra.push('render_rev = NULL');
+		if (stage === 'transcribing') {
+			// The runner's guess at the sermon span becomes the starting point a person confirms.
+			if (typeof merged.duration === 'number') extra.push('duration = ?'), extraArgs.push(merged.duration);
+			const g = merged.span_guess;
+			if (Array.isArray(g) && g.length === 2 && job.span_start == null) {
+				extra.push('span_start = ?', 'span_end = ?'), extraArgs.push(Number(g[0]), Number(g[1]));
+			}
+		}
+		sql = `UPDATE jobs SET state = ?, failed_stage = NULL, error = NULL, runner = NULL, lease_until = 0, progress = NULL, data = ?, updated_at = ?${extra.map((e) => ', ' + e).join('')}`;
+		args = [next, mergedText, now, ...extraArgs];
+	} else {
+		const p = typeof progress === 'number' && progress >= 0 && progress <= 1 ? progress : null;
+		sql = `UPDATE jobs SET progress = ?, data = ?, updated_at = ?`;
+		args = [p, mergedText, now];
+	}
+	const r = await db
+		.prepare(`${sql} WHERE id = ? AND runner = ? AND epoch = ? AND state = ?`)
+		.bind(...args, id, runner, Number(epoch), stage)
+		.run();
+	if (!r.meta.changes) throw staleEpoch();
+	return getJob(db, id);
+}
+
+/** Replace the job's sentences (transcribing only). Each needs a stable sid. */
+export async function putSentences(db, job, sentences, now = Date.now()) {
+	if (job.state !== 'transcribing') throw new HttpError(409, 'sentences are set while transcribing');
+	if (!Array.isArray(sentences) || sentences.length > 20000) throw new HttpError(400, 'sentences');
+	const seen = new Set();
+	const rows = [];
+	for (const [i, s] of sentences.entries()) {
+		if (typeof s.sid !== 'string' || !/^[A-Za-z0-9_-]{1,32}$/.test(s.sid) || seen.has(s.sid)) throw new HttpError(400, `bad sid at ${i}`);
+		seen.add(s.sid);
+		const text = String(s.text ?? '');
+		const kind = ['speech', 'song', 'halluc'].includes(s.kind) ? s.kind : 'song'; // unknown kinds are not translated
+		rows.push([job.id, s.sid, i, Number(s.start), Number(s.end), kind, text, text, await textHash(text), s.suggest ? JSON.stringify(s.suggest) : null]);
+	}
+	// Every statement carries the fence, so a runner that lost its lease mid-way writes nothing more.
+	const chunks = [];
+	for (let i = 0; i < Math.max(rows.length, 1); i += 400) {
+		chunks.push((f) => [
+			...(i === 0 ? [db.prepare(`DELETE FROM sentences WHERE job = ? AND ${f.sql}`).bind(job.id, ...f.args)] : []),
+			...rows.slice(i, i + 400).map((r) =>
+				db
+					.prepare(
+						`INSERT INTO sentences (job, sid, idx, start, end, kind, base, text, hash, suggest, rev)
+						 SELECT ?,?,?,?,?,?,?,?,?,?,0 WHERE ${f.sql}`,
+					)
+					.bind(...r, ...f.args),
+			),
+		]);
+	}
+	await fencedBatches(db, job, ['transcribing'], now, chunks);
+	return sentences.length;
+}
+
+/** Resolver suggestions, per sid (resolving only). */
+export async function putSuggestions(db, job, items, now = Date.now()) {
+	if (job.state !== 'resolving') throw new HttpError(409, 'suggestions are set while resolving');
+	if (!Array.isArray(items)) throw new HttpError(400, 'items');
+	const chunks = [];
+	for (let i = 0; i < Math.max(items.length, 1); i += 400) {
+		chunks.push((f) =>
+			items
+				.slice(i, i + 400)
+				.map((it) =>
+					db
+						.prepare(`UPDATE sentences SET suggest = ? WHERE job = ? AND sid = ? AND ${f.sql}`)
+						.bind(it.suggest == null ? null : JSON.stringify(it.suggest), job.id, String(it.sid), ...f.args),
+				),
+		);
+	}
+	await fencedBatches(db, job, ['resolving'], now, chunks);
+	return items.length;
+}
+
+/**
+ * Machine translations. Stored only where the English is still what was translated
+ * (en_hash matches), and never over a person's wording for that same English.
+ */
+export async function putTranslations(db, job, lang, items, now) {
+	if (job.state !== 'translating') throw new HttpError(409, 'translations are set while translating');
+	if (!(job.langs || []).includes(lang)) throw new HttpError(400, 'lang not in this job');
+	if (!Array.isArray(items)) throw new HttpError(400, 'items');
+	const rev = job.rev;
+	const rows = [];
+	for (const it of items) {
+		const text = String(it.text ?? '');
+		rows.push([lang, text, rev, await textHash(text), job.id, String(it.sid), String(it.en_hash)]);
+	}
+	const chunks = [];
+	for (let i = 0; i < Math.max(rows.length, 1); i += 400) {
+		chunks.push((f) =>
+			rows.slice(i, i + 400).map((r) =>
+				db
+					.prepare(
+						`INSERT INTO translations (job, sid, lang, text, en_hash, source, rev, hash)
+						 SELECT ?, sid, ?, ?, hash, 'mt', ?, ? FROM sentences WHERE job = ? AND sid = ? AND hash = ? AND ${f.sql}
+						 ON CONFLICT (job, sid, lang) DO UPDATE SET text = excluded.text, en_hash = excluded.en_hash, source = 'mt', rev = excluded.rev, hash = excluded.hash
+						 WHERE NOT (translations.source = 'human' AND translations.en_hash = excluded.en_hash)`,
+					)
+					.bind(job.id, r[0], r[1], r[2], r[3], r[4], r[5], r[6], ...f.args),
+			),
+		);
+	}
+	const results = await fencedBatches(db, job, ['translating'], now, chunks);
+	const stored = results.flat().reduce((n, r) => n + (r.meta?.changes || 0), 0);
+	return { stored, stale: items.length - stored };
+}
+
+/** Speech lines inside the span that still need a translation in some language. */
+export async function translationTodo(db, job) {
+	const langs = job.langs || [];
+	const todo = {};
+	for (const lang of langs) {
+		const { results } = await db
+			.prepare(
+				`SELECT s.sid FROM sentences s
+				 LEFT JOIN translations t ON t.job = s.job AND t.sid = s.sid AND t.lang = ? AND t.en_hash = s.hash
+				 WHERE s.job = ? AND s.kind = 'speech' AND s.end > ? AND s.start < ? AND t.sid IS NULL
+				 ORDER BY s.idx`,
+			)
+			.bind(lang, job.id, job.span_start ?? 0, job.span_end ?? 1e9)
+			.all();
+		todo[lang] = results.map((r) => r.sid);
+	}
+	return todo;
+}
+
+export async function exportJob(db, job) {
+	const { results: sentences } = await db.prepare('SELECT sid, idx, start, end, kind, base, text, hash, suggest FROM sentences WHERE job = ? ORDER BY idx').bind(job.id).all();
+	const { results: translations } = await db.prepare('SELECT sid, lang, text, en_hash, source FROM translations WHERE job = ?').bind(job.id).all();
+	return {
+		job: publicJob(job),
+		sentences: sentences.map((s) => ({ ...s, suggest: s.suggest ? JSON.parse(s.suggest) : null })),
+		translations,
+		todo: await translationTodo(db, job),
+	};
+}
+
+// ---------------------------------------------------------------- page side
+
+const EN_STATES = ['english', 'check'];
+
+/**
+ * Apply a person's edits. Each must name the hash of the text it was made against; one that
+ * doesn't match is returned as a conflict with the current text, never applied.
+ * A translation edit also names the English it was written against (en_hash); if that English
+ * has changed since, the whole request is refused, so nobody blesses a translation of old text.
+ * An English (or keep/drop) edit while checking sends the job back through translation,
+ * which re-translates only the lines whose English changed.
+ *
+ * Everything lands in ONE batch, and every statement is guarded by the job still being in a
+ * state that allows these edits. The state change to 'translating' is the last statement of
+ * the same batch, so Send can't slip between an English edit and its re-translation: either
+ * the edit batch wins (Send then sees 'translating') or Send wins (the batch writes nothing).
+ */
+export async function applyEdits(db, id, edits, author, now) {
+	if (!Array.isArray(edits) || !edits.length || edits.length > 2000) throw new HttpError(400, 'edits');
+	const job = await getJob(db, id);
+	let touchesTranslation = false;
+	let touchesEnglish = false;
+	for (const e of edits) {
+		if (!['en', 'kind', 'fa', 'zh'].includes(e.field)) throw new HttpError(400, 'field');
+		if (typeof e.sid !== 'string' || typeof e.text !== 'string' || e.text.length > 2000) throw new HttpError(400, 'edit');
+		if (typeof e.base_hash !== 'string') throw new HttpError(400, 'base_hash');
+		if ((e.field === 'en' || e.field === 'kind') && !EN_STATES.includes(job.state)) throw new HttpError(409, `can't change the English while ${job.state}`, 'locked');
+		if ((e.field === 'fa' || e.field === 'zh') && job.state !== 'check') throw new HttpError(409, `can't change a translation while ${job.state}`, 'locked');
+		if ((e.field === 'fa' || e.field === 'zh') && !(job.langs || []).includes(e.field)) throw new HttpError(400, 'lang not in this job');
+		if (e.field === 'kind' && !['speech', 'dropped'].includes(e.text)) throw new HttpError(400, 'kind');
+		if (e.field === 'fa' || e.field === 'zh') {
+			if (typeof e.en_hash !== 'string') throw new HttpError(400, 'en_hash');
+			const cur = await db.prepare('SELECT hash FROM sentences WHERE job = ? AND sid = ?').bind(id, e.sid).first();
+			if (cur?.hash !== e.en_hash) throw new HttpError(409, `the English of ${e.sid} has changed since you translated it`, 'conflict');
+			touchesTranslation = true;
+		} else touchesEnglish = true;
+	}
+	// A request with a translation edit needs 'check'; English-only edits are fine in english or check.
+	const states = touchesTranslation ? ['check'] : EN_STATES;
+	const guard = { sql: `EXISTS (SELECT 1 FROM jobs WHERE id = ? AND state IN (${inList(states)}))`, args: [id, ...states] };
+	const newRev = '(SELECT rev FROM jobs WHERE id = ?)';
+	const stmts = [db.prepare(`UPDATE jobs SET rev = rev + 1, updated_at = ? WHERE id = ? AND state IN (${inList(states)}) RETURNING rev`).bind(now, id, ...states)];
+	const at = []; // statement index of each edit's UPDATE
+	for (const e of edits) {
+		const isTr = e.field === 'fa' || e.field === 'zh';
+		const text = e.text.replace(/\s+/g, ' ').trim();
+		const hash = await textHash(text);
+		let update, mark; // mark: how to recognise the row this edit wrote (it carries this request's rev)
+		if (e.field === 'en') {
+			update = db
+				.prepare(`UPDATE sentences SET text = ?, hash = ?, rev = ${newRev} WHERE job = ? AND sid = ? AND hash = ? AND ${guard.sql}`)
+				.bind(text, hash, id, id, e.sid, e.base_hash, ...guard.args);
+			mark = { col: 'hash', val: hash };
+		} else if (e.field === 'kind') {
+			// base_hash is the line's English hash: dropping a line someone just edited is a conflict.
+			update = db
+				.prepare(`UPDATE sentences SET kind = ?, rev = ${newRev} WHERE job = ? AND sid = ? AND hash = ? AND ${guard.sql}`)
+				.bind(e.text, id, id, e.sid, e.base_hash, ...guard.args);
+			mark = { col: 'kind', val: e.text };
+		} else {
+			// Against the current translation's hash, and only while the English is the one the
+			// person saw; it becomes theirs, tied to that English.
+			update = db
+				.prepare(
+					`UPDATE translations SET text = ?, hash = ?, source = 'human', rev = ${newRev}, en_hash = ?
+					 WHERE job = ? AND sid = ? AND lang = ? AND hash = ?
+					   AND (SELECT hash FROM sentences WHERE job = ? AND sid = ?) = ? AND ${guard.sql}`,
+				)
+				.bind(text, hash, id, e.en_hash, id, e.sid, e.field, e.base_hash, id, e.sid, e.en_hash, ...guard.args);
+			mark = { col: 'hash', val: hash };
+		}
+		at.push(stmts.length);
+		stmts.push(update);
+		// The audit row exists only if the edit's row carries this request's revision.
+		const table = isTr ? 'translations' : 'sentences';
+		const where = `s.job = j.id AND s.sid = ? ${isTr ? 'AND s.lang = ?' : ''} AND s.rev = j.rev AND s.${mark.col} = ?`;
+		stmts.push(
+			db
+				.prepare(
+					`INSERT INTO edits (job, sid, field, text, base_hash, rev, author, at)
+					 SELECT ?,?,?,?,?, j.rev, ?, ? FROM jobs j WHERE j.id = ? AND ${guard.sql} AND EXISTS (SELECT 1 FROM ${table} s WHERE ${where})`,
+				)
+				.bind(id, e.sid, e.field, e.text, e.base_hash, author, now, id, ...guard.args, e.sid, ...(isTr ? [e.field] : []), mark.val),
+		);
+	}
+	if (touchesEnglish) {
+		// Only if some English line carries this request's revision, i.e. an edit really landed.
+		stmts.push(
+			db
+				.prepare(
+					`UPDATE jobs SET state = 'translating', runner = NULL, lease_until = 0, updated_at = ?
+					 WHERE id = ? AND state = 'check' AND EXISTS (SELECT 1 FROM sentences s WHERE s.job = jobs.id AND s.rev = jobs.rev)`,
+				)
+				.bind(now, id),
+		);
+	}
+	const rs = await db.batch(stmts);
+	const bumped = rs[0].results?.[0];
+	if (!bumped) {
+		const cur = await getJob(db, id);
+		throw new HttpError(409, `can't change the text while ${cur.state}`, 'locked');
+	}
+	const applied = [];
+	const conflicts = [];
+	for (const [i, e] of edits.entries()) {
+		if (rs[at[i]].meta.changes) {
+			applied.push(e.sid);
+			continue;
+		}
+		const cur =
+			e.field === 'fa' || e.field === 'zh'
+				? await db.prepare('SELECT text, hash FROM translations WHERE job = ? AND sid = ? AND lang = ?').bind(id, e.sid, e.field).first()
+				: await db.prepare('SELECT text, hash, kind FROM sentences WHERE job = ? AND sid = ?').bind(id, e.sid).first();
+		conflicts.push({ sid: e.sid, field: e.field, current: cur || null });
+	}
+	return { rev: bumped.rev, applied, conflicts };
+}
+
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** "Change it everywhere": whole-word, case-insensitive, in the English of speech lines. */
+export async function replaceAll(db, id, find, replace, { remember, author, now }) {
+	find = String(find || '').trim();
+	replace = String(replace ?? '').trim();
+	if (!find || find.length > 100 || replace.length > 100) throw new HttpError(400, 'find/replace');
+	const job = await getJob(db, id);
+	if (!EN_STATES.includes(job.state)) throw new HttpError(409, `can't change the English while ${job.state}`, 'locked');
+	const re = new RegExp(`(?<![\\p{L}\\p{N}])${escapeRe(find)}(?![\\p{L}\\p{N}])`, 'giu');
+	const { results } = await db.prepare(`SELECT sid, text, hash FROM sentences WHERE job = ? AND kind = 'speech'`).bind(id).all();
+	const edits = [];
+	let count = 0;
+	for (const s of results) {
+		const n = (s.text.match(re) || []).length;
+		if (!n) continue;
+		count += n;
+		edits.push({ sid: s.sid, field: 'en', text: s.text.replace(re, replace), base_hash: s.hash });
+	}
+	let out = { rev: job.rev, applied: [], conflicts: [] };
+	if (edits.length) out = await applyEdits(db, id, edits, author, now);
+	if (remember && replace) {
+		await db.prepare('INSERT OR IGNORE INTO words (from_text, to_text, added_by, at) VALUES (?,?,?,?)').bind(find, replace, author, now).run();
+	}
+	return { ...out, count };
+}
+
+/** A person finishes a step. `from` must be the current state, so a double click is harmless. */
+export async function advance(db, id, from, body, now) {
+	const job = await getJob(db, id);
+	if (job.state !== from) throw new HttpError(409, `job is in ${job.state}`, 'wrong_state');
+	if (from === 'english') {
+		if (job.span_start == null || job.span_end == null || job.span_end <= job.span_start) throw new HttpError(400, 'set where the sermon starts and ends first');
+		await setState(db, id, from, 'style', now);
+	} else if (from === 'style') {
+		const style = body.style;
+		const langs = style.subs.map((s) => s.lang);
+		const r = await db
+			.prepare(`UPDATE jobs SET state = 'translating', style = ?, langs = ?, runner = NULL, lease_until = 0, updated_at = ? WHERE id = ? AND state = 'style'`)
+			.bind(JSON.stringify(style), JSON.stringify(langs), now, id)
+			.run();
+		if (!r.meta.changes) throw new HttpError(409, 'state changed', 'wrong_state');
+	} else if (from === 'check') {
+		await requireTranslated(db, job);
+		// The state guard is what makes this race-free: an English edit moves the job out of
+		// 'check' in its own batch, so whichever of the two wins, the other changes nothing.
+		const data = { ...job.data, publish_tracks: !!body.publish_tracks };
+		const r = await db
+			.prepare(`UPDATE jobs SET state = 'rendering', render_rev = rev, data = ?, runner = NULL, lease_until = 0, updated_at = ? WHERE id = ? AND state = 'check'`)
+			.bind(JSON.stringify(data), now, id)
+			.run();
+		if (!r.meta.changes) throw new HttpError(409, 'state changed', 'wrong_state');
+	} else {
+		throw new HttpError(400, 'from');
+	}
+	return getJob(db, id);
+}
+
+/**
+ * Sending needs every speech line in the span translated for today's English. (Not
+ * data.qa.issues: those can be stale after a translation edit, and the render re-checks.)
+ */
+async function requireTranslated(db, job) {
+	const todo = await translationTodo(db, job);
+	const missing = Object.values(todo).reduce((n, xs) => n + xs.length, 0);
+	if (missing) throw new HttpError(409, `${missing} lines still need translating`, 'untranslated');
+}
+
+async function setState(db, id, from, to, now) {
+	const r = await db.prepare('UPDATE jobs SET state = ?, runner = NULL, lease_until = 0, updated_at = ? WHERE id = ? AND state = ?').bind(to, now, id, from).run();
+	if (!r.meta.changes) throw new HttpError(409, 'state changed', 'wrong_state');
+}
+
+export async function retry(db, id, now) {
+	const job = await getJob(db, id);
+	if (job.state !== 'failed' || !MACHINE.includes(job.failed_stage)) throw new HttpError(409, 'only a failed job can be retried');
+	// A failed render usually means the text is the problem: go back to checking, so a person
+	// can fix it and Send again, instead of rendering the same text into the same failure.
+	if (job.failed_stage === 'rendering') {
+		const r = await db
+			.prepare(`UPDATE jobs SET state = 'check', render_rev = NULL, runner = NULL, lease_until = 0, updated_at = ? WHERE id = ? AND state = 'failed'`)
+			.bind(now, id)
+			.run();
+		if (!r.meta.changes) throw new HttpError(409, 'state changed', 'wrong_state');
+	} else {
+		await setState(db, id, 'failed', job.failed_stage, now);
+	}
+	return getJob(db, id);
+}
+
+/** New style after checking or delivery: re-render, without translating again. It is a new
+ * revision, so delivery sends a new file instead of finding the old receipt. */
+export async function restyle(db, id, style, now) {
+	const job = await getJob(db, id);
+	if (!['check', 'done'].includes(job.state)) throw new HttpError(409, `can't restyle while ${job.state}`);
+	const langs = style.subs.map((s) => s.lang);
+	if (JSON.stringify([...langs].sort()) !== JSON.stringify([...(job.langs || [])].sort())) {
+		throw new HttpError(400, 'a new language needs translating: start from Languages and style');
+	}
+	if (job.state === 'check') await requireTranslated(db, job); // same rule as Send
+	const r = await db
+		.prepare(`UPDATE jobs SET style = ?, state = 'rendering', rev = rev + 1, render_rev = rev + 1, runner = NULL, lease_until = 0, updated_at = ? WHERE id = ? AND state = ?`)
+		.bind(JSON.stringify(style), now, id, job.state)
+		.run();
+	if (!r.meta.changes) throw new HttpError(409, 'state changed');
+	return getJob(db, id);
+}
+
+export async function setSpan(db, id, start, end, now) {
+	start = Number(start);
+	end = Number(end);
+	if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) throw new HttpError(400, 'span');
+	const r = await db
+		.prepare(`UPDATE jobs SET span_start = ?, span_end = ?, updated_at = ? WHERE id = ? AND state = 'english' AND (duration IS NULL OR ? <= duration + 1)`)
+		.bind(start, end, now, id, end)
+		.run();
+	if (!r.meta.changes) throw new HttpError(409, 'the span can only be set while checking the English, inside the recording');
+	return getJob(db, id);
+}
+
+export async function publishTracks(db, id, now) {
+	const r = await db
+		.prepare(`UPDATE jobs SET state = 'publishing', runner = NULL, lease_until = 0, updated_at = ? WHERE id = ? AND state = 'done'`)
+		.bind(now, id)
+		.run();
+	if (!r.meta.changes) throw new HttpError(409, 'tracks can be published once the job is done');
+	return getJob(db, id);
+}

@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""Subtitle Studio runner: the local computer that does the heavy work for the website.
+
+It polls the Worker for jobs, runs each stage in a child process, and keeps the job's
+lease alive while the stage runs. If the lease is lost (this Mac slept, the network
+dropped and another runner took over), the child is killed at once: the Worker
+would refuse its writes anyway, because of the epoch.
+
+There are two slots. The heavy slot runs one CPU/GPU stage at a time (fetch, Whisper,
+build, burn). The light slot runs network-bound stages (translation, delivery)
+alongside it.
+
+    python3 daemon.py --base https://live-translate.heartbeatchurch.com.au --name church-mini
+
+The runner key is read from the login keychain (the installer puts it there; the website's
+/video/#/setup page makes it). Configuration that is not secret comes from the environment:
+
+    SUBS_WORKDIR        where job folders live (default ~/Library/Application Support/heartbeat-subtitles)
+    SUBS_RECORDINGS     where recordings are picked up: a folder on this computer (e.g. ~/Movies), or an
+                        rclone path of a Drive folder, e.g. "gdrive:HBC Media/Stream Recordings"
+    SUBS_DELIVER_TO     where finished videos go, comma separated: "local:<folder>" (default
+                        local:~/Movies/Subtitled Sermons), "r2" (uploaded to the website, downloaded from its
+                        page), an rclone path for Google Drive, e.g. "gdrive:HBC Media/Translated Sermons"
+    SUBS_PROVIDER       worker (default: the website translates, this computer holds no AI key), azure or claude
+    SUBS_CANARY_VIDEO   a public YouTube id fetched once a day to prove YouTube still serves this runner
+    SUBS_MIN_FREE_GB    free disk (GB) below which heavy stages are not claimed (default 30)
+    SUBS_MAX_SOURCE_HOURS  longest recording accepted (default 4)
+    SUBS_YT_MAX_FILESIZE, SUBS_YT_TIMEOUT_S   YouTube download size cap (default 12G) and wall-clock limit (default 7200)
+"""
+import argparse, json, logging, os, pathlib, re, shutil, signal, subprocess, sys, threading, time
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import localfiles  # noqa: E402
+from client import Client, StaleEpoch, ApiError, delivery_targets, keychain_token  # noqa: E402
+from redact import redact, safe_traceback  # noqa: E402
+
+VERSION = "0.4.0"
+POLL_S = 15
+RENEW_S = 30
+HEARTBEAT_S = 30
+RECORDINGS_S = 300
+LOCAL_RECORDINGS_S = 60     # listing a local folder is cheap
+CANARY_S = 24 * 3600
+EXPIRED_S = 3600
+KEEP_FREE_GB = 30          # default of SUBS_MIN_FREE_GB
+JOB_ID = re.compile(r"[0-9a-f]{32}")
+
+log = logging.getLogger("runner")
+
+
+def git_commit():
+    r = subprocess.run(["git", "-C", str(HERE), "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
+    return r.stdout.strip() or "unknown"
+
+
+def disk_free_gb(path):
+    return shutil.disk_usage(path).free / 1e9
+
+
+def min_free_gb():
+    """The disk reserve: below this the runner takes no heavy stage (SUBS_MIN_FREE_GB, default 30)."""
+    try:
+        v = float(os.environ.get("SUBS_MIN_FREE_GB", KEEP_FREE_GB))
+    except ValueError:
+        return float(KEEP_FREE_GB)
+    return v if v >= 0 else float(KEEP_FREE_GB)
+
+
+def preflight(workdir):
+    """Fail at start, not mid-job, when a tool or font is missing."""
+    problems = []
+    for tool in ("ffmpeg", "ffprobe"):
+        if not shutil.which(tool):
+            problems.append(f"{tool} is not installed")
+    # rclone is for Google Drive only: a Drive recordings folder, Drive sources, the Drive delivery.
+    if not shutil.which("rclone"):
+        rec = os.environ.get("SUBS_RECORDINGS")
+        if delivery_targets()[2] or (rec and localfiles.local_recordings_dir(rec) is None):
+            problems.append("rclone is not installed (SUBS_DELIVER_TO or SUBS_RECORDINGS names a Drive path)")
+    if not shutil.which("yt-dlp"):
+        log.warning("yt-dlp is not installed: YouTube links will fail (Drive and uploads still work)")
+    fonts = HERE.parent.parent.parent / "youtube" / "zh_subs" / "fonts"
+    if not fonts.is_dir() or not any(fonts.iterdir()):
+        problems.append(f"no burn fonts in {fonts}: run youtube/zh_subs/fetch_fonts.py")
+    if disk_free_gb(workdir) < min_free_gb() / 2:
+        problems.append(f"only {disk_free_gb(workdir):.0f} GB free in {workdir}")
+    return problems
+
+
+def delivers():
+    """What this runner can deliver to, for the website's "Where should it go?" panel."""
+    local, to_r2, folder = delivery_targets()
+    return (["local"] if local else []) + (["r2"] if to_r2 else []) + (["drive"] if folder else [])
+
+
+def recordings_folder():
+    """The local recordings folder (a Path), or None when recordings come from Drive or nowhere."""
+    return localfiles.local_recordings_dir(os.environ.get("SUBS_RECORDINGS"))
+
+
+def version_tuple(v):
+    """'0.10.1' -> (0, 10, 1): "0.10.0" is newer than "0.9.0", which a string compare gets wrong."""
+    return tuple(int(x) for x in re.findall(r"\d+", str(v)))
+
+
+def _mtime_size(f):
+    try:
+        st = f.stat()
+        return st.st_mtime, st.st_size
+    except FileNotFoundError:   # another process removed it between listing and stat
+        return None
+
+
+def sweep(workdir, keep_job_ids=()):
+    """Delete the big files (source video, burns) of FINISHED jobs, oldest first, until
+    there's room. A job folder is finished when delivering left a .done marker (a stage
+    starting again clears it), so a job that is waiting on a person keeps its media.
+    Small files (cues, ASS, logs) stay, for debugging."""
+    if disk_free_gb(workdir) >= min_free_gb():
+        return
+    big = []
+    for job_dir in pathlib.Path(workdir).iterdir():
+        if not job_dir.is_dir() or job_dir.name in keep_job_ids or not (job_dir / ".done").exists():
+            continue
+        for f in job_dir.rglob("*"):
+            ms = _mtime_size(f)
+            if ms and f.is_file() and f.suffix.lower() in (".mp4", ".mov", ".mkv", ".m4v", ".wav", ".webm") and ms[1] > 50e6:
+                big.append((ms[0], f))
+    for _, f in sorted(big, key=lambda t: t[0]):
+        log.info("sweep: deleting %s", f)
+        try:
+            f.unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass
+        if disk_free_gb(workdir) >= min_free_gb():
+            break
+
+
+def kill_group(pid, wait=5):
+    """SIGTERM a stage's process group, then SIGKILL what is left."""
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    for _ in range(int(wait * 10)):
+        time.sleep(0.1)
+        try:
+            os.killpg(pid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def kill_stale_stage(job_dir, marker="stages.py"):
+    """Kill a previous stage process of this job that is still running (an orphan from a
+    lost lease). The pid file names it; `ps` confirms the pid still belongs to a stage
+    runner and wasn't recycled for something else."""
+    pidf = job_dir / "stage.pid"
+    try:
+        pid = int(pidf.read_text().strip())
+    except (OSError, ValueError):
+        return False
+    pidf.unlink(missing_ok=True)
+    cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+    if marker not in cmd:
+        return False
+    log.warning("killing the previous stage of %s (pid %s) before starting a new one", job_dir.name[:8], pid)
+    kill_group(pid)
+    return True
+
+
+class Runner:
+    def __init__(self, args):
+        self.args = args
+        self.workdir = pathlib.Path(args.workdir).expanduser()
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        self.client = Client(args.base, keychain_token(args.name))
+        self.stop = threading.Event()
+        self.busy_heavy = False
+        self.active = set()
+        self.children = set()   # pids of running stage processes (each leads its own group)
+        self.lock = threading.Lock()
+
+    def low_disk(self):
+        return disk_free_gb(self.workdir) < min_free_gb()
+
+    def cleanup_expired(self):
+        """Delete the working folders of jobs the Worker expired (idle for too long). Only
+        folders named like a job id, and never one a stage is running in."""
+        n = 0
+        for jid in self.client.expired():
+            if not isinstance(jid, str) or not JOB_ID.fullmatch(jid):
+                continue
+            with self.lock:
+                if jid in self.active:
+                    continue
+            d = self.workdir / jid
+            if d.is_dir() and not d.is_symlink():
+                kill_stale_stage(d)
+                log.info("expired job %s: deleting its working folder", jid[:8])
+                shutil.rmtree(d, ignore_errors=True)
+                n += 1
+        return n
+
+    def cleanup_loop(self):
+        while not self.stop.is_set():
+            try:
+                self.cleanup_expired()
+            except Exception as e:
+                log.warning("cleanup: %s", redact(e))
+            self.stop.wait(EXPIRED_S)
+
+    # -- background chores
+    def heartbeat_loop(self):
+        while not self.stop.is_set():
+            try:
+                r = self.client.heartbeat(version=VERSION, commit=git_commit(), busy_heavy=self.busy_heavy,
+                                          disk_free_gb=round(disk_free_gb(self.workdir), 1),
+                                          low_disk=self.low_disk(), delivers=delivers(),
+                                          local_dir=delivery_targets()[0],
+                                          recordings_dir=str(recordings_folder() or "") or None)
+                if r and r.get("min_version") and version_tuple(r["min_version"]) > version_tuple(VERSION):
+                    log.error("the server wants runner %s or newer (this is %s): pull and restart", r["min_version"], VERSION)
+            except Exception as e:  # keep beating through network blips
+                log.warning("heartbeat: %s", redact(e))
+            self.stop.wait(HEARTBEAT_S)
+
+    def recordings_loop(self):
+        src = os.environ.get("SUBS_RECORDINGS")
+        if not src:
+            log.info("SUBS_RECORDINGS not set: the website won't list recordings")
+            return
+        folder = recordings_folder()
+        if folder:
+            return self.local_recordings_loop(folder)
+        while not self.stop.is_set():
+            try:
+                out = subprocess.run(["rclone", "lsjson", "--files-only", "--no-mimetype", src],
+                                     capture_output=True, text=True, timeout=120, check=True).stdout
+                items = [{"id": f.get("ID"), "name": f["Name"], "size": f.get("Size"), "modified": f.get("ModTime")}
+                         for f in json.loads(out)
+                         if f.get("ID") and f["Name"].lower().endswith((".mp4", ".mov", ".mkv", ".m4v"))]
+                items.sort(key=lambda f: f["modified"] or "", reverse=True)
+                self.client.put_recordings(items[:100])
+            except Exception as e:
+                log.warning("recordings: %s", redact(e))
+            self.stop.wait(RECORDINGS_S)
+
+    def local_recordings_loop(self, folder):
+        """Tell the website which videos sit in the recordings folder (never their paths)."""
+        warned = False
+        while not self.stop.is_set():
+            try:
+                if not folder.is_dir():
+                    if not warned:
+                        log.warning("recordings folder %s does not exist: nothing to list", folder)
+                        warned = True
+                else:
+                    warned = False
+                    self.client.put_recordings(localfiles.list_recordings(folder))
+            except Exception as e:
+                log.warning("recordings: %s", redact(e))
+            self.stop.wait(LOCAL_RECORDINGS_S)
+
+    def canary_loop(self):
+        vid = os.environ.get("SUBS_CANARY_VIDEO")
+        if not vid or not shutil.which("yt-dlp"):
+            return
+        while not self.stop.is_set():
+            r = subprocess.run(["yt-dlp", "--simulate", "--quiet", "--no-warnings", "-f", "bestaudio",
+                                f"https://www.youtube.com/watch?v={vid}"], capture_output=True, text=True, timeout=300)
+            if r.returncode:
+                log.error("CANARY: YouTube is refusing this runner: %s", redact((r.stderr or "").strip()[-300:]))
+            else:
+                log.info("canary: YouTube ok")
+            self.stop.wait(CANARY_S)
+
+    # -- jobs
+    def slot_loop(self, heavy):
+        name = "heavy" if heavy else "light"
+        while not self.stop.is_set():
+            try:
+                self.slot_once(heavy, name)
+            except Exception:   # one bad iteration must not end this slot for good
+                log.error("%s slot: iteration failed, carrying on\n%s", name, safe_traceback())
+                self.stop.wait(POLL_S)
+
+    def slot_once(self, heavy, name):
+        if heavy and self.low_disk():
+            # Free what the sweep may take; if there is still no room, take no heavy work at all
+            # (a download or burn could fill the disk the rest of the machine lives on).
+            try:
+                with self.lock:
+                    keep = set(self.active)
+                sweep(self.workdir, keep)
+            except Exception:
+                log.error("sweep failed\n%s", safe_traceback())
+            if self.low_disk():
+                log.warning("only %.0f GB free (reserve %.0f GB): not claiming heavy stages", disk_free_gb(self.workdir), min_free_gb())
+                self.stop.wait(POLL_S)
+                return
+        try:
+            job, epoch = self.client.claim(heavy_ok=heavy, version=VERSION)
+        except ApiError as e:
+            log.error("%s claim: %s", name, e)
+            self.stop.wait(60)
+            return
+        except Exception as e:
+            log.warning("%s claim: %s", name, e)
+            self.stop.wait(POLL_S)
+            return
+        if not job:
+            self.stop.wait(POLL_S)
+            return
+        if heavy:
+            self.busy_heavy = True
+        try:
+            self.run_stage(job, epoch)
+        finally:
+            if heavy:
+                self.busy_heavy = False
+            try:
+                with self.lock:
+                    keep = set(self.active)
+                sweep(self.workdir, keep)
+            except Exception:
+                log.error("sweep failed\n%s", safe_traceback())
+
+    def run_stage(self, job, epoch):
+        jid, stage = job["id"], job["state"]
+        if not isinstance(jid, str) or not JOB_ID.fullmatch(jid):
+            # The id becomes a folder name: never take anything but 32 hex digits from the network.
+            log.error("refusing a job with a malformed id")
+            return
+        jc = self.client.job(jid, epoch)
+        job_dir = self.workdir / jid
+        job_dir.mkdir(exist_ok=True)
+        kill_stale_stage(job_dir)
+        (job_dir / ".done").unlink(missing_ok=True)   # work is under way: hands off the media
+        logf = open(job_dir / f"{stage}.log", "ab")
+        log.info("job %s: %s (epoch %s)", jid[:8], stage, epoch)
+        with self.lock:
+            self.active.add(jid)
+        cmd = [sys.executable, str(HERE / "stages.py"), stage, jid, str(epoch),
+               "--base", self.args.base, "--name", self.args.name, "--workdir", str(job_dir)]
+        child = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+        (job_dir / "stage.pid").write_text(str(child.pid))
+        with self.lock:
+            self.children.add(child.pid)
+        lost = False
+        try:
+            while True:
+                try:
+                    child.wait(timeout=RENEW_S)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                try:
+                    jc.renew()
+                except StaleEpoch:
+                    log.error("job %s: lease lost during %s, stopping the stage", jid[:8], stage)
+                    lost = True
+                    self.kill(child)
+                    break
+                except Exception as e:  # a blip: the lease has 90 s, keep trying
+                    log.warning("renew: %s", e)
+        finally:
+            logf.close()
+            (job_dir / "stage.pid").unlink(missing_ok=True)
+            with self.lock:
+                self.active.discard(jid)
+                self.children.discard(child.pid)
+        if lost:
+            return
+        if child.returncode not in (0, None):
+            # The stage reports its own failures; this covers a crash before it could.
+            # Short and redacted: the job page is readable by the whole team.
+            tail = redact((job_dir / f"{stage}.log").read_bytes()[-600:].decode(errors="replace"))[-300:]
+            try:
+                jc.report(stage, ok=False, error=f"{stage} crashed (exit {child.returncode}). Last lines: {tail}")
+            except (StaleEpoch, ApiError):
+                pass
+            except Exception as e:
+                log.warning("report crash: %s", redact(e))
+
+    @staticmethod
+    def kill(child):
+        try:
+            os.killpg(child.pid, signal.SIGTERM)
+            child.wait(timeout=20)
+        except Exception:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except Exception:
+                pass
+
+    def shutdown(self, *_):
+        """SIGTERM/SIGINT: take the stage processes down with us. They run in their own
+        sessions, so without this they would outlive the daemon as orphans that keep burning."""
+        self.stop.set()
+        with self.lock:
+            pids = list(self.children)
+        for pid in pids:
+            kill_group(pid, wait=3)
+
+    def main(self):
+        local = delivery_targets()[0]
+        if local:
+            try:
+                pathlib.Path(local).mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                log.error("cannot create the output folder %s: %s", local, e)
+        problems = preflight(self.workdir)
+        if problems:
+            for p in problems:
+                log.error("preflight: %s", p)
+            sys.exit(1)
+        threads = [threading.Thread(target=f, daemon=True) for f in
+                   (self.heartbeat_loop, self.recordings_loop, self.canary_loop, self.cleanup_loop)]
+        threads += [threading.Thread(target=self.slot_loop, args=(True,), daemon=True),
+                    threading.Thread(target=self.slot_loop, args=(False,), daemon=True)]
+        for t in threads:
+            t.start()
+        signal.signal(signal.SIGTERM, self.shutdown)
+        signal.signal(signal.SIGINT, self.shutdown)
+        while not self.stop.is_set():
+            self.stop.wait(1)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--base", required=True, help="https://live-translate.heartbeatchurch.com.au")
+    ap.add_argument("--name", required=True, help="this runner's name (the part of its key before the dot)")
+    ap.add_argument("--workdir", default=os.environ.get("SUBS_WORKDIR", "~/Library/Application Support/heartbeat-subtitles"))
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    Runner(ap.parse_args()).main()

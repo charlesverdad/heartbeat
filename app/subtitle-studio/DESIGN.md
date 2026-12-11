@@ -1,0 +1,555 @@
+# Recorded video subtitles ("Subtitle Studio"): design
+
+The `/sermon-farsi-subtitles` skill as a service. A team member picks a streamed
+service, checks the English, and chooses up to two languages and a style. They
+get back a burned video to download from the page (and, if the church computer is
+set up for it, a copy in Google Drive) and, optionally, caption tracks on the
+YouTube video, usually within one to two hours. It uses the same Python
+pipeline, briefs and glossaries as the skill.
+
+- **Version:** v2 (2026-12-11), by Opus 5.5, revised after adversarial reviews
+  by **gpt-6-astra (Codex)** and **GLM-5.4**. "Review changes" at the end lists
+  what changed and why.
+- **UI:** follows the "Live translation redesign" canvas, boards *Recorded
+  video 1–3*. Board 4, "Check and send", is not drawn yet; this doc specifies its
+  behaviour.
+
+## Goals
+
+| Need | How it is met |
+|---|---|
+| Good translation | The skill's briefs, glossaries and Bible-version rules, sent batch by batch to a strong LLM, with context carried across batch seams. The default model is picked by an eval against past sermons that a person reviewed. |
+| Fixing mis-heard English | Screen 2. Audio plays beside each line, suspect words are marked, and the ASR resolver has already proposed fixes. "Change it everywhere" applies a fix across the sermon. Lines the song filter dropped can be brought back. Fixed names go into the church word list. |
+| Ready in 1–2 h | Machine time is ~35 min in the best case and ~75 min in the worst (table below). Within a 2-hour target that leaves 45–85 min for a person to check. |
+| Download, Drive or YouTube | A burned MP4 stored in the service's R2 bucket and downloaded from the page behind the Access sign-in (the default, see D1 below). Optionally a copy in HBC Media › Translated Sermons on Drive, and one caption track per language on the YouTube video, uploaded as **drafts** and published only on request. |
+| Up to two languages | v1 offers Farsi, Traditional Chinese, or both. More languages need a brief and a language-agnostic cue builder (build step 1b). |
+| Style customisation | Screen 3: per-language size, position, outline or box, and colour, plus presets ("House style" split, "Both at the bottom", "Your own"). A live preview over a real frame, a rendered 20-second test clip, and restyling without re-translating. |
+
+## Where the video comes from
+
+> **Update 2026-12-11, decided by Charles:** there is **no Google Drive and no R2 delivery by default**.
+> The runner lives on the church's media Mac mini. Recordings are picked up from a **folder on that
+> computer** (or uploaded in the browser, or a YouTube link), and the finished video **stays on that
+> computer** in a local folder. Everything the Mac mini needs is **downloadable from the website**
+> (the installer). See "Local output and the installer" below. Drive and R2 below are still there as
+> opt-ins; read "Drive" in this section as "the recordings folder".
+
+YouTube decides by IP address first. From datacenter IPs (Cloudflare, AWS, Fly)
+yt-dlp gets "Sign in to confirm you're not a bot". Cookies don't reliably help,
+and PO tokens are now bound to each video, so a cloud download needs a
+residential proxy plus a cookie farm. Both are fragile and against YouTube's
+terms. A Worker also can't run ffmpeg, Whisper or a 30-minute burn.
+
+**The answer: don't download from YouTube on the main path.**
+
+1. **Primary: the stream recording on Drive.** The streaming computer's recording
+   (the master, sharper than YouTube's copy) lands in a Drive folder. Screen 1
+   shows the newest one first. Nothing comes from YouTube.
+   ☐ To confirm with the media team: that the recording is uploaded, and to which
+   folder. Until it is, someone drags it in, or uses option 2.
+2. **Upload a file.** For example the MP4 from YouTube Studio's own download
+   button, which works for any video on our channel. It goes straight from the
+   browser to R2 in multipart pieces.
+3. **A YouTube link, best effort.** The runner fetches it from the church
+   network with yt-dlp, as the skill does today. It can still break, through a
+   client change, a bot check or a stale yt-dlp. A daily canary reports
+   "YouTube is refusing this runner" before Sunday, not during it.
+
+All three are handled by a **runner**: a Python daemon on an always-on Mac (the
+church Mac mini, or the user's Mac until then). It polls the Worker over HTTPS
+and needs no inbound port. It runs the pipeline with mlx-whisper and ffmpeg, and
+does the Google delivery with the tools that already work: **rclone** for Drive
+and **`yt_captions.py`** for YouTube, already authorised and tested. The Worker
+holds **no Google tokens**.
+
+This is the user's model (2026-12-11): **local compute does the heavy work, and
+the website is only the UI.** The local machine downloads, transcribes, burns
+and delivers; the website shows progress and takes the human decisions. Burning
+in the browser with ffmpeg.wasm was considered and rejected: a 40-minute 1080p
+burn runs single-threaded in a tab, takes hours, and stops if the tab closes.
+
+**Later:** the same runner image could run in Cloudflare Containers (custom
+instance, 20 GB disk) for Drive and upload jobs, with cloud ASR. Nothing in the
+protocol assumes a Mac.
+
+Rejected:
+- Proxy plus cookies in the cloud: breaks the terms and is a moving target.
+- Browser download: YouTube media has no CORS headers.
+- The YouTube API: it has no download.
+
+## Architecture
+
+```
+team browser ──Access──► live-translate.heartbeatchurch.com.au
+                          ├─ /…          live-translate Worker (unchanged)
+                          └─ /video/*    video Worker  (route on the same host, deployed separately)
+                                ├─ D1: jobs, sentences, edits, revisions, deliveries, runners, word list
+                                ├─ R2: audio-32k.m4a, frames/, asr.json, sentences.json,
+                                │      translations/, cues/, qa/, previews/
+                                └─ /video/api/runner/*  (runner token, not Access)
+runner (Mac, launchd, own venv, no nix-shell) ──poll──► /video/api/runner
+   fetch → probe → ASR → sentences → song filter → suspects + resolver
+   → [human: English] → translate → build cues → QA (text + contact sheets + sync)
+   → [human: check and send] → burn → rclone to Drive → yt_captions drafts
+```
+
+- **Same site, separate Worker.** The redesign puts *Recorded video* on the same
+  home page as Sunday and Zoom, so it shares the host and its Access app. As its
+  own Worker it deploys without touching live captions. That matters because
+  live deploys are paused on service days.
+- **The pipeline stays Python.** The runner imports `youtube/zh_subs/*`, so the
+  skill and the service run the same code under the same tests. The Worker holds
+  state and serves pages; it never runs pipeline logic.
+- **The church word list.** It is a D1 table, seeded from `asr_vocab.txt` and the
+  glossaries. Screen 2 adds to it, and a "Remember" choice is stored with each
+  correction. The ASR prompt and the resolver read it. Live captions take it at
+  their next build (`vocab-extra.txt`), through an export the runner commits
+  as a PR, never to main directly.
+
+## The job, screen by screen
+
+| State | Who | What happens |
+|---|---|---|
+| `fetching` | runner | Fetches the source, then **verifies it**: duration from ffprobe against what Drive or YouTube reports, and a loudness check so a silent stream fails here. Uploads `audio-32k.m4a` and 12 frames. |
+| `transcribing` | runner | `asr.py` over the **whole recording**, so the sermon's ends can be picked afterwards, with the word list as its prompt. Then `sentences.py` and `filter_song.py`. A first guess at the sermon span: the longest stretch of speech after the first song block. |
+| `resolving` | runner | `asr_suspects.py` (re-hears unsure windows), then the **resolver** from `ASR_RESOLVER_BRIEF.md` through the LLM provider. Suggestions are stored per line, never applied silently. |
+| `english` | person | Screens 1–2: confirm the sermon start and end (play each end), then check lines, "Needs a look" first. One click accepts a suggestion; "change it everywhere" fixes all matches; song-dropped lines can be restored. **Every edit autosaves to D1.** "Next" locks the English revision. |
+| `style` | person | Screen 3: languages and style. "Translate" starts translation. The style can change later without re-translating. |
+| `translating` | runner | Batches of about 200 sentences, two per language in parallel, with context at each seam. `check_batches.py` runs after each batch; missing ids are retried. |
+| `building` | runner | `build_bilingual.py` (s2tw for zh-Hant), then `qa_bilingual.py`: text checks, **contact sheets**, and a Whisper **sync** spot-check. Failures block. |
+| `check` | person | Screen 4: the contact sheets to **look at** (the skill's rule: code can't see a collision with burned English, a camera inset or a tofu box), QA warnings with jump links, a 20-second test clip, and a per-language line editor. Edit a translation: kept word for word. Edit the English: that line is re-translated in both languages. × removes it. "Send" fixes the revision being delivered. |
+| `rendering` | runner | `bilingual_ass.py --style job-style.json` on the start–end cut, with x264 crf 18 medium (the skill's settings). The A/B (2026-12-11) settled it: VideoToolbox was no faster and lower quality. |
+| `delivering` | runner | Per `SUBS_DELIVER_TO`: upload the MP4 to R2 through the Worker (multipart, per-part MD5, resumable), and/or rclone copy to Drive with an MD5 comparison. Caption tracks go up through `yt_captions.py` as drafts, updated in place if a track exists. |
+| `done` | | A **Download video** button with the file name and size (and a **Delete video** button), the Drive path if Drive was used, and track ids. "Publish tracks" is a separate explicit action. |
+
+Any machine state can fail. **Retry** resumes from that stage. Human states wait
+without a deadline. The job page shows "waiting for you since 1:05" and an
+optional email reminder (Resend) after 30 min.
+
+### Time budget, 2-hour service, 40-minute sermon
+
+| Step | Best | Worst | Note |
+|---|---|---|---|
+| Fetch | 2 min (Drive) | 15 min (YouTube) | 11 min measured for YouTube audio |
+| ASR, whole recording | 4 min | 20 min | 5–10× realtime with heavy singing |
+| Suspects + resolver | 5 min | 10 min | about 6 min of re-hearing per hour of sermon |
+| Translate, 2 languages | 5 min | 15 min | retries, throttling |
+| Build + QA | 2 min | 5 min | |
+| Burn 40 min at 1080p | 3 min | 10 min | measured: 5 min of a real 1080p sermon with its fa+zh subtitles burned in 22 s on an M-series Mac (x264 crf 18 medium); worst case allows a slower Mac |
+| Drive upload, ~1.2 GB | 3 min | 15 min | depends on the church upstream |
+| **Machine total** | **~31 min** | **~105 min** | |
+
+The worst case misses one hour and only just makes two. Build step 1 replaces
+these numbers with measurements from the real Mac and network. "Uploaded" and
+"plays in Drive" are reported separately, because Drive takes a few minutes to
+process a large video.
+
+## Data that must not be lost
+
+- **Revisions:**
+  - English edits and translation edits are D1 rows: `(job, sentence_id,
+    field, text, base_hash, rev, author, at)`.
+  - `sentence_id` is stable, assigned when transcribing and never renumbered.
+  - `base_hash` is the hash of the text the person was editing. An edit whose
+    base no longer matches is refused with a conflict, never applied to another
+    line.
+  - The server assigns `rev`; browser clocks are never used.
+  - Translation results carry the English revision they came from. A stale
+    result is discarded.
+  - A delivery records the exact revision it rendered.
+- **Retention:**
+  - The source video stays on the runner (an uploaded source is also in R2
+    under `tmp/` until fetched). The rendered MP4 stays on the runner until
+    delivery is checked, then the disk sweep may take it (it keeps 30 GB free).
+  - The finished MP4 is also kept in R2 at `jobs/<id>/out/<name>-r<rev>.mp4`
+    until a person deletes it from the done screen (D1 below). No lifecycle
+    rule expires it; one rule aborts half-sent multipart uploads under `jobs/`
+    after 7 days.
+  - Transcripts, edits, translations, cues and styles are **kept** in R2 and D1,
+    with no lifecycle rule, so a reviewed sermon can be re-burned years later
+    without re-translating.
+  - Only `audio-32k.m4a`, `frames/` and `previews/` expire, after 90 days.
+- **Delivery receipts:**
+  - Before an external call, the runner writes a `delivery` row
+    (`intent → done`).
+  - Drive: the target name is decided from the revision (`…-fa-zhHant-1080p.mp4`,
+    or `-r<rev>` when one is already there), and a retry compares MD5 before
+    copying again.
+  - R2: one receipt per revision (`deliveries`, kind `r2`, with size and MD5).
+    The upload is a multipart upload whose accepted parts are recorded in D1
+    (R2 cannot list them), so a runner that restarts resumes with the missing
+    parts. Each part carries its MD5 and the Worker verifies it before storing
+    it; completion checks the total size. Start, every part and completion carry
+    the epoch, and the fence is inside the SQL. The key includes the revision, so
+    a restyle never overwrites an earlier file.
+  - YouTube: `yt_captions.py` already lists and updates in place, never inserting
+    a duplicate.
+  - Quota (about 20 inserts a day) is checked before sending.
+
+## Runner protocol
+
+- **Claim:** `UPDATE jobs SET runner=?, epoch=epoch+1, lease_until=now+90s
+  WHERE id=? AND (lease_until < now OR runner=?) RETURNING epoch`. It is atomic,
+  and the runner keeps the returned epoch.
+- **Writes carry the epoch:** every stage report and artifact write includes it,
+  and the Worker rejects a write with an old epoch. A runner that loses its lease
+  (on renew it gets 409) kills its stage process.
+- **One heavy stage at a time per runner** (ASR, resolver re-hearing, burn).
+  Translation, which is network-bound, may overlap with them.
+- **Versions:** each runner reports its git commit and pipeline version. The
+  Worker refuses jobs to runners older than the job's minimum.
+- **Credentials:** one token per runner, stored as a hash in D1, revocable, and
+  allowed to touch only jobs it has claimed. The token is in the runner's
+  keychain and read by the daemon, never in argv or `.env`.
+- **Health:**
+  - a heartbeat every 30 s, which drives "Runner online" on the home page;
+  - a preflight at start (ffmpeg, fonts, yt-dlp version, disk, keychain items);
+  - the daily canary (fetch 10 s of a known public video).
+- **Environment:** a dedicated venv with yt-dlp pinned, upgraded in a staged
+  step that runs the canary first. There is no `nix-shell` on the daemon path,
+  because it can hang. A launchd plist with KeepAlive.
+
+## Security and privacy
+
+- **Pages:** everything under `/video` is behind Access. The JWT check is
+  live-translate's fail-closed `access.mjs` (copied, not imported across Workers).
+  Mutations check `Origin`.
+- **Nothing is public by default:**
+  - The stored video is served only through `/video/api/jobs/:id/artifact/…`,
+    behind Access, as an attachment. There is no public or signed URL. The runner
+    has no R2 credentials: it uploads through the Worker with its bearer token.
+  - Drive output (opt-in) goes to the church's shared drive.
+  - YouTube tracks are drafts.
+  - There is no public watch page in v1: YouTube's player terms forbid drawing
+    over the embedded player, and anything else is an outside page.
+  - A later "captions under the player" page would be opt-in per job.
+- **Input validation:**
+  - YouTube ids against `^[A-Za-z0-9_-]{11}$`.
+  - Drive ids from the folder listing the runner reports.
+  - Uploads capped at 8 GB.
+  - No arbitrary URLs, so the runner can't be pointed at the home network.
+- **Escaping:**
+  - Transcript text is escaped in HTML and in ASS (`{`, `}`, `\`).
+  - Style values are enumerated or clamped before they reach `bilingual_ass.py`.
+  - Subprocess calls use argument lists only.
+- **Cost and resources:** limits, all decided by Opus 5.5 (see "Security review" below and the
+  Decisions list): a per-job LLM token budget kept in D1, job-count limits at the Worker, an R2
+  storage cap, a runner disk reserve, download bounds and idle expiry.
+
+## Translation provider
+
+The runner calls the LLM through `provider.py`, with `claude` and `azure`
+backends. The briefs and glossaries are sent word for word, and the system
+prompt is cached.
+
+The skill rule "no translation API" assumed the session's own model would
+translate. A service has no session, so it uses the same family of model through
+the API.
+
+**Build step 0** picks the default:
+1. Re-translate two past sermons that a person reviewed.
+2. Score against the reviewed lines: the glossary-term hit rate, an LLM judge,
+   and a **held-out set of Bible quotations** checked against NMV / CUV.
+3. The first native-speaker spot-check is part of the first real job, not
+   assumed.
+
+**Cost**, for two languages and a 40-minute sermon (~6k words): about 25k input
+and 25k output tokens per language, plus retries, so **≈ $1–3 on a top model**.
+Logged per job.
+
+## Build plan
+
+0. **Eval:** the provider eval (above) on past sermons. It picks the model and
+   prices it.
+1. **Pipeline as a library:**
+   - (a) `zh_subs/service.py`: stage functions with explicit paths, stable
+     sentence ids, duration and loudness checks.
+   - (b) a language-agnostic cue builder and edit application (1 or 2 languages
+     from `{fa, zh-Hant}`), keeping the current outputs byte-identical.
+   - (c) `--style` JSON for `bilingual_ass.py`, validated.
+   - (d) the resolver through `provider.py`.
+   - (e) a measured burn A/B (x264 against VideoToolbox) and the timing benchmark
+     on a full recording.
+
+   All of this is tested in `test_pipeline.py`.
+2. **Worker `/video`:**
+   - D1 schema and migrations;
+   - the job, edit and revision APIs with conflict handling;
+   - the runner API (claim, renew, epoch, report, artifact put/get through R2);
+   - Access;
+   - tests under `vitest-pool-workers` or Miniflare.
+3. **Runner daemon:**
+   - poll, lease and stage runner;
+   - preflight, canary, disk sweep, launchd;
+   - failure-injection tests: kill mid-stage, a stale-epoch write, a lost
+     acknowledgement after delivery.
+4. **UI**, from the redesign boards:
+   - Screen 1 (which service), 2 (check the English), 3 (languages and style),
+     and 4 (check and send), which I design to match;
+   - the job list on the home card.
+5. **Delivery:** rclone plus `yt_captions.py` with receipts.
+6. **Infra:** tofu for the `/video*` route, the D1 and R2 resources, and the
+   Access policy path. The deploy script follows live-translate's and
+   **respects service-day deploy pauses**.
+7. **Acceptance:** one full 2-hour recording end to end, including a runner
+   restart mid-ASR and a network drop during upload. It is not a 3-minute clip.
+
+**Needs the user**, which unattended work stops short of:
+- an Anthropic key in the keychain (`heartbeat-subtitles-anthropic-key`), if
+  Claude is to be eval'd or used;
+- which Mac runs the runner;
+- the media team's Drive folder for recordings;
+- the first real job and its native read;
+- prod deploy timing.
+
+## Decisions (by Opus 5.5 unless noted; ☐ = awaiting the user)
+
+- ☐ **S1:** The main input is the stream recording on Drive or an upload.
+  YouTube links are best effort, through a residential runner. Cloud download is
+  rejected.
+- ☐ **S2:** The Python pipeline is the single implementation. The Worker holds
+  state and pages and has no Google tokens. Delivery uses rclone and
+  `yt_captions.py` on the runner.
+- ☐ **S3:** No speculative translation. Translation starts when the English is
+  locked; later English edits re-translate only the edited lines.
+- ☐ **S4:** "Inside YouTube" means native caption tracks, uploaded as drafts.
+  There is no overlay watch page, because YouTube's terms forbid it.
+- ☐ **S5:** The translation model is chosen by eval. Eval 2026-12-11 picked Azure
+  gpt-6.2-astra (decided by Opus 5.5); gpt-6.2-sol is the cheaper fallback. See PROGRESS step 0.
+- ☐ **S6:** `/video/*` is a separate Worker on the live-translate host, in
+  `app/subtitle-studio`.
+- ☐ **S7:** v1 languages are Farsi and Traditional Chinese, one or both.
+- ☐ **S8:** Nothing is public by default; publishing is a separate, explicit
+  step.
+- **D5 (2026-12-11, decided by Charles; supersedes D1's R2 default):** no Drive and no R2 by default.
+  The finished video is saved on the church computer in a local folder (default
+  `~/Movies/Subtitled Sermons`); recordings are picked up from a local folder. R2 and rclone/Drive
+  remain opt-ins in `SUBS_DELIVER_TO`.
+- **D6 (decided by Sonnet-5.5): translation goes through the Worker**, so the Mac mini holds no AI key.
+  `POST /api/runner/jobs/:id/llm`; the Worker holds `AZURE_OPENAI_KEY` (a secret set by `deploy.sh --secret`)
+  and fixes the model. Its token budget is the authority; the runner's check is a pre-check.
+- **D7 (decided by Sonnet-5.5): the installer is one self-contained file** with the runner bundle appended
+  as base64 (see below), not a second authenticated download.
+- **D8 (decided by Sonnet-5.5): runner keys are made on the website**, at most 5 active, name chosen by the
+  person; the old `scripts/add-runner.sh` stays for developers.
+- **D9 (decided by Sonnet-5.5): recordings are chosen by an opaque id** (`local-` + 32 hex of a hash of
+  the file name), never a path. The Worker only passes ids the runner listed, and the runner resolves an id
+  back to a file by listing its own folder.
+- **D1 (2026-12-11, decided by Sonnet-5.5; supersedes the Drive default in S2):**
+  R2 is the default delivery target and Drive is opt-in. The user finds giving the
+  runner Drive access too sensitive; with R2 the runner needs no Google
+  credentials for delivery (YouTube tracks and Drive *sources* are separate and
+  stay optional). `SUBS_DELIVER_TO` is `r2` by default, an rclone path for Drive,
+  or `r2,<rclone path>` for both. The runner reports its targets in its heartbeat,
+  and the page shows Drive as a destination only while an online runner has it
+  configured. The rows are information, not switches: a per-job toggle would
+  claim a choice the runner's setup, not the page, makes.
+- **D2 (decided by Sonnet-5.5): retention of the stored video is "until deleted".**
+  The page has a Delete video button on done jobs (the receipt stays, marked
+  `deleted`). Cost is small (about 2 GB per sermon, roughly US$0.03 a month, no
+  egress fees) against the harm of a link that has silently expired, so there is
+  no automatic expiry. If the bucket grows, an age-based sweep can be added later
+  as a deliberate step.
+- **D3 (decided by Sonnet-5.5): parts are 32 MiB and buffered in the Worker**, so the
+  Worker can check each part's MD5 with one digest call (streaming a hash while
+  also feeding R2 needs a tee and a fixed-length stream) and stay well under the
+  128 MB memory limit. A 3 GB video is 96 requests.
+- **D4 (2026-12-11, decided by Opus 5.5): cost and resource limits before the first deploy.**
+  At most 3 unfinished jobs at once, 10 new jobs per Access user per day and 20 per day overall;
+  a persistent 600k-token budget per job; 40 GB of R2 for uploads in progress plus kept sources;
+  a 30 GB free-disk reserve below which the runner takes no heavy stage; YouTube downloads capped at
+  12G, 4 h and 2 h wall-clock; sources over 4 h refused; unfinished jobs idle 14 days expire. Each is
+  a Worker var or runner environment setting, listed under "Security review" below. Chosen for a small
+  church team: a normal week (one or two sermons) sits far inside every limit, and a runaway script or
+  a phished account stops within minutes of spend and a few GB of disk. Not acknowledged by the user yet.
+
+## Review changes (v1 → v2)
+
+| Finding | From | Change |
+|---|---|---|
+| The overlay on the YouTube iframe breaks YouTube's terms | Codex P0 | The watch page is dropped; native draft tracks are used (S4) |
+| Speculative translation races with review | Codex P0 | Dropped; revisions and hashes; stale results discarded (S3) |
+| Outputs go public before review | Codex P0, GLM F1 | Private by default; explicit publish (S8) |
+| Retrying delivery duplicates outputs | Codex P1, GLM F2 | Receipts, intent rows, update in place |
+| Edits live in localStorage, keyed by index | GLM F3 | D1 revisions, stable ids, base hash |
+| The 90-day lifecycle deletes reviewed work | Codex P0, GLM F3 | Only the media expires |
+| The timing table is best case only | Codex P1, GLM F4 | Best/worst table; measure in step 1e |
+| The ASR resolver was dropped | GLM F5 | `resolving` stage added |
+| Song-filter lines can't be restored | GLM F6 | Un-drop on Screen 2 |
+| Languages offered that the pipeline can't build | GLM F7 | v1 is fa and zh-Hant (S7); step 1b |
+| The home runner is fragile too; there is a better input | Codex P1, GLM F8/F9 | Drive master first; canary, pinned venv, no nix-shell |
+| A lease without epochs | Codex P1, GLM F10 | Atomic claim and epoch fencing |
+| Google OAuth in the Worker | GLM F11 | rclone and `yt_captions.py` on the runner |
+| A shared runner token; version skew | GLM F12/F14 | A token per runner; minimum version |
+| VideoToolbox quality unknown | GLM F15 | A/B done: x264 stays (see the timing table) |
+| QA dropped contact sheets and sync | Codex P1 | Screen 4 shows sheets; sync check kept |
+| Disk, one heavy stage, waits forever | GLM F16 | Sweep, one heavy stage, reminders |
+
+## Security review (2026-12-11)
+
+Before the first production deploy the branch was reviewed adversarially by GLM-5.2 (nano
+`adversarial-review`) and gpt-6-astra (Codex). Neither found a login bypass, path traversal, XSS,
+command injection or SSRF; both found cost and resource gaps the design had promised but not built.
+Findings and fixes (fixed by Sonnet 5.5; limits chosen by Opus 5.5):
+
+| # | Finding | Found by | Fix |
+|---|---|---|---|
+| 1 | No job-creation limit, no per-job LLM spend cap (High / P2) | GLM-5.2 F1, gpt-6-astra P2 | `src/limits.mjs`: at most 3 unfinished jobs, 10 new jobs per Access user per day, 20 per day overall, enforced in the `INSERT` that creates the job (counting and inserting cannot be split by a second request); 429 `job_limit`. Per-job token budget 600k in `jobs.tokens_used` (D1), `POST /runner/jobs/:id/usage`; the runner's provider checks it before every paid call and charges after. R2 uploads in progress plus kept sources capped at 40 GB: 429 `storage_limit` |
+| 2 | Runner disk exhaustion: unbounded YouTube download, no duration cap, claims work at any free space, unfinished jobs never cleaned (P1) | gpt-6-astra P1 | Runner takes no heavy stage under 30 GB free (heartbeat `low_disk`; the page says so). yt-dlp: probe length first, `--max-filesize 12G`, `--match-filter duration<=14400`, a size watcher, a 2 h wall-clock timeout (own process group). `service.verify_source` refuses recordings over 4 h. Idle unfinished jobs expire after 14 days (`error: 'expired'`) and the runner deletes their folders |
+| 3 | YouTube OAuth credentials in argv, logs and job errors (P2) | gpt-6-astra P2 | `yt_captions.kc_set` writes through `security -i` on stdin (hex, so no quoting), never argv; no other `security ... -w <secret>` write exists in the service code (a test scans for it); the documented store step is now `yt_captions.py store-client`. `runner/redact.py`: subprocess errors are reduced to "<tool> failed (exit N)", other text is stripped of argv, bearer/API/OAuth/JWT shapes and long opaque tokens; tracebacks are redacted before logging; only a short safe message goes to the Worker |
+| 4 | `/video/api/runner` (no trailing slash) fell into JWT verification, so a forged JWT with unknown `kid`s made the Worker fetch and import JWKS each time (P2) | gpt-6-astra P2 | The runner area is the exact path and everything under it: runner auth or 404. `access.mjs` shares one in-flight JWKS refresh and refreshes at most once per 60 s; in between an unknown `kid` is a 401 with no fetch |
+| 5 | `DEV_NO_ACCESS=1` bypasses all sign-in with no guard (Low) | GLM-5.2 F2 | With `ACCESS_TEAM_DOMAIN` or `ACCESS_AUD` set it is a 500 (and logged), not a bypass; `deploy.sh` refuses a `wrangler.jsonc` that mentions it |
+
+Not changed, by design: every Access user can see and change every job (a shared team workspace,
+noted by gpt-6-astra, not a defect); live Cloudflare header normalisation and deployed Access policy
+enforcement were not testable and stay a post-deploy check (`curl` the runner root and a page route
+without credentials).
+
+### Limits (decided by Opus 5.5)
+
+Each is a Worker var in `wrangler.jsonc` (or a runner environment setting) with the default shown.
+
+| Limit | Default | Where |
+|---|---|---|
+| Unfinished jobs (not `done`/`failed`, uploads in progress included) at once | 3 | `MAX_OPEN_JOBS` |
+| New jobs per Access user, rolling 24 h | 10 | `MAX_JOBS_PER_USER_DAY` |
+| New jobs overall, rolling 24 h | 20 | `MAX_JOBS_PER_DAY` |
+| LLM tokens (input + output, every call incl. retries) per job | 600,000 | `JOB_TOKEN_BUDGET` |
+| R2: uploads in progress + kept uploaded sources | 40 GB | `MAX_STORAGE_GB` |
+| Unfinished job idle before it expires | 14 days | `JOB_IDLE_DAYS` |
+| Runner free-disk reserve for heavy stages | 30 GB | runner `SUBS_MIN_FREE_GB` |
+| YouTube download size / wall-clock | 12G / 2 h | runner `SUBS_YT_MAX_FILESIZE`, `SUBS_YT_TIMEOUT_S` |
+| Source (any kind) and YouTube duration | 4 h | runner `SUBS_MAX_SOURCE_HOURS` |
+
+Consequences worth knowing: there is no "cancel" for a started job, so someone who abandons three
+jobs at the English check blocks new ones until they finish or expire after 14 days (the 429
+message says so). A job that hits its token budget fails with a plain message; retrying fails
+the same way until an admin raises `JOB_TOKEN_BUDGET`. A 5-hour sermon rendered for one language
+pair is far inside 600k tokens; the budget is a runaway guard, not a quota.
+
+
+## Local output and the installer (2026-12-11)
+
+**Decided by Charles:** the finished video stays on the church computer; recordings come from a local
+folder; the website offers everything the Mac mini needs. Details below were decided by Sonnet-5.5.
+
+### Local delivery
+
+- `SUBS_DELIVER_TO` defaults to `local:~/Movies/Subtitled Sermons` (created if missing). `r2` and an
+  rclone path are opt-ins; they can be combined with commas.
+- Written to a dot-named temporary file in the output folder, checked against its MD5, then linked into
+  place (`os.link`, which fails instead of overwriting), so a half-written file never has the final name
+  and an existing file is never replaced. A name collision gets `-2`, `-3`, ...; the same bytes already
+  there count as the same delivery. Free space is checked first.
+- A receipt goes to the Worker with the existing delivery mechanism: `kind: 'local'`, `key` = file name,
+  `ref` = full path, plus `size` and `md5` (stored on the `deliveries` row). The done screen shows "Saved
+  on the church computer" with the folder and file name from the job's `delivered.local`.
+- The heartbeat reports `delivers: ['local', ...]`, `local_dir` and `recordings_dir`, so step 4 shows the
+  local folder as the default destination, and R2/Drive rows only when the runner reports them.
+
+### Local recordings
+
+- `SUBS_RECORDINGS` is a local folder (absolute or `~`) or an rclone path. For a local folder the runner
+  lists video files (`mp4 mov mkv m4v`, newest first, 100 at most) with size, modified time and duration
+  (ffprobe, cached by name/size/mtime), every 60 s. Files touched in the last minute are not offered (still
+  recording). The listing carries ids and names, never paths.
+- Path safety: only files directly inside the folder; dot files, sub-folders and symlinks that resolve
+  outside the folder are ignored; a recording is looked up by id in a fresh listing (a hash, never a path
+  from the network); the job id must be 32 hex before it becomes a folder name; the file is hard-linked (or
+  copied) into the job folder.
+- Job source kind `local`; the Worker accepts only ids the runner listed and keeps `local-…` ids and Drive
+  ids apart.
+
+### Translation through the Worker
+
+- `POST /api/runner/jobs/:id/llm` (runner auth, fenced by job, runner and epoch; only in `resolving` and
+  `translating`). Whitelist: `messages` (1 to 40; roles system/user/assistant; text only; 200 KB in total),
+  `max_completion_tokens` (1 to 16000), `response_format` (`text` or `json_object`). Anything else
+  (`model`, `tools`, `stream`, ...) is a 400, not ignored. The Worker adds the deployment (`AZURE_OPENAI_DEPLOYMENT`,
+  default `gpt-6.2-astra`) and its key, forwards, and charges the response's `usage` to `jobs.tokens_used`, the
+  same total `/usage` reads. A job at or over budget gets 402 `budget_exceeded` before any upstream call.
+- **The budget is a soft cap** (accepted with the GLM check of f7a1432): calls in flight when the last
+  tokens are charged (two batches at a time, plus the resolver) can carry the total a little past
+  `JOB_TOKEN_BUDGET`; the next call is refused. The overshoot is bounded by the calls running at once, not
+  unbounded, and the Worker's count is the authority (the runner's own check is only a pre-check).
+- `SUBS_PROVIDER=worker` (the runner default) uses `WorkerProvider` in `youtube/zh_subs/provider.py`;
+  `azure` and `claude` stay for local use. The Worker's reply is in Azure's shape plus a `budget` object, so
+  the runner does not charge a second time.
+- Endpoint: `AZURE_OPENAI_ENDPOINT` must be https (an `http` loopback address is allowed only so tests can
+  use a fake upstream; the deployed Worker cannot reach anybody's loopback).
+
+### Runner keys from the website
+
+`#/setup` ("Set up the church computer"). `POST /api/runners` makes `<name>.<secret>`, 32 random bytes as
+base64url, shown once in the response; only the SHA-256 of the secret is stored (`runners.token_hash`), the
+same thing `runnerAuth` verifies for keys made by `add-runner.sh`. At most 5 active keys, enforced in the
+`INSERT` (two requests cannot both take the last slot); a revoked key's name can be reused. `DELETE
+/api/runners/:name` revokes at once (the row stays). Mutations are Access user plus Origin check; the runner
+area never takes them.
+
+### The installer
+
+- `scripts/build-runner-bundle.sh` (run by `deploy.sh`) builds `runner.tar.gz` and `install.command` into
+  `public/video/runner/` (git-ignored). The bundle is the runner plus the `youtube/zh_subs` modules it imports
+  (the build fails if an import is missing), `requirements.txt` and `VERSION`.
+- **Bundle download, chosen: embedded.** The installer is one file with the tarball appended as base64 after an
+  `__ARCHIVE__` line and its SHA-256 written in the script. Why: Access protects `/video/runner/*` and a
+  Terminal `curl` has no Access cookie, so a second download would need either a bypass path or a credential
+  typed before the key exists. Embedded needs neither; the person downloads one file in their signed-in
+  browser. `runner.tar.gz` is also served (behind Access) for developers. The alternative, a bundle path
+  under the runner bypass authorised by the key, was rejected: it widens the unauthenticated surface and ties
+  installing to having the key first.
+- `install.command` (bash 3.2 compatible; macOS opens it in Terminal on double-click, or `bash install.command`):
+  checks Apple silicon and macOS 13+; finds Homebrew or offers to install it (asks y/N); installs
+  `python@3.12 ffmpeg yt-dlp deno` after asking (deno is added by Sonnet-5.5: yt-dlp needs a JavaScript runtime
+  for YouTube); venv `~/.heartbeat-subtitles/venv` and `pip install -r requirements.txt` (mlx-whisper,
+  opencc); unpacks into `~/.heartbeat-subtitles/repo` (the same layout as the repository, so the runner's
+  paths need no change); fetches the fonts; pre-fetches the three Whisper models with visible progress; asks
+  for the key with `read -s` and saves it with `security -i` on stdin (service
+  `heartbeat-subtitle-runner`, account = runner name: what the runner already reads); asks the recordings and
+  output folders (defaults `~/Movies` and `~/Movies/Subtitled Sermons`); writes
+  `~/Library/LaunchAgents/au.com.heartbeatchurch.subtitles-runner.plist` (settings only; `SUBS_PROVIDER=worker`,
+  `SUBS_YOUTUBE_TRACKS=0`; run under `caffeinate -i` so the Mac does not idle-sleep); `launchctl bootstrap
+  gui/$UID`; polls `GET /api/runner/self` with the key (curl header from stdin) until the runner is online with
+  this version.
+- Re-running updates in place and keeps the key and folders (`~/.heartbeat-subtitles/settings`, not secret)
+  unless `--replace-key`. `--uninstall` removes the agent, optionally the key, the install and the job
+  folders, never videos or recordings. `--dry-run` changes nothing (tested in a temp HOME).
+- Gatekeeper: a downloaded `.command` is quarantined; right-click, Open, Open (once). A download also loses
+  the executable bit, so the page gives `bash ~/Downloads/install.command` as the fallback. Both are on the
+  setup page and in the script header.
+- The page flags runners older than `MIN_RUNNER_VERSION` ("Download the installer again to update"). The
+  minimum is 0.4.0 (the protocol gained `/llm`, local delivery and `local` sources).
+
+### Security notes for this change
+
+- New page endpoints (`POST/DELETE /api/runners`) are behind Access with the Origin check. New runner
+  endpoints (`/llm`, `/self`) take the runner token only. The installer files are served behind Access as
+  `no-store` attachments with `nosniff`.
+- No secret in argv, files or logs: the key goes through `read -s`, `security -i` stdin and `curl -H @-`;
+  the plist has none; the Worker's AI key is a Wrangler secret piped from `tofu output -raw` without echo;
+  the runner holds no AI key at all.
+- Worker-side whitelisting and caps on the LLM request; upstream errors are reduced to `AI service error <status>`
+  (the upstream text goes only to a redacted server log), never the request or the key.
+- From the GLM check of f7a1432: `expireIdle` now survives an R2 failure per job (the D1 rows are always
+  removed), and every uploaded part bumps `jobs.updated_at`, so a long upload is not expired mid-way.
+
+### Security review of the local-output change (2026-12-11, f7a1432..fb6b984)
+
+Reviewed by gpt-6-astra (Codex) and GLM-5.2 (nano; verdict approve, four lows that overlap Codex's). Fixed by
+Sonnet 5.5 (migration `0007_llm_reservations.sql`; the runner protocol is unchanged, so no version bump).
+
+| # | Finding | Found by | Fix |
+|---|---|---|---|
+| 6 | Parallel `/llm` calls all pass the budget check, then each charges afterwards: the budget is a suggestion (P1) | gpt-6-astra P1, GLM-5.2 | `src/llm.mjs`, `store.mjs` `reserveLlm`/`settleLlm`: the worst case is reserved in one guarded `INSERT` into `llm_reservations` (fence, at most 2 in flight, `tokens_used` + reserved + this <= budget) before Azure is called, then settled with real usage. Timeout / body-read / parse failure charge the full reservation. A reservation older than 5 minutes is settled at full cost by the next call, so a crashed Worker leaks nothing |
+| 7 | A runner that lost its epoch during a call was not charged (the charge was fenced) (P1) | gpt-6-astra P1 | The epoch fences only the start of a call (in the reservation `INSERT`). Settling is keyed by job and reservation id, unfenced: the call is always charged, and the stale runner still gets 409 |
+| 8 | Delivery's temp file `.name.md5prefix.partial` was predictable and opened with plain `open`, so a pre-planted symlink was written through (P2) | gpt-6-astra P2 | `runner/localfiles.py deliver`: the folder is pinned with an fd (`O_NOFOLLOW`), the temp file is created `O_CREAT|O_EXCL|O_NOFOLLOW` with a random suffix, read back by fd, and hard-linked into place without following links (rename only where hard links are unavailable). Existing names are inspected with `lstat`; a symlink is never reused |
+| 9 | Recording import: validated by path, then opened/linked by path (TOCTOU), and a symlink inside the folder was allowed (P2) | gpt-6-astra P2 | `import_recording` opens the recording `O_NOFOLLOW` relative to a pinned folder fd, `fstat`s it and requires the validated device and inode, and a hard link is verified the same way; the copy reads from the open fd. Every symlink in the recordings folder is refused (listing and import) |
+| 10 | `--base` was pasted into the installer through `sed` and a double-quoted literal (P2) | gpt-6-astra P2 | `scripts/build-runner-bundle.sh` accepts only `https://host[:port][/path]` (letters, digits, `. _ - /`, no `..`) or `http://127.0.0.1` / `http://localhost`; it is written as a single-quoted, escaped literal. Test: malicious values exit 2 |
+| 11 | Uninstall `rm -rf`s the install and work folders, which could hold the recordings or finished videos (P2) | gpt-6-astra P2 | `install.command`: install refuses recordings/output folders that are, hold, or sit inside `~/.heartbeat-subtitles` or the work folder (realpath compared, so links count). Uninstall deletes only those two known folders and refuses any that equals or contains the configured recordings or output folder. Tested with `--dry-run` in a temp HOME |
+| 12 | Upstream error text echoed to the runner and the pages (unconfirmed) | gpt-6-astra | The response is `AI service error <status>`; a redacted snippet (key removed, long tokens masked, 300 chars) goes to the Worker log |
+
+Not changed: hard links are still used for local recordings (no copy of a multi-GB file); they are made
+without following links and checked against the opened file's inode. The 5-minute reservation expiry is longer
+than the 110-second upstream timeout, so a live call is never swept. A near-budget call can be refused
+although its real usage would have fitted, because the worst case is reserved; raise `JOB_TOKEN_BUDGET` if that bites.

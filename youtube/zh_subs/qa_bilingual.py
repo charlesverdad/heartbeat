@@ -21,42 +21,50 @@ import cjk, fa, bilingual_ass
 from build_bilingual import ZH_MAX
 
 def text_checks(cues, zh_max=ZH_MAX, fa_max=fa.MAX_CHARS):
+    """A cue may hold one language only (build_cues); absent ones are not checked."""
     issues, warn = [], []
     from to_traditional import convert
     for k, c in enumerate(cues):
         dur = c["end"] - c["start"]
         tag = f"#{k} {c['start']:.1f}s"
-        if not c["zh"].strip() or not c["fa"].strip():
+        zh, fat = c.get("zh"), c.get("fa")
+        if any(t is not None and not t.strip() for t in (zh, fat)):
             issues.append(f"{tag} empty line")
         if k and cues[k - 1]["end"] > c["start"] + 1e-3:
             issues.append(f"{tag} overlaps the previous cue")
         if dur < 0.7:
             warn.append(f"{tag} only {dur:.2f}s on screen")
-        zl, fl = cjk.visual_len(c["zh"]), len(c["fa"])
-        if zl > zh_max + 2:
-            issues.append(f"{tag} zh {zl:.0f} chars wide: {c['zh']}")
-        if fl > fa_max + 8:
-            issues.append(f"{tag} fa {fl} chars wide: {c['fa']}")
-        if zl / max(dur, .01) > cjk.CHARS_PER_SEC * 1.25:
-            warn.append(f"{tag} zh {zl / dur:.1f} chars/s: {c['zh']}")
-        if fl / max(dur, .01) > fa.CHARS_PER_SEC * 1.25:
-            warn.append(f"{tag} fa {fl / dur:.1f} chars/s: {c['fa']}")
-        for p in fa.problems(c["fa"]):
-            issues.append(f"{tag} fa {p}")
-        # s2tw leaves Traditional text alone, so any change means Simplified slipped through
-        if convert(c["zh"]) != c["zh"]:
-            warn.append(f"{tag} zh may still contain Simplified: {c['zh']}")
+        if zh is not None:
+            zl = cjk.visual_len(zh)
+            if zl > zh_max + 2:
+                issues.append(f"{tag} zh {zl:.0f} chars wide: {zh}")
+            if zl / max(dur, .01) > cjk.CHARS_PER_SEC * 1.25:
+                warn.append(f"{tag} zh {zl / dur:.1f} chars/s: {zh}")
+            # s2tw leaves Traditional text alone, so any change means Simplified slipped through
+            if convert(zh) != zh:
+                warn.append(f"{tag} zh may still contain Simplified: {zh}")
+        if fat is not None:
+            fl = len(fat)
+            if fl > fa_max + 8:
+                issues.append(f"{tag} fa {fl} chars wide: {fat}")
+            if fl / max(dur, .01) > fa.CHARS_PER_SEC * 1.25:
+                warn.append(f"{tag} fa {fl / dur:.1f} chars/s: {fat}")
+            for p in fa.problems(fat):
+                issues.append(f"{tag} fa {p}")
     return issues, warn
 
 def pick(cues, n_even):
-    """Cue indices worth looking at: extremes first, then an even sample."""
+    """Cue indices worth looking at: extremes first, then an even sample.
+    Extremes are taken only over the languages the cues carry."""
     dur = lambda c: max(c["end"] - c["start"], .01)
-    chosen = [
-        max(range(len(cues)), key=lambda k: cjk.visual_len(cues[k]["zh"])),
-        max(range(len(cues)), key=lambda k: len(cues[k]["fa"])),
-        max(range(len(cues)), key=lambda k: cjk.visual_len(cues[k]["zh"]) / dur(cues[k])),
-        max(range(len(cues)), key=lambda k: len(cues[k]["fa"]) / dur(cues[k])),
-    ]
+    zl = lambda k: cjk.visual_len(cues[k].get("zh") or "")
+    fl = lambda k: len(cues[k].get("fa") or "")
+    has_zh, has_fa = any("zh" in c for c in cues), any("fa" in c for c in cues)
+    chosen = []
+    if has_zh: chosen.append(max(range(len(cues)), key=zl))
+    if has_fa: chosen.append(max(range(len(cues)), key=fl))
+    if has_zh: chosen.append(max(range(len(cues)), key=lambda k: zl(k) / dur(cues[k])))
+    if has_fa: chosen.append(max(range(len(cues)), key=lambda k: fl(k) / dur(cues[k])))
     step = max(len(cues) / max(n_even, 1), 1)
     chosen += [int(i * step) for i in range(n_even)]
     seen, out = set(), []
@@ -65,11 +73,12 @@ def pick(cues, n_even):
             seen.add(k); out.append(k)
     return out
 
-def frames(cues, video, outdir, layout, n_even, per_sheet=6):
+def frames(cues, video, outdir, layout, n_even, per_sheet=6, style=None):
+    """style: the Studio style dict, as bilingual_ass.ass takes it, so the sheets match the job."""
     bilingual_ass.check_fonts()
     outdir.mkdir(parents=True, exist_ok=True)
     assfile = outdir / "qa.ass"
-    assfile.write_text(bilingual_ass.ass(cues, 0.0, layout), encoding="utf-8")
+    assfile.write_text(bilingual_ass.ass(cues, 0.0, layout, style=style), encoding="utf-8")
     idx = pick(cues, n_even)
     shots = []
     for j, k in enumerate(idx):
@@ -102,7 +111,7 @@ def frames(cues, video, outdir, layout, n_even, per_sheet=6):
                         "-frames:v", "1", "-q:v", "3", str(sheet)], check=True)
         sheets.append(sheet)
         for p, k, t in group:
-            print(f"  {sheet.name}: cue #{k} at {t:.1f}s  zh={cues[k]['zh']}  fa={cues[k]['fa']}")
+            print(f"  {sheet.name}: cue #{k} at {t:.1f}s  " + "  ".join(f"{l}={cues[k][l]}" for l in ("zh", "fa") if l in cues[k]))
     return sheets
 
 def words(s):
@@ -136,6 +145,7 @@ if __name__ == "__main__":
     ap.add_argument("cues")
     ap.add_argument("--frames", metavar="VIDEO", help="full-length source video (full-video time)")
     ap.add_argument("--layout", choices=["stacked", "split"], default="split")
+    ap.add_argument("--style", help="Studio style JSON (as bilingual_ass.py --style); replaces --layout")
     ap.add_argument("--even", type=int, default=8, help="evenly spaced frames besides the extremes")
     ap.add_argument("--sync", type=int, default=0, metavar="N", help="spot-check N cues against the audio")
     ap.add_argument("--audio", help="full-length audio (or video) for --sync")
@@ -153,7 +163,8 @@ if __name__ == "__main__":
 
     if a.frames:
         print("\nframes:")
-        for s in frames(cues, a.frames, pathlib.Path(a.outdir), a.layout, a.even):
+        for s in frames(cues, a.frames, pathlib.Path(a.outdir), a.layout, a.even,
+                         style=json.load(open(a.style)) if a.style else None):
             print("wrote", s)
     if a.sync:
         if not a.audio:

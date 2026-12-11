@@ -16,17 +16,32 @@ DEFAULT_CPU = "large-v3"
 def apple_silicon():
     return sys.platform == "darwin" and platform.machine() == "arm64"
 
-def transcribe(wav, model, language="en"):
-    """mlx-whisper on Apple Silicon (~39x realtime), openai-whisper elsewhere."""
+def transcribe(wav, model, language="en", initial_prompt=None):
+    """mlx-whisper on Apple Silicon (~39x realtime), openai-whisper elsewhere.
+    initial_prompt biases spelling toward church names (service.transcribe)."""
     kw = dict(language=language, word_timestamps=True, verbose=False,
               # Whisper loops on music and silence when it can see its own last
               # output; the worship block at the end of a service triggers it.
               condition_on_previous_text=False)
+    if initial_prompt:
+        kw["initial_prompt"] = initial_prompt
     if apple_silicon():
         import mlx_whisper
         return mlx_whisper.transcribe(str(wav), path_or_hf_repo=model or DEFAULT_MLX, **kw)
     import whisper
     return whisper.load_model(model or DEFAULT_CPU).transcribe(str(wav), **kw)
+
+def segments_of(r):
+    """Keep Whisper's own confidence: per-word probability and the segment's
+    avg_logprob. asr_suspects.py uses them to find the lines it most likely
+    misheard, so they can be re-heard and resolved before a human looks."""
+    return [{"start": s["start"], "end": s["end"], "text": s["text"].strip(),
+             "avg_logprob": round(s.get("avg_logprob", 0.0), 3),
+             "no_speech_prob": round(s.get("no_speech_prob", 0.0), 3),
+             "words": [{"w": w["word"], "s": w["start"], "e": w["end"],
+                        "p": round(w.get("probability", 1.0), 3)}
+                       for w in s.get("words", [])]}
+            for s in r["segments"]]
 
 def main(a):
     work = pathlib.Path(a.workdir)
@@ -45,16 +60,7 @@ def main(a):
     r = transcribe(wav, a.model, None if a.language == "auto" else a.language)
     el = time.time() - t0
 
-    # Keep Whisper's own confidence: per-word probability and the segment's
-    # avg_logprob. asr_suspects.py uses them to find the lines it most likely
-    # misheard, so they can be re-heard and resolved before a human looks.
-    segs = [{"start": s["start"], "end": s["end"], "text": s["text"].strip(),
-             "avg_logprob": round(s.get("avg_logprob", 0.0), 3),
-             "no_speech_prob": round(s.get("no_speech_prob", 0.0), 3),
-             "words": [{"w": w["word"], "s": w["start"], "e": w["end"],
-                        "p": round(w.get("probability", 1.0), 3)}
-                       for w in s.get("words", [])]}
-            for s in r["segments"]]
+    segs = segments_of(r)
     nwords = sum(len(s["words"]) for s in segs)
     if not nwords:
         sys.exit("ERROR: no word timestamps in the output -- this pipeline cannot "

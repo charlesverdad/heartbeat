@@ -100,9 +100,20 @@ def split_pair(zh, fat, dur, zh_max=ZH_MAX, fa_max=fa.MAX_CHARS):
     zt, ft = sum(cjk.visual_len(p) for p in zp) or 1, sum(len(p) for p in fp) or 1
     return [(z, f, (cjk.visual_len(z) / zt + len(f) / ft) / 2) for z, f in zip(zp, fp)]
 
+def split_one(text, dur, is_zh, zh_max=ZH_MAX, fa_max=fa.MAX_CHARS):
+    """A one-language job: cut one sentence into (text, weight) pieces that fit a line."""
+    wid = cjk.visual_len if is_zh else len
+    n = max(1, math.ceil(wid(text) / (zh_max if is_zh else fa_max)))
+    parts = zh_split(text, n) if is_zh else fa.split_text(text, n)
+    tot = sum(wid(p) for p in parts) or 1
+    return [(p, wid(p) / tot) for p in parts]
+
 def build(marked, zh, fat, offset, variant="tw", zh_max=ZH_MAX, fa_max=fa.MAX_CHARS, linger=0.0):
+    """zh or fat may be None for a one-language job; that language's key is then
+    absent from every cue. With both given, the output is what it always was."""
     sents = marked["sentences"]
-    keep = [i for i, s in enumerate(sents) if s["kind"] == "speech" and i in zh and i in fat]
+    keep = [i for i, s in enumerate(sents) if s["kind"] == "speech"
+            and (zh is None or i in zh) and (fat is None or i in fat)]
     cues = []
     for n, i in enumerate(keep):
         s = sents[i]
@@ -111,8 +122,14 @@ def build(marked, zh, fat, offset, variant="tw", zh_max=ZH_MAX, fa_max=fa.MAX_CH
             t1 = min(t1, sents[keep[n + 1]]["start"] - SEP)
         t0, t1 = s["start"], max(t1, s["start"] + 0.01)
         words = s.get("text", "").split()
-        z = convert(clean_zh(zh[i]), variant).translate(QUOTES)
-        pieces = split_pair(z, fa.normalise(fat[i]), t1 - t0, zh_max, fa_max)
+        z = None if zh is None else convert(clean_zh(zh[i]), variant).translate(QUOTES)
+        f = None if fat is None else fa.normalise(fat[i])
+        if z is not None and f is not None:
+            pieces = split_pair(z, f, t1 - t0, zh_max, fa_max)
+        elif z is not None:
+            pieces = [(p, None, w) for p, w in split_one(z, t1 - t0, True, zh_max, fa_max)]
+        else:
+            pieces = [(None, p, w) for p, w in split_one(f, t1 - t0, False, zh_max, fa_max)]
         t, w0, acc = t0, 0, 0.0
         for k, (zp, fp, weight) in enumerate(pieces):
             acc += weight
@@ -123,7 +140,7 @@ def build(marked, zh, fat, offset, variant="tw", zh_max=ZH_MAX, fa_max=fa.MAX_CH
     cues.sort(key=lambda c: c[0])
     # hold a short cue long enough to read either line, borrowing silence only
     for k, c in enumerate(cues):
-        need = max(1.0, cjk.visual_len(c[2]) / cjk.CHARS_PER_SEC, len(c[3]) / fa.CHARS_PER_SEC)
+        need = max(1.0, cjk.visual_len(c[2] or "") / cjk.CHARS_PER_SEC, len(c[3] or "") / fa.CHARS_PER_SEC)
         if c[1] - c[0] >= need:
             continue
         ceiling = (cues[k + 1][0] - SEP) if k + 1 < len(cues) else c[1] + need
@@ -135,8 +152,48 @@ def build(marked, zh, fat, offset, variant="tw", zh_max=ZH_MAX, fa_max=fa.MAX_CH
             nxt = cues[k + 1][0] - SEP if k + 1 < len(cues) else c[1] + linger
             c[1] = max(c[1], min(c[1] + linger, nxt))
     cues = _merge_slivers(build_srt._enforce_order(cues), zh_max=zh_max, fa_max=fa_max)
-    return [dict(start=round(c[0], 3), end=round(c[1], 3), zh=c[2], fa=c[3], en=c[4], id=c[5])
-            for c in cues]
+    return [{"start": round(c[0], 3), "end": round(c[1], 3),
+             **({"zh": c[2]} if c[2] is not None else {}),
+             **({"fa": c[3]} if c[3] is not None else {}),
+             "en": c[4], "id": c[5]} for c in cues]
+
+def _in_span(sentences, span):
+    """Sentences overlapping span, with times clipped to it. A cut that lands inside
+    a sentence (98-105 s, span from 100) keeps that sentence's tail instead of
+    dropping a line the viewer can hear."""
+    if span is None:
+        return list(sentences)
+    out = []
+    for s in sentences:
+        if s["end"] <= span[0] + 1e-6 or s["start"] >= span[1]:
+            continue
+        if s["start"] < span[0] or s["end"] > span[1]:
+            s = {**s, "start": max(s["start"], span[0]), "end": min(s["end"], span[1])}
+        out.append(s)
+    return out
+
+def build_cues(sentences, translations, langs, span=None, variant="tw",
+               zh_max=ZH_MAX, fa_max=fa.MAX_CHARS, linger=0.0):
+    """Cues for the service: sentences keyed by stable `sid`, translations by sid.
+
+    langs is any non-empty subset of ("fa", "zh"); the cue holds a key only for
+    the languages asked for. Sentence times are full-recording time (offset 0),
+    so cues come out in full-video time; `span` = (start, end) keeps the
+    sentences that overlap the sermon, clipped to it. A sentence missing a chosen
+    language's translation is skipped, as in the CLI. `id` in each cue is the sid.
+    """
+    langs = list(dict.fromkeys(langs))
+    if not langs or any(l not in ("fa", "zh") for l in langs):
+        raise ValueError(f"langs must be a non-empty subset of fa, zh: {langs!r}")
+    sents = _in_span(sentences, span)
+    pick = lambda lang: ({i: translations[lang][s["sid"]] for i, s in enumerate(sents)
+                          if str(translations.get(lang, {}).get(s["sid"], "")).strip()}
+                         if lang in langs else None)
+    cues = build({"sentences": sents}, pick("zh"), pick("fa"), 0.0, variant,
+                 zh_max, fa_max, linger)
+    for c in cues:
+        c["id"] = sents[c["id"]]["sid"]
+    return cues
 
 def _merge_slivers(cues, min_dur=0.7, max_gap=0.45, zh_max=ZH_MAX, fa_max=fa.MAX_CHARS):
     """Join a cue too short to read to a neighbour when both lines still fit.
@@ -154,9 +211,10 @@ def _merge_slivers(cues, min_dur=0.7, max_gap=0.45, zh_max=ZH_MAX, fa_max=fa.MAX
             if not 0 <= j < len(cues):
                 continue
             a, b = sorted((k, j))
-            zh, fat = cues[a][2] + cues[b][2], cues[a][3] + " " + cues[b][3]
+            zh = None if cues[a][2] is None else cues[a][2] + cues[b][2]
+            fat = None if cues[a][3] is None else cues[a][3] + " " + cues[b][3]
             if (cues[b][0] - cues[a][1] <= max_gap
-                    and cjk.visual_len(zh) <= zh_max and len(fat) <= fa_max):
+                    and cjk.visual_len(zh or "") <= zh_max and len(fat or "") <= fa_max):
                 cues[a] = [cues[a][0], cues[b][1], zh, fat,
                            (cues[a][4] + " " + cues[b][4]).strip(), cues[a][5]]
                 del cues[b]

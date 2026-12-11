@@ -8,7 +8,7 @@ assert timing invariants rather than outputs.
 
     python3 test_pipeline.py
 """
-import re, json, pathlib, subprocess, sys, tempfile, threading, urllib.request, urllib.error
+import os, re, json, pathlib, subprocess, sys, tempfile, threading, urllib.request, urllib.error
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import cjk, build_srt, bake_subs
@@ -125,6 +125,29 @@ def test_shift():
         check("straddling cue keeps its text", out3.split("\n")[2] == "\u7532", out3.split("\n")[2])
 
 # ---------------------------------------------------------------- range server
+def test_eval_provider():
+    import eval_provider as E
+    cues = [{"id": 1, "start": 0, "end": 2, "en": "God is", "fa": "خدا", "zh": "神"},
+            {"id": 1, "start": 2, "end": 4, "en": "good.", "fa": "نیکوست", "zh": "是好的"},
+            {"id": 2, "start": 4, "end": 6, "en": "Amen.", "fa": "آمین", "zh": "阿們"}]
+    ls = E.lines_from_cues(cues)
+    check("eval merges cues sharing an id", len(ls) == 2 and ls[0]["en"] == "God is good."
+          and ls[0]["fa"] == "خدا نیکوست" and ls[0]["zh"] == "神是好的" and ls[0]["end"] == 4)
+    w = E.sample_windows(300, 3, 40, seed=7)
+    check("eval windows: 3 contiguous, one per third, fixed seed",
+          len(w) == 3 and all(b - a == 40 for a, b in w) and all(w[i][1] <= 100 * (i + 1) for i in range(3))
+          and w == E.sample_windows(300, 3, 40, seed=7))
+    ents = E.glossary_entries({"names": {"the LORD / Lord": "خداوند", "Jesus": "عیسی"}, "_avoid": {"x": "y"}})
+    check("eval glossary check counts hits and misses",
+          E.glossary_check("Jesus is Lord", "عیسی خداست", ents)[:2] == (1, 2)
+          and E.glossary_check("Jesus is Lord", "عیسی خداوند است", ents)[:2] == (2, 2)
+          and E.glossary_check("Jesuss", "x", ents)[:2] == (0, 0))
+    check("eval flags empty/English/wrong-script lines",
+          E.untranslated("fa", "Hi", "") and E.untranslated("zh", "Hi", "Hi")
+          and E.untranslated("zh", "Hi", "سلام") and not E.untranslated("fa", "Hi", "سلام"))
+    pairs, key = E.blind_pairs([{"id": "a", "en": "x"}] * 1, "fa", {"a": "REF"}, {"a": "CAND"}, __import__("random").Random(1))
+    check("eval blind pairs keep the key", pairs[0][key["a"]] == "REF")
+
 def test_range_server():
     print("\nmake_editor: byte-range HTTP")
     import make_editor, functools, socketserver, socket
@@ -804,7 +827,7 @@ def test_bilingual():
     check("English slices cover the sentence once",
           " ".join(c["en"] for c in cues if c["id"] == 0) == marked["sentences"][0]["text"])
 
-    out = bilingual_ass.ass(cues, 100.0)
+    out = bilingual_ass.ass(cues, 100.0, "stacked")   # the default is split, so ask for stacked
     check("ASS is rebased onto the cut", "Dialogue: 0,0:00:00.00," in out, out[-300:])
     check("Farsi lines carry a right-to-left mark", "FA,,0,0,0,,\u200f" in out)
     check("stacked: Farsi bottom-aligned above Chinese",
@@ -877,6 +900,594 @@ def test_editor_save_endpoint():
               "edits.vid.json" in files and len(files) == 3, files)
         srv.shutdown()
 
+# ------------------------------------------------ service library (Subtitle Studio)
+# Everything below uses invented sentences: the repo is public.
+
+# sha256 of what the CLIs wrote for _GOLD_* BEFORE the library work, so "the skill
+# is unchanged" is checked against the old output, not against the new code.
+_GOLD_CUES  = "8b9a1d8d7cd8be92c740237c7951da469a8b52f7a7205bd0030ef7bfa98c7557"
+_GOLD_SPLIT = "7e4173fe0f187d5f89e2d1b60e32a189217c54fe22f60876fc4b2eeebd0696e8"
+_GOLD_STACK = "82d8937ed8c3d76084aa2dba81da09981853ad7ee6140043a2b5b0b28ed67f35"
+_LONG_FA = "اما وقتی به متن عبری این فرمان عمیق‌تر نگاه کنیم، معنایش خیلی بیشتر از این است و باید با دقت بخوانیم."
+_ZH = "但其实当我们深入看这条诫命的希伯来文，它的意思远不止于此，远远不止于此。"
+_GOLD_SENTS = [
+    {"start": 0.0, "end": 8.0, "text": " ".join(["word"] * 30), "kind": "speech"},
+    {"start": 8.1, "end": 9.0, "text": "Amen.", "kind": "speech"},
+    {"start": 9.5, "end": 30.0, "text": "la la la", "kind": "song"},
+    {"start": 30.0, "end": 31.0, "text": "Okay.", "kind": "speech"},
+    {"start": 32.0, "end": 36.0, "text": "A plain line.", "kind": "speech"}]
+_GOLD_ZH = {0: _ZH, 1: "阿们。", 3: "好。", 4: "一行普通的话。"}
+_GOLD_FA = {0: _LONG_FA, 1: "آمین.", 3: "خب.", 4: "یک خط ساده."}
+
+def _sha(path):
+    import hashlib
+    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+
+def test_byte_identical_defaults():
+    print("\nbuild_bilingual / bilingual_ass: the CLI output has not moved")
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d); (d / "b").mkdir()
+        (d / "m.json").write_text(json.dumps({"offset": 100.0, "sentences": _GOLD_SENTS}))
+        for lang, tr in (("zh", _GOLD_ZH), ("fa", _GOLD_FA)):
+            (d / "b" / f"{lang}_0.json").write_text(json.dumps(
+                {"translations": [{"id": i, "lang": 0, lang: t} for i, t in tr.items()]}, ensure_ascii=False))
+        py = sys.executable; here = pathlib.Path(__file__).parent
+        subprocess.run([py, str(here / "build_bilingual.py"), str(d / "m.json"), str(d / "b"), str(d / "c.json")],
+                       check=True, capture_output=True)
+        check("both languages: cues JSON byte-identical", _sha(d / "c.json") == _GOLD_CUES)
+        for lay, gold in (("split", _GOLD_SPLIT), ("stacked", _GOLD_STACK)):
+            subprocess.run([py, str(here / "bilingual_ass.py"), str(d / "c.json"), str(d / "o.ass"),
+                            "--start", "100", "--layout", lay], check=True, capture_output=True)
+            check(f"ASS ({lay}) byte-identical with no --style", _sha(d / "o.ass") == gold)
+
+def _sents_with_sid(sents):
+    return [{**s, "sid": f"s{n + 1:04d}"} for n, s in enumerate(sents)]
+
+def test_cues_language_agnostic():
+    print("\nbuild_cues: one language or two, keyed by sid")
+    import build_bilingual
+    sents = _sents_with_sid(_GOLD_SENTS)
+    tr = {"zh": {f"s{i + 1:04d}": t for i, t in _GOLD_ZH.items()},
+          "fa": {f"s{i + 1:04d}": t for i, t in _GOLD_FA.items()}}
+    both = build_bilingual.build_cues(sents, tr, ["fa", "zh"])
+    legacy = build_bilingual.build({"sentences": _GOLD_SENTS}, _GOLD_ZH, _GOLD_FA, 0.0)
+    strip = lambda cs: [{k: v for k, v in c.items() if k != "id"} for c in cs]
+    check("both languages: same cues as the index-keyed builder", strip(both) == strip(legacy))
+    check("cue ids are the stable sids", {c["id"] for c in both} == {"s0001", "s0002", "s0004", "s0005"}, both)
+    check("the song line has no cue", all(c["id"] != "s0003" for c in both))
+    fa_only = build_bilingual.build_cues(sents, tr, ["fa"])
+    zh_only = build_bilingual.build_cues(sents, tr, ["zh"])
+    check("fa only: no zh key anywhere", fa_only and all("fa" in c and "zh" not in c for c in fa_only), fa_only[:1])
+    check("zh only: no fa key anywhere", zh_only and all("zh" in c and "fa" not in c for c in zh_only), zh_only[:1])
+    check("zh only is converted to Traditional", any(c["zh"] == "阿們。" for c in zh_only))
+    check("one-language cues still never overlap",
+          all(a["end"] <= b["start"] for cs in (fa_only, zh_only) for a, b in zip(cs, cs[1:])))
+    check("a one-language long line is still cut to fit",
+          all(len(c["fa"]) <= build_bilingual.fa.MAX_CHARS for c in fa_only))
+    sp = build_bilingual.build_cues(sents, tr, ["fa", "zh"], span=(30.0, 40.0))
+    check("span keeps only sentences starting inside it", {c["id"] for c in sp} == {"s0004", "s0005"}, sp)
+    cut = [{"sid": "s0001", "start": 98.0, "end": 105.0, "kind": "speech", "text": "A line the cut lands inside."},
+           {"sid": "s0002", "start": 90.0, "end": 99.0, "kind": "speech", "text": "Ends before the span."},
+           {"sid": "s0003", "start": 108.0, "end": 115.0, "kind": "speech", "text": "A line running past the end."}]
+    ctr = {l: {s["sid"]: "x" if l == "fa" else "好" for s in cut} for l in ("fa", "zh")}
+    ov = build_bilingual.build_cues(cut, {"fa": {k: "سلام" for k in ctr["fa"]}, "zh": ctr["zh"]}, ["fa", "zh"], span=(100.0, 110.0))
+    check("a sentence the cut lands inside keeps its tail, clipped to the span start",
+          [c["id"] for c in ov] == ["s0001", "s0003"] and ov[0]["start"] == 100.0, ov)
+    check("a sentence running past the span end is clipped to it", ov[-1]["end"] <= 110.0, ov)
+    gap = build_bilingual.build_cues(sents, {"zh": tr["zh"], "fa": {"s0001": tr["fa"]["s0001"]}}, ["fa", "zh"])
+    check("a sentence missing a chosen language is skipped", {c["id"] for c in gap} == {"s0001"}, gap)
+    for bad in ([], ["en"], ["fa", "xx"]):
+        try:
+            build_bilingual.build_cues(sents, tr, bad); ok = False
+        except ValueError:
+            ok = True
+        check(f"langs {bad} rejected", ok)
+
+def _style(layout="split", **over):
+    sub = lambda lang: {"lang": lang, "size": "L", "pos": "bottom", "look": "outline", "color": "white", **over.get(lang, {})}
+    return {"layout": layout, "subs": [sub("fa"), sub("zh")]}
+
+def test_style_json():
+    print("\nbilingual_ass --style: validated, mapped, escaped")
+    import bilingual_ass as B
+    cues = [{"start": 100.0, "end": 103.0, "zh": "阿們。", "fa": "آمین.", "en": "Amen.", "id": "s0001"}]
+    def style_row(out, name):
+        return re.search(rf"Style: {name},[^\n]*", out)[0].split(",")
+    # fields: 0 name, 1 font, 2 size, 3 primary, ..., 15 BorderStyle, 16 Outline, 17 Shadow, 18 Align, 21 MarginV
+    check("house style as style JSON equals today's split output",
+          B.ass(cues, 100.0, style=_style("split")) == B.ass(cues, 100.0, "split"))
+    check("stacked style JSON equals today's stacked output",
+          B.ass(cues, 100.0, style=_style("stacked")) == B.ass(cues, 100.0, "stacked"))
+    out = B.ass(cues, 100.0, style=_style("custom", zh={"size": "M"}, fa={"size": "XL", "color": "yellow"}))
+    z, f = style_row(out, "ZH"), style_row(out, "FA")
+    check("sizes: M -> 70, XL -> 112 (+4 for Farsi)", z[2] == "70" and f[2] == "116", (z[2], f[2]))
+    check("yellow maps to BGR yellow, white stays white", f[3] == "&H0000FFFF" and z[3] == "&H00FFFFFF", (f[3], z[3]))
+    check("custom, both bottom: Farsi stacked above Chinese",
+          f[18] == "2" and z[18] == "2" and int(f[21]) == 22 + int(70 * 1.15) - 12, (f[21], z[21]))
+    out = B.ass(cues, 100.0, style=_style("custom", fa={"pos": "top"}, zh={"look": "box"}))
+    z, f = style_row(out, "ZH"), style_row(out, "FA")
+    check("custom: per-sub position", f[18] == "8" and z[18] == "2")
+    check("box look is BorderStyle 3 with no shadow; outline is 1", z[15] == "3" and z[17] == "0" and f[15] == "1")
+    out = B.ass(cues, 100.0, style=_style("custom", fa={"pos": "top"}, zh={"pos": "top"}))
+    z, f = style_row(out, "ZH"), style_row(out, "FA")
+    check("custom, both top: Chinese hangs below Farsi", f[18] == z[18] == "8" and int(z[21]) > int(f[21]))
+    out = B.ass(cues, 100.0, style=_style("split", fa={"pos": "bottom"}, zh={"pos": "top"}))
+    check("split overrides per-sub pos (Farsi top, Chinese bottom)",
+          style_row(out, "FA")[18] == "8" and style_row(out, "ZH")[18] == "2")
+    one = {"layout": "split", "subs": [{"lang": "zh", "size": "L", "pos": "top", "look": "outline", "color": "white"}]}
+    out = B.ass(cues, 100.0, style=one)
+    check("one sub: only that language's style and dialogue",
+          "Style: FA" not in out and "Dialogue: 0,0:00:00.00,0:00:03.00,ZH" in out and ",FA,," not in out
+          and style_row(out, "ZH")[18] == "8")
+
+    bad = [None, [], {}, {"layout": "split"}, {**_style(), "extra": 1}, _style("grid"),
+           {"layout": "split", "subs": []}, {"layout": "split", "subs": _style()["subs"] * 2},
+           {"layout": "split", "subs": [_style()["subs"][0]] * 2},
+           _style("split", fa={"size": "XXL"}), _style("split", zh={"pos": "middle"}),
+           _style("split", zh={"look": "glow"}), _style("split", fa={"color": "#ff0000"}),
+           _style("split", fa={"size": ["L"]}), _style("split", fa={"color": {"a": 1}}),
+           {"layout": "split", "subs": [{"lang": "en", "size": "L", "pos": "top", "look": "box", "color": "white"}]},
+           {"layout": "split", "subs": [{"lang": "fa", "size": "L"}]},
+           {"layout": "split", "subs": [{**_style()["subs"][0], "font": "Comic Sans"}]}, {"layout": "split", "subs": "fa"}]
+    rejected = 0
+    for b in bad:
+        try:
+            B.validate_style(b)
+        except ValueError:
+            rejected += 1
+    check("every malformed or off-enum style is rejected", rejected == len(bad), f"{rejected}/{len(bad)}")
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        (d / "c.json").write_text(json.dumps(cues)); (d / "s.json").write_text(json.dumps(_style("grid")))
+        r = subprocess.run([sys.executable, str(pathlib.Path(__file__).parent / "bilingual_ass.py"),
+                            str(d / "c.json"), str(d / "o.ass"), "--style", str(d / "s.json")],
+                           capture_output=True, text=True)
+        check("CLI refuses a bad --style and writes nothing", r.returncode != 0 and not (d / "o.ass").exists(), r.stderr)
+        (d / "s.json").write_text(json.dumps(_style("split")))
+        r = subprocess.run([sys.executable, str(pathlib.Path(__file__).parent / "bilingual_ass.py"),
+                            str(d / "c.json"), str(d / "o.ass"), "--start", "100", "--style", str(d / "s.json")],
+                           capture_output=True, text=True)
+        check("CLI accepts a good --style", r.returncode == 0 and "Style: FA" in (d / "o.ass").read_text(), r.stderr)
+
+    nasty = [{"start": 0.0, "end": 2.0, "zh": "好{\\an8}的\\N行}", "fa": "خط {\\pos(1,1)} \\n", "en": "", "id": "x"}]
+    out = B.ass(nasty)
+    body = [l for l in out.splitlines() if l.startswith("Dialogue")]
+    check("braces and backslashes in cue text cannot open an override block",
+          all(not re.search(r"(?<!\\)\{", l.split(",,", 1)[1]) for l in body)
+          and "\\N" not in body[0] and "\\n" not in body[1], body)
+    check("escaped brace is libass's own \\{", "好\\{" in body[0])
+    check("a newline in a cue cannot split the Dialogue line", len(B.esc("a\nb").splitlines()) == 1)
+    only_fa = B.ass([{"start": 0.0, "end": 2.0, "fa": "سلام", "en": "", "id": "x"}])
+    check("one-language cues render without the other key (no style)",
+          "Dialogue: 0,0:00:00.00,0:00:02.00,FA" in only_fa and ",ZH,," not in only_fa)
+
+def _ref_pick(cues, n_even):
+    """qa_bilingual.pick exactly as it was before one-language cues."""
+    dur = lambda c: max(c["end"] - c["start"], .01)
+    chosen = [max(range(len(cues)), key=lambda k: cjk.visual_len(cues[k]["zh"])),
+              max(range(len(cues)), key=lambda k: len(cues[k]["fa"])),
+              max(range(len(cues)), key=lambda k: cjk.visual_len(cues[k]["zh"]) / dur(cues[k])),
+              max(range(len(cues)), key=lambda k: len(cues[k]["fa"]) / dur(cues[k]))]
+    step = max(len(cues) / max(n_even, 1), 1)
+    chosen += [int(i * step) for i in range(n_even)]
+    seen, out = set(), []
+    for k in chosen:
+        if k not in seen and k < len(cues):
+            seen.add(k); out.append(k)
+    return out
+
+def test_qa_one_language():
+    print("\nqa_bilingual: cues with one language, style-aware frames")
+    import qa_bilingual as Q, bilingual_ass as B
+    both = [{"start": 0.0, "end": 3.0, "zh": "阿們。", "fa": "آمین.", "en": "Amen.", "id": "a"},
+            {"start": 3.5, "end": 4.0, "zh": "這是一行相當長的中文字幕內容。", "fa": "این یک خط خیلی طولانی است که باید خوانده شود.", "en": "x", "id": "b"},
+            {"start": 5.0, "end": 9.0, "zh": "好。", "fa": "خب.", "en": "y", "id": "c"}]
+    only = lambda l: [{k: v for k, v in c.items() if k in ("start", "end", "en", "id", l)} for c in both]
+    check("both languages: pick is what it always was", Q.pick(both, 2) == _ref_pick(both, 2), Q.pick(both, 2))
+    check("both languages: the short cue is still warned about",
+          any("only 0.50s" in w for w in Q.text_checks(both)[1]))
+    for l in ("zh", "fa"):
+        iss, warn = Q.text_checks(only(l))
+        check(f"{l} only: text checks run without the other key", not iss, iss)
+        check(f"{l} only: pick works", Q.pick(only(l), 2) and all(k < 3 for k in Q.pick(only(l), 2)))
+    bad = only("fa"); bad[0]["fa"] = "الله"
+    check("fa only: Farsi problems still reported", any("fa" in i for i in Q.text_checks(bad)[0]))
+    blank = only("zh"); blank[0]["zh"] = " "
+    check("zh only: an empty line is still an issue", any("empty" in i for i in Q.text_checks(blank)[0]))
+    check("pick on no cues is empty", Q.pick([], 3) == [])
+    # frames: stub fonts and ffmpeg, look at the ASS it wrote
+    real_run, real_fonts = Q.subprocess.run, B.check_fonts
+    Q.subprocess.run = lambda cmd, **k: None
+    B.check_fonts = lambda: None
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            st = _style("custom", fa={"color": "yellow", "pos": "top"})
+            Q.frames(only("fa"), "v.mp4", pathlib.Path(d), "split", 1, style={**st, "subs": [st["subs"][0]]})
+            txt = (pathlib.Path(d) / "qa.ass").read_text(encoding="utf-8")
+            check("frames: the style reaches the QA ASS (yellow, top, fa only)",
+                  "&H0000FFFF" in txt and "Style: ZH" not in txt and re.search(r"Style: FA,.*,8,60,60", txt))
+            Q.frames(both, "v.mp4", pathlib.Path(d), "split", 1)
+            check("frames: no style is the old layout output",
+                  (pathlib.Path(d) / "qa.ass").read_text(encoding="utf-8") == B.ass(both, 0.0, "split"))
+    finally:
+        Q.subprocess.run, B.check_fonts = real_run, real_fonts
+
+# a synthetic recording: announcements, a song block, the "sermon", a trailing song
+def _asr_fixture(blocks):
+    segs, t = [], 0.0
+    for kind, n, dur, gap in blocks:
+        for k in range(n):
+            words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
+                     "india", "juliet", "kilo", "lima"][: (12 if kind == "song" else 6)]
+            words[-1] += "."
+            step = dur / len(words)
+            ws = [{"w": (" " if j else "") + w, "s": round(t + j * step, 3),
+                   "e": round(t + (j + 1) * step - 0.02, 3), "p": 0.9} for j, w in enumerate(words)]
+            segs.append({"start": t, "end": t + dur, "text": " ".join(words), "words": ws})
+            t += dur + gap
+    return {"offset": 0.0, "segments": segs}
+
+_RECORDING = [("speech", 6, 4.0, 1.0), ("song", 4, 20.0, 0.5), ("speech", 120, 4.0, 1.0), ("song", 4, 20.0, 0.5)]
+
+def _write_asr(d, blocks=_RECORDING):
+    (pathlib.Path(d) / "asr_en.json").write_text(json.dumps(_asr_fixture(blocks)), encoding="utf-8")
+
+def test_service_sentences_and_span():
+    print("\nservice: stable sentence ids, song kinds kept, span guess")
+    import service
+    with tempfile.TemporaryDirectory() as d:
+        w = pathlib.Path(d); _write_asr(w)
+        s1 = service.make_sentences(w)
+        sids = [s["sid"] for s in s1]
+        check("sids are s0001.. in order and unique", sids == [f"s{n:04d}" for n in range(1, len(s1) + 1)])
+        kinds = {s["kind"] for s in s1}
+        check("song lines are kept with their kind", "song" in kinds and "speech" in kinds, kinds)
+        check("hash is sha1(text)[:12]", all(len(s["hash"]) == 12 and s["hash"] == service.text_hash(s["text"]) for s in s1))
+        check("same text, same hash; different text, different hash",
+              service.text_hash("Hello.") == service.text_hash("Hello.") != service.text_hash("Hello!"))
+        # a re-run must not renumber: even if the ASR file changed underneath
+        _write_asr(w, [("speech", 3, 4.0, 1.0)])
+        s2 = service.make_sentences(w)
+        check("a re-run returns the same ids and sentences (never renumbered)", s2 == s1)
+        check("sentences_marked.json is written for the CLI tools",
+              json.loads((w / "sentences_marked.json").read_text())["sentences"][0]["sid"] == "s0001")
+        a, b = service.guess_span(s1)
+        sermon = [s for s in s1 if s["kind"] == "speech"][6:]
+        check("span starts at the first sermon line, after the song block",
+              abs(a - sermon[0]["start"]) < 1e-6, (a, sermon[0]["start"]))
+        check("span ends at the last speech line before the trailing song",
+              abs(b - sermon[-1]["end"]) < 1e-6, (b, sermon[-1]["end"]))
+    mk = lambda ss: [{"sid": f"s{n}", "start": a, "end": b, "text": "x", "kind": k} for n, (k, a, b) in enumerate(ss)]
+    sents = mk([("speech", 0, 5), ("song", 10, 200), ("speech", 210, 300), ("halluc", 300, 301),
+                ("speech", 305, 900), ("song", 905, 1000)])
+    check("hallucinated filler between speech does not break the stretch",
+          service.guess_span(sents) == (210, 900), service.guess_span(sents))
+    bridged = mk([("speech", 0, 5), ("song", 10, 200), ("speech", 210, 600), ("song", 600, 620), ("speech", 620, 900)])
+    check("a short 'song' inside the sermon (a slow quotation) is bridged",
+          service.guess_span(bridged) == (210, 900), service.guess_span(bridged))
+    check("no song at all: the longest stretch of speech",
+          service.guess_span(mk([("speech", 0, 50), ("speech", 400, 900)])) == (400, 900))
+    check("silence over two minutes ends a stretch",
+          service.guess_span(mk([("speech", 0, 50), ("song", 60, 200), ("speech", 210, 300), ("speech", 500, 580)]))
+          == (210, 300))
+    check("nothing but song: no span guessed, whole range returned",
+          service.guess_span(mk([("song", 0, 100)])) == (0.0, 100))
+
+def test_service_audio_checks():
+    print("\nservice: probe, verify_source, extract_audio, frames")
+    import service
+    def ff(*args):
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", *args], check=True)
+    with tempfile.TemporaryDirectory() as d:
+        w = pathlib.Path(d)
+        tone, quiet, vid = w / "tone.wav", w / "quiet.wav", w / "v.mp4"
+        ff("-f", "lavfi", "-i", "sine=frequency=300:duration=4", "-c:a", "pcm_s16le", str(tone))
+        ff("-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "4", "-c:a", "pcm_s16le", str(quiet))
+        ff("-f", "lavfi", "-i", "testsrc=size=640x360:rate=10:duration=4", "-f", "lavfi",
+           "-i", "sine=frequency=300:duration=4", "-c:v", "mpeg4", "-c:a", "aac", "-shortest", str(vid))
+        p = service.probe(tone)
+        check("probe reads duration and loudness", abs(p["duration"] - 4) < 0.1 and p["loudness_lufs"] > -50, p)
+        check("probe sees digital silence as very quiet", service.probe(quiet)["loudness_lufs"] <= -60)
+        def raises(*a, **k):
+            try:
+                service.verify_source(*a, **k); return False
+            except service.SourceError as e:
+                return str(e)
+        check("a good source passes", service.verify_source(tone, expected_duration=4)["duration"] > 3.5)
+        m = raises(quiet)
+        check("silent audio is refused with a clear message", m and "silent" in m, m)
+        m = raises(tone, expected_duration=10)
+        check("a truncated source is refused", m and "truncated" in m, m)
+        check("1% short is tolerated, 3% short is not",
+              not raises(tone, expected_duration=4.03) and raises(tone, expected_duration=4.5))
+        os.environ["SUBS_MAX_SOURCE_HOURS"] = str(2 / 3600)       # a 2-second cap
+        try:
+            m = raises(tone)
+            check("a source over the length cap is refused before anything else", m and "hours long" in m, m)
+            os.environ["SUBS_MAX_SOURCE_HOURS"] = "1"
+            check("raised, the same file passes", not raises(tone))
+        finally:
+            os.environ.pop("SUBS_MAX_SOURCE_HOURS", None)
+        check("default cap is four hours", service.max_source_seconds() == 4 * 3600)
+        r = service.extract_audio(vid, w / "work")
+        info = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=sample_rate,channels,codec_name",
+                               "-of", "csv=p=0", str(r["wav"])], capture_output=True, text=True).stdout.strip()
+        check("wav is 16 kHz mono pcm", info == "pcm_s16le,16000,1", info)
+        check("m4a for the web editor exists and is small", r["m4a"].stat().st_size > 0
+              and r["m4a"].stat().st_size < 100_000)
+        check("meta.json says offset 0 for asr.py", json.loads((w / "work/meta.json").read_text())["offset"] == 0.0)
+        m1 = r["wav"].stat().st_mtime_ns
+        service.extract_audio(vid, w / "work")
+        check("extract_audio is idempotent", r["wav"].stat().st_mtime_ns == m1)
+        fr = service.frames(vid, w / "work", n=5)
+        wd = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width", "-of", "csv=p=0", str(fr[0])],
+                            capture_output=True, text=True).stdout.strip()
+        check("frames: n JPEGs, 1280 wide", len(fr) == 5 and all(p.exists() for p in fr) and wd == "1280", wd)
+        check("no half-written temp files left behind", not list((w / "work").rglob("tmp-*")))
+
+def test_service_transcribe_and_suspects():
+    print("\nservice: transcribe prompt and suspects mapping")
+    import service, asr, asr_suspects
+    calls = []
+    real = asr.transcribe
+    def fake(wav, model, language="en", initial_prompt=None):
+        calls.append(initial_prompt)
+        ws = [{"word": " hello", "start": 0.0, "end": 0.5, "probability": 0.2},
+              {"word": " world.", "start": 0.5, "end": 1.0, "probability": 0.95}]
+        return {"segments": [{"start": 0.0, "end": 1.0, "text": " hello world.", "words": ws}]}
+    asr.transcribe = fake
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            w = pathlib.Path(d)
+            segs = service.transcribe(w, ["Zorblax", "Quillon"])
+            check("vocab reaches Whisper as the initial prompt", "Zorblax" in calls[0] and "Quillon" in calls[0], calls)
+            check("segments keep word confidence", segs[0]["words"][0]["p"] == 0.2)
+            service.transcribe(w, ["Zorblax"])
+            check("transcribe is idempotent (no second decode)", len(calls) == 1)
+            sents = service.make_sentences(w)
+            wrote = {}
+            real_main = asr_suspects.main
+            def fake_main(a):
+                wrote["vocab"] = a.vocab
+                (pathlib.Path(a.workdir) / "asr_suspects.json").write_text(json.dumps({"prompt": "", "suspects": {
+                    "0": {"en": "hello world.", "low": [[0, "hello", 0.2]], "mean_p": 0.6, "alts": {"turbo+vocab": "Hallo world."}}}}))
+            asr_suspects.main = fake_main
+            try:
+                got = service.suspects(w, ["Zorblax"])
+            finally:
+                asr_suspects.main = real_main
+            check("suspects come back per sid with the shaky words and alternatives",
+                  got == {sents[0]["sid"]: {"words": ["hello"], "mean_p": 0.6,
+                                            "alts": {"turbo+vocab": "Hallo world."}, "en": "hello world."}}, got)
+            check("vocab is passed to the re-hearing", wrote["vocab"] == "Zorblax")
+    finally:
+        asr.transcribe = real
+    check("asr.transcribe still works with no prompt (CLI signature)", asr.transcribe is real)
+
+# ------------------------------------------------ provider
+class _Http:
+    """A stub transport: replies come from a script, every request is recorded."""
+    def __init__(self, replies):
+        self.replies, self.calls = list(replies), []
+    def __call__(self, url, headers, body, timeout=0):
+        self.calls.append((url, headers, json.loads(body)))
+        status, text = self.replies.pop(0) if self.replies else (200, "")
+        return status, text if isinstance(text, bytes) else text.encode("utf-8")
+
+def _chat(text):
+    return (200, json.dumps({"choices": [{"message": {"content": text}}], "usage": {"prompt_tokens": 5, "completion_tokens": 7}}))
+
+def _batch(n):
+    return {"context_before": ["Earlier line."],
+            "sentences": [{"sid": f"s{i:04d}", "start": i, "end": i + 1, "en": f"Line {i}."} for i in range(1, n + 1)]}
+
+def test_provider():
+    print("\nprovider: backends, translate_batch retry-on-missing, resolve")
+    import os, provider as P
+    env = {"AZURE_OPENAI_ENDPOINT": "https://example.invalid/", "AZURE_OPENAI_DEPLOYMENT": "dep",
+           "AZURE_OPENAI_KEY": "sk-azure-secret", "ANTHROPIC_API_KEY": "sk-ant-secret"}
+    old = {k: os.environ.get(k) for k in env}; os.environ.update(env)
+    try:
+        # --- azure
+        h = _Http([_chat('{"translations": []}')])
+        az = P.make_provider("azure", http=h)
+        az.complete("SYS", "USER")
+        url, hd, body = h.calls[0]
+        check("azure: deployment URL with api-version", url.startswith("https://example.invalid/openai/deployments/dep/chat/completions?api-version="), url)
+        check("azure: key in the api-key header, system + user messages",
+              hd["api-key"] == "sk-azure-secret" and [m["role"] for m in body["messages"]] == ["system", "user"])
+        check("azure: token usage is tallied", az.usage == {"input": 5, "output": 7}, az.usage)
+        # --- spend guard hooks: checked before every paid request, charged after
+        seen = []
+        h = _Http([(500, "boom"), _chat("a"), _chat("b")])
+        gp = P.make_provider("azure", http=h, sleep=lambda s: None)
+        gp.before_call = lambda: seen.append("check")
+        gp.after_call = lambda n: seen.append(n)
+        gp.complete("s", "u"); gp.complete("s", "u")
+        check("guard: a check before each attempt (a retry is a paid call), a charge for each reply",
+              seen == ["check", "check", 12, "check", 12], seen)
+        class Stop(RuntimeError): pass
+        def deny(): raise Stop("budget")
+        h = _Http([_chat("a")])
+        gp = P.make_provider("azure", http=h); gp.before_call = deny
+        try:
+            gp.complete("s", "u"); stopped = False
+        except Stop:
+            stopped = True
+        check("guard: a refusal stops the request before it is sent", stopped and not h.calls)
+        # --- claude
+        h = _Http([(200, json.dumps({"content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 3, "output_tokens": 4}}))])
+        cl = P.make_provider("claude", http=h)
+        check("claude: returns the text", cl.complete("SYS", "USER") == "ok")
+        url, hd, body = h.calls[0]
+        check("claude: default model, key header, cached system block",
+              body["model"] == "claude-opus-5-5" and hd["x-api-key"] == "sk-ant-secret"
+              and body["system"][0]["cache_control"] == {"type": "ephemeral"} and url.endswith("/v1/messages"))
+        check("claude: model is configurable", P.make_provider("claude", model="claude-x", http=_Http([])).model == "claude-x")
+        # --- errors never leak the key
+        h = _Http([(401, "bad key")])
+        try:
+            P.make_provider("claude", http=h).complete("s", "u"); msg = ""
+        except P.ProviderError as e:
+            msg = str(e)
+        check("HTTP errors are clear and never contain the key", "401" in msg and "sk-ant-secret" not in msg, msg)
+        slept = []
+        h = _Http([(429, "slow"), (529, "busy"), (200, json.dumps({"content": [{"type": "text", "text": "fine"}]}))])
+        check("429/5xx are retried with backoff",
+              P.make_provider("claude", http=h, sleep=slept.append).complete("s", "u") == "fine" and len(slept) == 2)
+        del os.environ["ANTHROPIC_API_KEY"]
+        try:
+            P.make_provider("claude", http=_Http([])).complete("s", "u"); msg = ""
+        except P.ProviderError as e:
+            msg = str(e)
+        check("a missing key is a clear error that names the variable only", msg == "ANTHROPIC_API_KEY is not set", msg)
+        os.environ["ANTHROPIC_API_KEY"] = env["ANTHROPIC_API_KEY"]
+        try:
+            P.make_provider("gemini"); ok = False
+        except P.ProviderError:
+            ok = True
+        check("unknown provider name is rejected", ok)
+        # --- worker: through the website, no key on this machine
+        class _Api(Exception):
+            def __init__(self, status, body):
+                super().__init__(f"{status}: {body}"); self.status, self.body = status, body
+        sent, replies = [], []
+        def post(body):
+            sent.append(body)
+            r = replies.pop(0)
+            if isinstance(r, Exception): raise r
+            return r
+        def reply(text, used=30):
+            return {"choices": [{"message": {"content": text}}], "usage": {"prompt_tokens": 5, "completion_tokens": 7},
+                    "budget": {"used": used, "budget": 100, "remaining": 100 - used}}
+        saved = {k: os.environ.pop(k) for k in ("AZURE_OPENAI_KEY", "ANTHROPIC_API_KEY") if k in os.environ}
+        try:
+            wp = P.make_provider("worker", post=post, sleep=lambda s: None)
+            budgets = []
+            wp.on_budget = budgets.append
+            replies.append(reply("hello"))
+            check("worker: returns the text with no API key in the environment", wp.complete("SYS", "USER") == "hello")
+            check("worker: sends only messages and max_completion_tokens (the Worker fixes the model)",
+                  sent[0] == {"messages": [{"role": "system", "content": "SYS"}, {"role": "user", "content": "USER"}], "max_completion_tokens": 16000}, sent[0])
+            check("worker: usage is tallied and the Worker's budget is passed on",
+                  wp.usage == {"input": 5, "output": 7} and budgets == [{"used": 30, "budget": 100, "remaining": 70}])
+            check("worker: max_completion_tokens never exceeds the Worker's cap", (replies.append(reply("x")) or wp.complete("s", "u", max_tokens=99999)) == "x" and sent[-1]["max_completion_tokens"] == 16000)
+            charged = []
+            wp.after_call = charged.append
+            replies.extend([_Api(502, '{"error":"upstream"}'), reply("again")])
+            check("worker: a 502 is retried like any 5xx", wp.complete("s", "u") == "again" and len(sent) == 4 and charged == [12])
+            replies.append(_Api(402, '{"error":"This video has used up its AI budget","code":"budget_exceeded"}'))
+            try:
+                wp.complete("s", "u"); msg = ""
+            except P.ProviderError as e:
+                msg = str(e)
+            check("worker: a spent budget (402) is final, not retried, and says why", "used up its AI budget" in msg and not replies, msg)
+            class StaleEpoch(Exception): pass
+            replies.append(StaleEpoch("lease lost"))
+            try:
+                wp.complete("s", "u"); raised = False
+            except StaleEpoch:
+                raised = True
+            check("worker: a lost lease stops the stage (not swallowed as a provider error)", raised)
+            replies.extend([OSError("offline"), OSError("offline"), OSError("offline")])
+            try:
+                wp.complete("s", "u"); msg = ""
+            except P.ProviderError as e:
+                msg = str(e)
+            check("worker: an unreachable website is a provider error after retries", "HTTP 503" in msg and "could not be reached" in msg, msg)
+            try:
+                P.make_provider("worker"); ok = False
+            except P.ProviderError:
+                ok = True
+            check("worker: needs a job to talk through", ok)
+        finally:
+            os.environ.update(saved)
+
+        # --- translate_batch
+        class Stub(P.Provider):
+            """Replies from a script of {sid: text} dicts; records what it was asked."""
+            def __init__(self, script):
+                super().__init__(); self.script, self.asked, self.systems = list(script), [], []
+            def complete(self, system, user, max_tokens=0):
+                self.systems.append(system); self.asked.append(json.loads(user))
+                r = self.script.pop(0)
+                en = {x["id"]: x["en"] for x in self.asked[-1]["sentences"]}
+                return r if isinstance(r, str) else json.dumps(
+                    {"translations": [{"id": k, "zh": v, "en_head": " ".join(en.get(k, "").split()[:3])}
+                                      for k, v in r.items()]})
+        brief, gloss = "BRIEF TEXT", '{"Grace": "恩典"}'
+        full = {"s0001": "一", "s0002": "二", "s0003": "三"}
+        st = Stub([full])
+        got = P.translate_batch(st, "zh", _batch(3), brief, gloss)
+        check("translate_batch returns {sid: text}", got == full, got)
+        check("system prompt carries the brief and glossary verbatim",
+              "BRIEF TEXT" in st.systems[0] and '{"Grace": "恩典"}' in st.systems[0])
+        check("the batch goes in with its seam context", st.asked[0]["context_before"] == ["Earlier line."]
+              and [s["id"] for s in st.asked[0]["sentences"]] == ["s0001", "s0002", "s0003"])
+        st = Stub([{"s0001": "一", "s0003": "三"}, {"s0002": "二"}])
+        got = P.translate_batch(st, "zh", _batch(3), brief, gloss)
+        check("missing ids are asked for again, and only those",
+              got == full and [s["id"] for s in st.asked[1]["sentences"]] == ["s0002"], st.asked[1])
+        check("the retry keeps the context and the same system prompt",
+              st.asked[1]["context_before"] == ["Earlier line."] and st.systems[0] == st.systems[1])
+        st = Stub([{"s0001": "一"}, {}, {}, {"s0002": "never asked a 4th time"}])
+        got = P.translate_batch(st, "zh", _batch(3), brief, gloss)
+        check("at most 2 retries (3 calls), then the hole is left for the caller to see",
+              got == {"s0001": "一"} and len(st.asked) == 3, (got, len(st.asked)))
+        fenced = json.dumps({"translations": [{"id": "s0001", "zh": "一",
+                                               "en_head": " ".join(_batch(1)["sentences"][0]["en"].split()[:3])}]},
+                            ensure_ascii=False)
+        st = Stub(["not json at all", "```json\n" + fenced + "\n```"])
+        got = P.translate_batch(st, "zh", _batch(1), brief, gloss)
+        check("bad JSON counts as an attempt; a code fence is tolerated", got == {"s0001": "一"}, got)
+        st = Stub([{"s0001": "一", "s9999": "stray", "s0002": "  "}, {"s0002": "二"}])
+        got = P.translate_batch(st, "zh", _batch(2), brief, gloss)
+        check("ids nobody asked for are ignored; blank text counts as missing", got == {"s0001": "一", "s0002": "二"}, got)
+        en3 = [x["en"] for x in _batch(3)["sentences"]]
+        head = lambda i: " ".join(en3[i].split()[:3])
+        shifted = json.dumps({"translations": [
+            {"id": "s0001", "zh": "一", "en_head": head(0)},
+            {"id": "s0002", "zh": "三", "en_head": head(2)},
+            {"id": "s0003", "zh": "?", "en_head": "Something else entirely"}]})
+        st = Stub([shifted, {"s0002": "二", "s0003": "三"}])
+        got = P.translate_batch(st, "zh", _batch(3), brief, gloss)
+        check("a reply shifted by a line is caught by en_head and those ids are asked again",
+              got == full and [x["id"] for x in st.asked[1]["sentences"]] == ["s0002", "s0003"], (got, st.asked[1:]))
+        check("en_head is lenient on case and punctuation, strict on words",
+              P.head_matches("Grace, it's free!", "GRACE it's") and not P.head_matches("Grace, it's free!", "grace is")
+              and not P.head_matches("Grace is free", "") and P.head_matches("", "anything"))
+        st = Stub([json.dumps({"translations": [{"id": "s0001", "fa": "یک", "en_head": head(0)}]})])
+        check("lang picks the output key (fa)", P.translate_batch(st, "fa", _batch(1), brief, gloss) == {"s0001": "یک"})
+        b, g = P.load_brief("fa")
+        check("load_brief reads the Farsi brief and glossary as files", "Persian" in b and "bible_books" in g)
+
+        # --- resolve
+        lines = [{"sid": "s0001", "start": 5, "text": "Welcome to Harpete Church.", "low": [[2, "Harpete", 0.2]],
+                  "alts": {"turbo+vocab": "Welcome to Heartbeat Church."}},
+                 {"sid": "s0002", "start": 9, "text": "We open the book."}]
+        reply = json.dumps({"fixes": [
+            {"id": "s0001", "en": "Welcome to Heartbeat Church.", "confidence": "high", "why": "church name"},
+            {"id": "s0002", "en": "We open the book.", "confidence": "low", "why": "unchanged"},
+            {"id": "s7777", "en": "nope", "confidence": "high", "why": "unknown id"}]})
+        class One(P.Provider):
+            def complete(self, system, user, max_tokens=0):
+                self.seen = (system, user); return reply
+        o = One()
+        res = P.resolve(o, lines, vocab=["Heartbeat Church"])
+        check("resolve -> {sid: {suggest, why}}; unchanged lines and unknown ids dropped",
+              list(res) == ["s0001"] and res["s0001"]["suggest"] == "Welcome to Heartbeat Church."
+              and res["s0001"]["why"] == "church name", res)
+        check("resolver prompt is the brief; suspects are marked like asr_review.md",
+              "ASR resolver brief" in o.seen[0] and "s0001 [0:05] ** Welcome to {?Harpete?} Church." in o.seen[1]
+              and "alt turbo+vocab:" in o.seen[1] and "s0002 [0:09] We open" in o.seen[1])
+        class Junk(P.Provider):
+            def complete(self, *a, **k): return "sorry, I cannot"
+        check("an unparseable resolver reply yields no suggestions, not a crash", P.resolve(Junk(), lines) == {})
+    finally:
+        for k, v in old.items():
+            if v is None: os.environ.pop(k, None)
+            else: os.environ[k] = v
+
 if __name__ == "__main__":
     for t in (test_cjk, test_build, test_provenance, test_shift, test_range_server, test_apply_edits,
               test_no_overlap_ever, test_416_keepalive, test_apply_edits_exit_code, test_preview_cleans_up,
@@ -885,7 +1496,10 @@ if __name__ == "__main__":
               test_style_shadow, test_preview_honours_style_flags,
               test_back_reaches_the_encode, test_to_traditional,
               test_latin, test_merge_join, test_english_track, test_no_song, test_bilingual,
-              test_asr_fixes, test_editor_save_endpoint):
+              test_asr_fixes, test_editor_save_endpoint,
+              test_byte_identical_defaults, test_cues_language_agnostic, test_style_json,
+              test_service_sentences_and_span, test_service_audio_checks,
+              test_service_transcribe_and_suspects, test_provider, test_qa_one_language, test_eval_provider):
         try:
             t()
         except Exception as e:
