@@ -45,6 +45,7 @@ state with `lease_until = 0`, so it becomes claimable.
 | POST | `/api/jobs` | `{source:{kind:'local'\|'drive'\|'youtube', id}, title, date?}` | `{job}` (state `queued`). `local` is a recording the runner listed from its recordings folder (an opaque `local-<32 hex>` id); `drive` a Drive recording it listed; uploads go through `/api/uploads` |
 | GET | `/api/jobs/:id` | | `{job, runner_online, runner_low_disk, delivers, video}`. `runner_low_disk` is true when every online runner reports it is under its disk reserve (heavy stages wait). `delivers` is what the online runners report they can deliver to (`"local"`, `"r2"`, `"drive"`; `[]` when none is online); `local_dir` is the folder a runner saves finished videos in, for display (null when none is online). `video` is the newest stored video, `{rev, key, name, size, md5, at, current}`, or null |
 | DELETE | `/api/jobs/:id/video` | | `{deleted, changed}`. Allowed in `done`. Removes the stored videos from R2; the receipts stay, marked `deleted` |
+| POST | `/api/jobs/:id/purge` | | `{job}`. **Delete now**: deletes the job's text and R2 files at once (as the 30-day purge does; the title becomes "Deleted"). Only `done` or `failed` jobs: 409 `wrong_state` otherwise, 409 `purged` when already deleted. Access user plus Origin check like every mutation |
 | GET | `/api/jobs/:id/sentences` | | `{rev, sentences:[{sid, start, end, kind, text, base, hash, suggest?, edited_by?, tr?:{fa?, zh?}}]}` |
 | POST | `/api/jobs/:id/edits` | `{edits:[{sid, field:'en'\|'fa'\|'zh'\|'kind', text, base_hash, en_hash?}]}` | `{rev, applied:[sid], conflicts:[{sid, field, current}]}`. `en_hash` is required for `fa`/`zh` (see below) |
 | POST | `/api/jobs/:id/replace` | `{find, replace, remember?:bool}` | `{rev, applied:[sid], count}`. Whole-word, case-insensitive, only in `en` of `kind='speech'` lines |
@@ -87,10 +88,10 @@ language. `langs` is derived from `subs`.
 
 | Method | Path | Body | Returns |
 |---|---|---|---|
-| POST | `/api/runner/heartbeat` | `{version, commit, busy_heavy:bool, disk_free_gb, low_disk:bool, delivers?:['local'\|'r2'\|'drive'], local_dir?, recordings_dir?}` | `{ok, min_version}`. `low_disk` is the runner saying it is under `SUBS_MIN_FREE_GB` (default 30) and takes no heavy stage. Each heartbeat also expires idle jobs (below). `delivers` is the runner's configured delivery targets (`SUBS_DELIVER_TO`); the page shows Drive only while an online runner reports it |
+| POST | `/api/runner/heartbeat` | `{version, commit, busy_heavy:bool, disk_free_gb, low_disk:bool, delivers?:['local'\|'r2'\|'drive'], local_dir?, recordings_dir?}` | `{ok, min_version}`. `low_disk` is the runner saying it is under `SUBS_MIN_FREE_GB` (default 30) and takes no heavy stage. Each heartbeat also expires idle jobs and purges old finished jobs (below). `delivers` is the runner's configured delivery targets (`SUBS_DELIVER_TO`); the page shows Drive only while an online runner reports it |
 | POST | `/api/runner/claim` | `{heavy_ok:bool}` | `{job, epoch}` or 204 when there is nothing to claim. With `heavy_ok=false`, only `translating` and `delivering` are claimable |
 | POST | `/api/runner/jobs/:id/usage` | `{epoch, tokens}` | `{used, budget, remaining}`. Adds `tokens` (LLM input + output, an integer 0 to 10 million) to the job's persistent total in D1, fenced by the epoch (409 `stale_epoch`). `tokens: 0` just reads it. The budget is `JOB_TOKEN_BUDGET` (600,000). The runner reads it when a stage starts, checks `remaining > 0` before every paid call (resolver, each translation batch and retry) and reports each call's tokens; when it is used up the stage fails with a plain error. Retrying a job does not reset it |
-| GET | `/api/runner/expired` | | `{ids:[job id]}`: jobs the Worker marked `failed` with `error: 'expired'` in the last 60 days. The runner deletes those jobs' working folders |
+| GET | `/api/runner/expired` | | `{ids:[job id]}`: jobs the Worker marked `failed` with `error: 'expired'`, or whose text it purged (`purged_at`), in the last 60 days. The runner deletes those jobs' working folders |
 | POST | `/api/runner/jobs/:id/renew` | `{epoch}` | 200, or 409 when the lease is lost (the runner must kill its stage) |
 | POST | `/api/runner/jobs/:id/report` | `{epoch, stage, ok, progress?, error?, data?, goto?}` | `{job}`. `ok:true` with `stage == state` advances the job. `progress` (0–1) and `data` only update the job (`data` is merged key by key, e.g. `qa`, `usage:{input_tokens, output_tokens}`). `goto` (with `ok:true` only): `stage:'rendering'` + `goto:'check'` (text problems found; `render_rev` becomes null) or `stage:'delivering'` + `goto:'rendering'` (rendered file missing; `render_rev` kept). Anything else is 400 |
 | PUT | `/api/runner/jobs/:id/artifact/*key` | bytes, header `X-Epoch` | `{key, size}`. The epoch is stored with the object; an object written at a higher epoch is never overwritten (409 `stale_epoch`) |
@@ -123,6 +124,18 @@ The receipt is a `deliveries` row `(job, 'r2', '', rev)` with `key`, `size`, `md
 It is written only by these calls: the generic `/delivery` call refuses `kind:'r2'`. The whole-file
 MD5 is the runner's, recorded with the object; each part's MD5 was verified on arrival, and the
 total size is checked at completion.
+
+### Retention (text deleted 30 days after done)
+
+A job that has been `done` or `failed` for more than `JOB_TEXT_DAYS` (30) has its text deleted: sentences,
+translations, edit history, suggestions, QA and `data`, the title (becomes "Deleted after 30 days"), the source id and
+the error text; every R2 object under `tmp/<id>/` and `jobs/<id>/` goes too. It keeps its id, dates, state, languages,
+style, durations, token count and delivery receipts (file name, size, MD5). Job summaries and `job` carry `purged_at`
+(ms, null when not purged). The Worker runs this on each runner heartbeat and from an hourly Cron Trigger
+(`scheduled()`), at most 5 new jobs a run. The video on the church computer is never touched.
+
+A purged job answers **409** with `code: 'purged'` ("The text of this video was deleted, so it can no longer be
+changed.") to `edits`, `replace`, `span`, `advance`, `retry`, `restyle` and `publish-tracks`.
 
 ### Idle expiry
 

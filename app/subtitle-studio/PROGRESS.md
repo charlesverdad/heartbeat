@@ -143,6 +143,15 @@ random temp name, inode check); `--base` validated and quoted; install/uninstall
 runner's own folders; upstream error text no longer returned. Tests: Worker 98 (node), runner 89, pipeline 308.
 Apply `0007` with the deploy (`wrangler d1 migrations apply`).
 
+## Retention (2026-12-12, Sonnet-5.5; decided by Charles: text deleted 30 days after done)
+
+Built on branch `subtitle-studio-retention` (DESIGN.md "Retention"): `src/retention.mjs`, migration `0008_retention.sql`
+(`purged_at`, `purge_pending`), `JOB_TEXT_DAYS=30`, hourly Cron Trigger plus the heartbeat run the purge, `POST /api/jobs/:id/purge`
+("Delete now"), a 409 `purged` guard on every change, the runner's expired list includes purged jobs, pages show "Text deleted
+after 30 days", terraform `tmp/` lifecycle 90 to 30 days (validated and formatted, NOT applied). Not deployed.
+Deploy steps: `tofu apply` in `terraform/subtitle-studio` (lifecycle rule), then `deploy.sh` (applies `0008`, registers the cron).
+Tests: Worker 111 (node), runner 90, pipeline 308.
+
 Still to do (for people, after deploy):
 - [ ] `deploy.sh --secret` once (sets the Worker's AI key), then deploy.
 - [ ] On the Mac mini: make a key on `/video/#/setup`, download and run the installer (steps on that page).

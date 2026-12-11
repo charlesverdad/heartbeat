@@ -1,6 +1,6 @@
 // Home: "Which service?" (Drive recording, upload, or YouTube link) and the recent videos.
 import { api, say } from './api.js';
-import { h, icon, fmtSize, fmtDate, fmtLong, toast, progressBar, setProgress, STATE_WORDS } from './ui.js';
+import { h, icon, fmtSize, fmtDate, fmtLong, toast, progressBar, setProgress, STATE_WORDS, purgedWords } from './ui.js';
 import { beginUpload, currentUpload, onUpload, dismissUpload } from './upload.js';
 
 const YT = /(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:.*&)?v=|live\/|embed\/|shorts\/))([A-Za-z0-9_-]{11})/;
@@ -185,14 +185,15 @@ export async function mountHome(root, ctx) {
 					{ class: 'recent' },
 					jobs.map((j) => {
 						const href = j.state === 'uploading' ? null : `#/job/${j.id}`;
-						const sub = [j.date ? fmtDate(j.date) : null, STATE_WORDS[j.state] || j.state, typeof j.progress === 'number' && j.progress > 0 && j.progress < 1 ? `${Math.round(j.progress * 100)}%` : null].filter(Boolean).join(' · ');
+						const sub = [j.date ? fmtDate(j.date) : null, j.purged_at ? purgedWords(j) : STATE_WORDS[j.state] || j.state, typeof j.progress === 'number' && j.progress > 0 && j.progress < 1 ? `${Math.round(j.progress * 100)}%` : null].filter(Boolean).join(' · ');
 						return h(
 							'li',
 							{},
 							h('div', { class: 't' }, h('b', { text: j.title }), h('span', { text: sub })),
-							j.state === 'failed' ? h('span', { class: 'badge red', text: 'Stopped' }) : null,
-							j.state === 'done' ? h('span', { class: 'badge ok', text: 'Done' }) : null,
-							href ? h('a', { class: 'btn small', href, 'aria-label': `Open ${j.title}` }, j.state === 'done' ? 'Open' : 'Continue') : null,
+							j.purged_at ? h('span', { class: 'badge', text: 'Text deleted' }) : null,
+							j.state === 'failed' && !j.purged_at ? h('span', { class: 'badge red', text: 'Stopped' }) : null,
+							j.state === 'done' && !j.purged_at ? h('span', { class: 'badge ok', text: 'Done' }) : null,
+							href ? h('a', { class: 'btn small', href, 'aria-label': `Open ${j.title}` }, j.state === 'done' || j.purged_at ? 'Open' : 'Continue') : null,
 						);
 					}),
 				),

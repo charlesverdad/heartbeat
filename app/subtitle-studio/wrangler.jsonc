@@ -8,6 +8,9 @@
 	"compatibility_date": "2026-12-01",
 	"workers_dev": false,
 	"routes": [{ "pattern": "live-translate.heartbeatchurch.com.au/video*", "zone_name": "heartbeatchurch.com.au" }],
+	// Hourly Cron Trigger: idle-job expiry and the retention purge run with no runner online. Routes and
+	// crons coexist on one Worker; the scheduled() handler is in src/worker.mjs.
+	"triggers": { "crons": ["17 * * * *"] },
 	"assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": true, "html_handling": "none", "not_found_handling": "none" },
 	"d1_databases": [{ "binding": "DB", "database_name": "hb-subtitle-studio", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }],
 	"r2_buckets": [{ "binding": "MEDIA", "bucket_name": "hb-subtitle-studio" }],
@@ -30,7 +33,10 @@
 		// Uploads in progress plus kept uploaded sources in R2.
 		"MAX_STORAGE_GB": "40",
 		// Unfinished jobs untouched this long are marked failed ("expired").
-		"JOB_IDLE_DAYS": "14"
+		"JOB_IDLE_DAYS": "14",
+		// A done or failed job loses its text, edit history, QA data and R2 objects this many days after it
+		// finished (decided by Charles 2026-12-12). The finished video on the church computer stays.
+		"JOB_TEXT_DAYS": "30"
 	},
 	"observability": { "enabled": true }
 }

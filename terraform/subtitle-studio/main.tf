@@ -30,17 +30,17 @@ resource "cloudflare_r2_bucket" "media" {
 
 # Only the bulky, re-creatable files expire: the Worker keeps them under tmp/<job>/ (editor
 # audio, frames, previews, QA sheets, and an uploaded source the runner failed to delete).
-# Cues, transcripts and anything under jobs/ stay.
+# Cues, transcripts and anything under jobs/ stay (the Worker's retention purge deletes them with the job's text, 30 days after it is done).
 resource "cloudflare_r2_bucket_lifecycle" "media" {
   account_id  = var.cloudflare_account_id
   bucket_name = cloudflare_r2_bucket.media.name
   rules = [
     {
-      id         = "expire-tmp-after-90-days"
+      id         = "expire-tmp-after-30-days"
       enabled    = true
       conditions = { prefix = "tmp/" }
       delete_objects_transition = {
-        condition = { type = "Age", max_age = 90 * 24 * 3600 }
+        condition = { type = "Age", max_age = 30 * 24 * 3600 }
       }
       abort_multipart_uploads_transition = {
         condition = { type = "Age", max_age = 7 * 24 * 3600 }

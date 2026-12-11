@@ -12,6 +12,7 @@ import * as D from './delivery.mjs';
 import * as L from './limits.mjs';
 import * as R from './runners.mjs';
 import * as LLM from './llm.mjs';
+import * as RET from './retention.mjs';
 
 const BASE = '/video';
 const MAX_UPLOAD = 8 * 1024 ** 3;
@@ -27,6 +28,11 @@ export default {
 			console.error('unhandled', e?.stack || e);
 			return json({ error: 'internal error' }, 500);
 		}
+	},
+	// Cron Trigger (wrangler.jsonc triggers.crons): idle expiry and the retention purge run hourly,
+	// also while no runner is online to send heartbeats.
+	async scheduled(event, env, ctx) {
+		await RET.sweep(env, Date.now(), L.expireIdle);
 	},
 };
 
@@ -73,7 +79,7 @@ function downloadOf(res, path) {
 	return new Response(res.body, { status: res.status, headers: h });
 }
 
-/** Bulky, re-creatable files live under tmp/ (90-day lifecycle rule); the rest is kept. */
+/** Bulky, re-creatable files live under tmp/ (30-day lifecycle rule, and the retention purge); the rest is kept. */
 const TMP_KEY = /^(audio-32k\.m4a|frames\/|previews\/|qa\/|source\.)/;
 export const r2Key = (job, key) => `${TMP_KEY.test(key) ? 'tmp' : 'jobs'}/${job}/${key}`;
 
@@ -86,7 +92,7 @@ async function pageApi(request, env, path, who, now) {
 
 	if (path === '/jobs' && method === 'GET') {
 		const { results } = await db
-			.prepare('SELECT id, title, date, source_kind, state, failed_stage, progress, created_by, created_at, updated_at, runner, langs, render_rev, rev FROM jobs ORDER BY created_at DESC LIMIT 50')
+			.prepare('SELECT id, title, date, source_kind, state, failed_stage, progress, created_by, created_at, updated_at, runner, langs, render_rev, rev, purged_at FROM jobs ORDER BY created_at DESC LIMIT 50')
 			.all();
 		return json({ jobs: results.map((j) => ({ ...j, langs: j.langs ? JSON.parse(j.langs) : null })) });
 	}
@@ -111,6 +117,11 @@ async function pageApi(request, env, path, who, now) {
 		const job = await S.getJob(db, r[1]);
 		if (job.state !== 'done') throw new HttpError(409, 'a video can be deleted once the job is done');
 		return json(await D.deleteVideos(env, job.id, now));
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/purge$/)) && method === 'POST') {
+		// "Delete now": the text of a done or failed job goes at once (Access and the Origin check are above).
+		await RET.deleteNow(env, r[1], now);
+		return json({ job: S.publicJob(await S.getJob(db, r[1])) });
 	}
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/sentences$/)) && method === 'GET') {
 		const job = await S.getJob(db, r[1]);
@@ -418,9 +429,9 @@ async function runnerApi(request, env, path, now) {
 			.bind(String(b.version || '').slice(0, 40), String(b.commit || '').slice(0, 64), b.busy_heavy ? 1 : 0, Number(b.disk_free_gb) || null, b.low_disk ? 1 : 0, now, Array.isArray(b.delivers) ? JSON.stringify(b.delivers.filter((x) => ['local', 'r2', 'drive'].includes(x))) : null, shortPath(b.local_dir), shortPath(b.recordings_dir), runner.name)
 			.run();
 		try {
-			await L.expireIdle(env, now); // idle unfinished jobs become failed "expired"
+			await RET.sweep(env, now, L.expireIdle); // idle jobs expire; finished jobs past 30 days lose their text
 		} catch (e) {
-			console.error('expireIdle', e?.message || e); // never costs the heartbeat
+			console.error('sweep', e?.message || e); // never costs the heartbeat
 		}
 		return json({ ok: true, min_version: env.MIN_RUNNER_VERSION || null });
 	}
@@ -430,8 +441,11 @@ async function runnerApi(request, env, path, now) {
 	return json({ name: me.name, version: me.version, last_seen: me.last_seen, now, online: now - (me.last_seen || 0) < ONLINE_MS, min_version: env.MIN_RUNNER_VERSION || null });
 	}
 	if (path === '/expired' && method === 'GET') {
-		// Jobs the Worker expired: the runner deletes their working folders.
-		const { results } = await db.prepare(`SELECT id FROM jobs WHERE state = 'failed' AND error = 'expired' AND updated_at > ? ORDER BY updated_at DESC LIMIT 500`).bind(now - 60 * L.DAY_MS).all();
+		// Jobs the Worker expired or purged (text deleted): the runner deletes their working folders.
+		const { results } = await db
+			.prepare(`SELECT id FROM jobs WHERE (state = 'failed' AND error = 'expired' AND updated_at > ?) OR purged_at > ? ORDER BY COALESCE(purged_at, updated_at) DESC LIMIT 500`)
+			.bind(now - 60 * L.DAY_MS, now - 60 * L.DAY_MS)
+			.all();
 		return json({ ids: results.map((r) => r.id) });
 	}
 	if (path === '/claim' && method === 'POST') {

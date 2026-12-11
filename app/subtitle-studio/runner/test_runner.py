@@ -617,6 +617,37 @@ class ExpiredCleanup(unittest.TestCase):
             self.assertTrue((p / busy).exists() and (p / keep).exists() and (p / "outside.txt").exists())
 
 
+class PurgedCleanup(unittest.TestCase):
+    """The Worker lists jobs whose text it deleted (30 days after done) in the same list as expired ones:
+    the runner removes their working folders, never anything outside the workdir, never the delivered video."""
+
+    def test_purged_workdirs_go_with_path_safety_and_the_delivered_video_stays(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as out:
+            p = pathlib.Path(d)
+            r = bare_runner(d)
+            purged, busy, linked, upper = "d" * 32, "e" * 32, "f" * 32, "A" * 32
+            for j in (purged, busy, upper):
+                (p / j).mkdir()
+                (p / j / "source.mp4").write_bytes(b"x")
+                (p / j / "work.json").write_text("{}")
+            video = pathlib.Path(out) / "Sermon.mp4"          # the deliverable lives outside the workdir
+            video.write_bytes(b"video")
+            target = pathlib.Path(out) / "target"
+            target.mkdir()
+            (target / "keep.txt").write_text("keep")
+            (p / linked).symlink_to(target, target_is_directory=True)
+            r.client.expired_ids = [purged, busy, linked, upper, "../" + target.name, str(target), purged[:31], purged + "0"]
+            r.active.add(busy)
+            self.assertEqual(r.cleanup_expired(), 1)
+            self.assertFalse((p / purged).exists())
+            self.assertTrue((p / busy).exists(), "a running stage's folder stays")
+            self.assertTrue((p / upper).exists(), "only lower-case 32-hex ids are job folders")
+            self.assertTrue(linked and (p / linked).is_symlink() and (target / "keep.txt").exists(), "a symlink is never followed or removed")
+            self.assertEqual(video.read_bytes(), b"video")
+            # Idempotent: the next listing finds nothing left to delete.
+            self.assertEqual(r.cleanup_expired(), 0)
+
+
 class FakeUsageJob(FakeJob):
     def __init__(self, used=0, budget=600000, **kw):
         super().__init__(**kw)

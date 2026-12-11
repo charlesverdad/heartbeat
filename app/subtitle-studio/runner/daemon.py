@@ -189,7 +189,7 @@ class Runner:
         return disk_free_gb(self.workdir) < min_free_gb()
 
     def cleanup_expired(self):
-        """Delete the working folders of jobs the Worker expired (idle for too long). Only
+        """Delete the working folders of jobs the Worker expired (idle too long) or purged (text deleted after 30 days; the delivered video is not in the working folder). Only
         folders named like a job id, and never one a stage is running in."""
         n = 0
         for jid in self.client.expired():
@@ -201,7 +201,7 @@ class Runner:
             d = self.workdir / jid
             if d.is_dir() and not d.is_symlink():
                 kill_stale_stage(d)
-                log.info("expired job %s: deleting its working folder", jid[:8])
+                log.info("expired or purged job %s: deleting its working folder", jid[:8])
                 shutil.rmtree(d, ignore_errors=True)
                 n += 1
         return n
