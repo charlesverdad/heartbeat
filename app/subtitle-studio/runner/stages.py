@@ -18,6 +18,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO / "youtube" / "zh_subs"))
 sys.path.insert(0, str(REPO / "youtube" / "captions"))
 
+import localfiles  # noqa: E402
 from client import ApiError, Client, StaleEpoch, delivery_targets, keychain_token  # noqa: E402
 from redact import redact, safe_message, safe_traceback  # noqa: E402
 
@@ -120,14 +121,23 @@ class Budget:
 
 
 def guard(prov, jc):
-    """Put the job's budget in front of every paid call the provider makes."""
+    """Put the job's budget in front of every paid call the provider makes. A provider that goes
+    through the Worker (server_metered) is charged by the Worker itself, from the reply's usage:
+    charging again here would count every call twice, so it only keeps its pre-check current."""
     b = Budget(jc)
-    prov.before_call, prov.after_call = b.check, b.charge
+    prov.before_call = b.check
+    if getattr(prov, "server_metered", False):
+        prov.after_call, prov.on_budget = None, b._set
+    else:
+        prov.after_call = b.charge
     return prov
 
 
 def secrets_into_env():
-    """LLM keys from the keychain into this process's environment only."""
+    """LLM keys from the keychain into this process's environment only. Only the local providers
+    (azure, claude) need one; the default, worker, holds no key on this computer."""
+    if os.environ.get("SUBS_PROVIDER", "worker") == "worker":
+        return
     for env, svc in (("AZURE_OPENAI_KEY", "heartbeat-subtitles-azure-openai-key"),
                      ("ANTHROPIC_API_KEY", "heartbeat-subtitles-anthropic-key")):
         if os.environ.get(env):
@@ -137,9 +147,13 @@ def secrets_into_env():
             os.environ[env] = r.stdout.strip()
 
 
-def provider():
+def provider(jc=None):
+    """The LLM provider: `worker` (the default) asks the website to translate, azure and claude
+    call the service directly with a key from the keychain (local use)."""
     import provider as P
-    name = os.environ.get("SUBS_PROVIDER", "azure")
+    name = os.environ.get("SUBS_PROVIDER", "worker")
+    if name == "worker":
+        return P.make_provider("worker", post=jc.llm)
     return P.make_provider(name)
 
 
@@ -209,6 +223,16 @@ def fetch_source(job, work, jc):
         dest = work / ("source" + got[0].suffix.lower())
         got[0].replace(dest)
         shutil.rmtree(tmp, ignore_errors=True)
+        return dest, None
+    if kind == "local":
+        folder = localfiles.local_recordings_dir(os.environ.get("SUBS_RECORDINGS"))
+        if folder is None:
+            raise RuntimeError("this computer has no recordings folder (SUBS_RECORDINGS is not a local folder)")
+        real = localfiles.find_recording(folder, sid)
+        dest = work / ("source" + real.suffix.lower())
+        tmp = work / ("tmp-local" + real.suffix.lower())
+        localfiles.import_recording(folder, sid, tmp)
+        tmp.replace(dest)
         return dest, None
     if kind == "upload":
         if not re.fullmatch(r"source\.(mp4|mov|m4v|mkv)", sid):
@@ -296,7 +320,7 @@ def stage_resolving(jc, job, work):
     sents = service.make_sentences(work)
     suggestions = {sid: {"words": v["words"]} for sid, v in sus.items()}
     try:
-        prov = provider()
+        prov = provider(jc)
     except Exception as e:  # no key configured: suspects alone still help the person
         prov = None
         print(f"resolver skipped: {e}")
@@ -330,7 +354,7 @@ def stage_translating(jc, job, work):
     by_sid = {s["sid"]: s for s in sents}
     speech = [s for s in sents if s["kind"] == "speech"]
     pos = {s["sid"]: i for i, s in enumerate(speech)}
-    prov = guard(provider(), jc)
+    prov = guard(provider(jc), jc)
     total = sum(len(v) for v in todo.values()) or 1
     done = 0
     missing = {}
@@ -618,20 +642,32 @@ def stage_delivering(jc, job, work):
     rev = job["render_rev"]
     out = work / f"render-r{rev}.mp4"
     receipts = {(d["kind"], d["lang"]): d for d in jc.deliveries() if d["rev"] == rev}
-    to_r2, folder = delivery_targets()
+    local, to_r2, folder = delivery_targets()
     result = {}
 
     r2_receipt = receipts.get(("r2", ""))
     r2_done = bool(r2_receipt and r2_receipt["state"] == "done")
     d = receipts.get(("drive", ""))
     drive_done = bool(d and d["state"] == "done")
-    pending = (to_r2 and not r2_done) or (folder and not drive_done)
+    lc = receipts.get(("local", ""))
+    local_done = bool(lc and lc["state"] == "done")
+    pending = (local and not local_done) or (to_r2 and not r2_done) or (folder and not drive_done)
     if pending and not out.exists():
         # Another runner rendered it, or the sweep took it: ask for a re-render.
         jc.report("delivering", ok=True, goto="rendering")
         return
     md5 = file_md5(out) if pending else None
 
+    if local:
+        if local_done:
+            result["local"] = lc["ref"]
+        else:
+            # Saved in a folder on this computer: written under a temporary name and moved into
+            # place, so a half-written file never has the final name. The Worker gets the receipt.
+            name = lc["key"] if lc else out_name(job)
+            final = localfiles.deliver(out, local, name, md5, record=lambda n: jc.delivery("local", n, "intent"))
+            jc.delivery("local", final.name, "done", ref=str(final), size=final.stat().st_size, md5=md5)
+            result["local"] = str(final)
     if to_r2:
         if r2_done:
             result["r2"] = r2_receipt["key"]
@@ -703,6 +739,8 @@ def main():
     ap.add_argument("--name", required=True)
     ap.add_argument("--workdir", required=True)
     a = ap.parse_args()
+    if not localfiles.JOB_ID.fullmatch(a.job_id):
+        sys.exit("bad job id")
     secrets_into_env()
     jc = Client(a.base, keychain_token(a.name)).job(a.job_id, a.epoch)
     work = pathlib.Path(a.workdir)

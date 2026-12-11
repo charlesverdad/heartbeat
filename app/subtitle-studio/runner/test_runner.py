@@ -134,7 +134,7 @@ class FakeJob:
 
     def __init__(self, ex=None, taken=()):
         self.ex, self.taken = ex or {}, set(taken)
-        self.reports, self.intents, self.receipts = [], [], []
+        self.reports, self.intents, self.receipts, self.local_receipts = [], [], [], []
 
     def export(self):
         return self.ex
@@ -145,9 +145,12 @@ class FakeJob:
     def report(self, stage, **kw):
         self.reports.append((stage, kw))
 
-    def delivery(self, kind, key, state, lang="", ref=None):
+    def delivery(self, kind, key, state, lang="", ref=None, size=None, md5=None):
         if state == "intent" and key in self.taken:
             raise client.ApiError(409, '{"error":"x","code":"name_taken"}')
+        if kind == "local":
+            self.local_receipts.append((key, state, ref, size, md5))
+            return
         self.intents.append(key)
 
     # The Worker's R2 video endpoints, in memory: parts are checked by MD5 like the real ones.
@@ -264,8 +267,7 @@ class R2Delivery(unittest.TestCase):
         job = {"langs": ["fa"], "date": "2026-12-13", "render_rev": 2, "source_kind": "drive", "source_id": "x"}
         jc.ex = {"job": job}
         old = os.environ.pop("SUBS_DELIVER_TO", None)
-        if deliver_to is not None:
-            os.environ["SUBS_DELIVER_TO"] = deliver_to
+        os.environ["SUBS_DELIVER_TO"] = "r2" if deliver_to is None else deliver_to
         try:
             stages.stage_delivering(jc, job, work)
         finally:
@@ -273,20 +275,26 @@ class R2Delivery(unittest.TestCase):
             if old is not None:
                 os.environ["SUBS_DELIVER_TO"] = old
 
-    def test_targets_default_to_r2_and_drive_is_opt_in(self):
-        self.assertEqual(client.delivery_targets(""), (True, None))
-        self.assertEqual(client.delivery_targets("r2"), (True, None))
-        self.assertEqual(client.delivery_targets("gdrive:HBC Media/Translated Sermons/"), (False, "gdrive:HBC Media/Translated Sermons"))
-        self.assertEqual(client.delivery_targets("r2, gdrive:X"), (True, "gdrive:X"))
+    def test_targets_default_to_a_local_folder_and_r2_and_drive_are_opt_in(self):
+        home = os.path.expanduser("~/Movies/Subtitled Sermons")
+        self.assertEqual(client.delivery_targets(""), (home, False, None))
+        self.assertEqual(client.delivery_targets("local"), (home, False, None))
+        self.assertEqual(client.delivery_targets("local:/tmp/out/"), ("/tmp/out", False, None))
+        self.assertEqual(client.delivery_targets("local:~/Out Here"), (os.path.expanduser("~/Out Here"), False, None))
+        self.assertEqual(client.delivery_targets("r2"), (None, True, None))
+        self.assertEqual(client.delivery_targets("gdrive:HBC Media/Translated Sermons/"), (None, False, "gdrive:HBC Media/Translated Sermons"))
+        self.assertEqual(client.delivery_targets("local:/tmp/o, r2, gdrive:X"), ("/tmp/o", True, "gdrive:X"))
         with self.assertRaises(SystemExit):
             client.delivery_targets("gdrive:A,gdrive:B")
+        with self.assertRaises(SystemExit):
+            client.delivery_targets("local:/a,local:/b")
         old = os.environ.pop("SUBS_DELIVER_TO", None)
         try:
-            self.assertEqual(daemon.delivers(), ["r2"])
+            self.assertEqual(daemon.delivers(), ["local"])
             os.environ["SUBS_DELIVER_TO"] = "r2,gdrive:X"
             self.assertEqual(daemon.delivers(), ["r2", "drive"])
-            os.environ["SUBS_DELIVER_TO"] = "gdrive:X"
-            self.assertEqual(daemon.delivers(), ["drive"])
+            os.environ["SUBS_DELIVER_TO"] = "local:/tmp/o,r2,gdrive:X"
+            self.assertEqual(daemon.delivers(), ["local", "r2", "drive"])
         finally:
             os.environ.pop("SUBS_DELIVER_TO", None)
             if old is not None:
@@ -663,7 +671,7 @@ class TokenBudget(unittest.TestCase):
         ex = {"job": job, "todo": {"fa": ["s1"]},
               "sentences": [{"sid": "s1", "start": 0, "end": 2, "kind": "speech", "text": "Hello.", "hash": "h"}]}
         jc = FakeUsageJob(used=700_000, ex=ex)
-        with mock.patch.object(stages, "provider", lambda: prov), mock.patch.dict(os.environ, self.ENV):
+        with mock.patch.object(stages, "provider", lambda *_a: prov), mock.patch.dict(os.environ, self.ENV):
             with self.assertRaises(stages.BudgetExceeded):
                 stages.stage_translating(jc, job, pathlib.Path(tempfile.gettempdir()))
         self.assertEqual(calls, [])
@@ -673,11 +681,11 @@ class TokenBudget(unittest.TestCase):
         jc = FakeUsageJob(used=700_000, ex={"job": {"langs": ["fa"]}, "todo": {"fa": ["s1"]}, "sentences": [
             {"sid": "s1", "start": 0, "end": 2, "kind": "speech", "text": "Hello.", "hash": "h"}]})
         prov, _ = self.provider(1)
-        with mock.patch.object(stages, "provider", lambda: prov), mock.patch.dict(os.environ, self.ENV), \
+        with mock.patch.object(stages, "provider", lambda *_a: prov), mock.patch.dict(os.environ, self.ENV), \
                 mock.patch.object(stages, "secrets_into_env"), \
                 mock.patch.object(stages, "Client", lambda *a: mock.Mock(job=lambda *b: jc)), \
                 mock.patch.object(stages, "keychain_token", lambda n: "t"), \
-                mock.patch.object(sys, "argv", ["stages.py", "translating", "j", "1", "--base", "http://x", "--name", "n", "--workdir", tempfile.gettempdir()]), \
+                mock.patch.object(sys, "argv", ["stages.py", "translating", "a"*32, "1", "--base", "http://x", "--name", "n", "--workdir", tempfile.gettempdir()]), \
                 contextlib.redirect_stdout(io.StringIO()):
             stages.main()
         stage, kw = jc.reports[-1]
@@ -749,7 +757,7 @@ class Redaction(unittest.TestCase):
         with mock.patch.dict(stages.STAGES, {"fetching": boom}), mock.patch.object(stages, "secrets_into_env"), \
                 mock.patch.object(stages, "Client", lambda *a: mock.Mock(job=lambda *b: jc)), \
                 mock.patch.object(stages, "keychain_token", lambda n: "t"), \
-                mock.patch.object(sys, "argv", ["stages.py", "fetching", "j", "1", "--base", "http://x", "--name", "n", "--workdir", tempfile.gettempdir()]), \
+                mock.patch.object(sys, "argv", ["stages.py", "fetching", "a"*32, "1", "--base", "http://x", "--name", "n", "--workdir", tempfile.gettempdir()]), \
                 contextlib.redirect_stdout(out):
             stages.main()
         stage, kw = jc.reports[-1]
@@ -893,6 +901,329 @@ class YouTubeBounds(unittest.TestCase):
 
     def test_version_moved_for_the_protocol_change(self):
         self.assertGreater(daemon.version_tuple(daemon.VERSION), daemon.version_tuple("0.2.0"))
+
+
+import json, shutil  # noqa: E402
+import localfiles  # noqa: E402
+
+
+class LocalDelivery(unittest.TestCase):
+    """The default: the finished video is saved in a folder on this computer."""
+
+    def run_it(self, work, jc, out, rev=2):
+        job = {"langs": ["fa"], "date": "2026-12-13", "render_rev": rev, "source_kind": "local", "source_id": "x"}
+        jc.ex = {"job": job}
+        with mock.patch.dict(os.environ, {"SUBS_DELIVER_TO": f"local:{out}"}):
+            stages.stage_delivering(jc, job, work)
+
+    def test_saves_atomically_checks_md5_and_sends_a_local_receipt(self):
+        with tempfile.TemporaryDirectory() as d:
+            work, out = pathlib.Path(d) / "w", pathlib.Path(d) / "Subtitled Sermons"   # the folder does not exist yet
+            work.mkdir()
+            (work / "render-r2.mp4").write_bytes(b"video-bytes")
+            jc = FakeJob()
+            orig = subprocess.run
+            subprocess.run = lambda *a, **k: self.fail("no rclone for a local delivery")
+            try:
+                self.run_it(work, jc, out)
+            finally:
+                subprocess.run = orig
+            name = "Heartbeat-2026-12-13-sermon-fa-1080p.mp4"
+            self.assertEqual((out / name).read_bytes(), b"video-bytes")
+            self.assertEqual(sorted(p.name for p in out.iterdir()), [name], "no temporary file is left behind")
+            md5 = hashlib.md5(b"video-bytes").hexdigest()
+            self.assertEqual(jc.local_receipts[0][:2], (name, "intent"))
+            self.assertEqual(jc.local_receipts[-1], (name, "done", str(out / name), 11, md5))
+            self.assertEqual(jc.reports[-1][1]["data"]["delivered"], {"local": str(out / name)})
+            self.assertTrue((work / ".done").exists())
+            self.assertEqual(jc.started, 0, "nothing was uploaded to the website")
+
+    def test_a_partial_file_never_has_the_final_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, out = pathlib.Path(d) / "a.mp4", pathlib.Path(d) / "out"
+            src.write_bytes(b"0123456789")
+            seen = []
+            real = localfiles.file_md5
+
+            def spy(path):
+                seen.append(sorted(p.name for p in out.iterdir()))
+                return real(path)
+            with mock.patch.object(localfiles, "file_md5", spy):
+                final = localfiles.deliver(src, out, "Final.mp4", real(src))
+            self.assertEqual(final.name, "Final.mp4")
+            # while the copy was being checked only a dot-named partial existed
+            self.assertTrue(all(n.startswith(".") for n in seen[0]) and seen[0], seen)
+
+    def test_a_wrong_md5_leaves_nothing_and_no_receipt(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, out = pathlib.Path(d) / "a.mp4", pathlib.Path(d) / "out"
+            src.write_bytes(b"0123456789")
+            with self.assertRaises(RuntimeError):
+                localfiles.deliver(src, out, "Final.mp4", "0" * 32)
+            self.assertEqual(list(out.iterdir()), [])
+
+    def test_a_name_collision_gets_a_suffix_and_the_other_file_is_untouched(self):
+        with tempfile.TemporaryDirectory() as d:
+            work, out = pathlib.Path(d) / "w", pathlib.Path(d) / "out"
+            work.mkdir()
+            out.mkdir()
+            name = "Heartbeat-2026-12-13-sermon-fa-1080p.mp4"
+            (out / name).write_bytes(b"someone else's file")
+            (work / "render-r2.mp4").write_bytes(b"video-bytes")
+            jc = FakeJob()
+            self.run_it(work, jc, out)
+            self.assertEqual((out / name).read_bytes(), b"someone else's file")
+            self.assertEqual((out / "Heartbeat-2026-12-13-sermon-fa-1080p-2.mp4").read_bytes(), b"video-bytes")
+            self.assertEqual(jc.local_receipts[-1][0], "Heartbeat-2026-12-13-sermon-fa-1080p-2.mp4")
+            self.assertEqual(jc.local_receipts[0][:2], (name.replace("-1080p", "-1080p-2"), "intent"))
+
+    def test_the_same_file_already_there_is_the_same_delivery(self):
+        with tempfile.TemporaryDirectory() as d:
+            work, out = pathlib.Path(d) / "w", pathlib.Path(d) / "out"
+            work.mkdir()
+            out.mkdir()
+            (out / "Heartbeat-2026-12-13-sermon-fa-1080p.mp4").write_bytes(b"video-bytes")
+            (work / "render-r2.mp4").write_bytes(b"video-bytes")
+            jc = FakeJob()
+            self.run_it(work, jc, out)
+            self.assertEqual(len(list(out.iterdir())), 1)
+            self.assertEqual(jc.local_receipts[-1][1], "done")
+
+    def test_a_done_receipt_needs_neither_the_render_nor_a_new_copy(self):
+        with tempfile.TemporaryDirectory() as d:
+            work, out = pathlib.Path(d) / "w", pathlib.Path(d) / "out"
+            work.mkdir()
+            jc = FakeJob()
+            jc.receipts = [{"kind": "local", "lang": "", "rev": 2, "state": "done", "key": "x.mp4", "ref": "/some/where/x.mp4"}]
+            self.run_it(work, jc, out)
+            self.assertEqual(jc.reports[-1][1]["data"]["delivered"], {"local": "/some/where/x.mp4"})
+            self.assertFalse(out.exists())
+
+    def test_a_symlinked_final_name_is_never_written_through(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, out, victim = pathlib.Path(d) / "a.mp4", pathlib.Path(d) / "out", pathlib.Path(d) / "victim"
+            out.mkdir()
+            src.write_bytes(b"data")
+            victim.write_bytes(b"keep me")
+            (out / "Final.mp4").symlink_to(victim)
+            final = localfiles.deliver(src, out, "Final.mp4", localfiles.file_md5(src))
+            self.assertEqual(final.name, "Final-2.mp4")
+            self.assertEqual(victim.read_bytes(), b"keep me")
+
+    def test_bad_output_names_are_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = pathlib.Path(d) / "a.mp4"
+            src.write_bytes(b"x")
+            for bad in ("../evil.mp4", "a/b.mp4", ".hidden.mp4", ""):
+                with self.assertRaises(RuntimeError):
+                    localfiles.deliver(src, pathlib.Path(d) / "out", bad, localfiles.file_md5(src))
+
+    def test_not_enough_space_is_a_clear_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = pathlib.Path(d) / "a.mp4"
+            src.write_bytes(b"x")
+            with mock.patch.object(shutil, "disk_usage", return_value=mock.Mock(free=10)):
+                with self.assertRaises(RuntimeError) as cm:
+                    localfiles.deliver(src, pathlib.Path(d) / "out", "a.mp4", localfiles.file_md5(src))
+            self.assertIn("not enough free space", str(cm.exception))
+
+
+class LocalRecordings(unittest.TestCase):
+    def folder(self, d):
+        f = pathlib.Path(d) / "Movies"
+        f.mkdir()
+        old = time.time() - 3600
+        for name, data in (("Sunday.mp4", b"a" * 10), ("Older.mov", b"b" * 5), ("Newer.MKV", b"c" * 7), ("notes.txt", b"x"), (".hidden.mp4", b"x")):
+            (f / name).write_bytes(data)
+            os.utime(f / name, (old, old))
+        os.utime(f / "Older.mov", (old - 1000, old - 1000))
+        os.utime(f / "Newer.MKV", (old + 500, old + 500))
+        (f / "folder.mp4").mkdir()
+        return f
+
+    def test_lists_video_files_newest_first_without_paths(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = self.folder(d)
+            items = localfiles.list_recordings(f, probe=lambda p: 61.5)
+            self.assertEqual([i["name"] for i in items], ["Newer.MKV", "Sunday.mp4", "Older.mov"])
+            self.assertEqual(items[1]["size"], 10)
+            self.assertEqual(items[1]["duration"], 61.5)
+            self.assertTrue(all(localfiles.LOCAL_ID.fullmatch(i["id"]) and i["kind"] == "local" for i in items))
+            self.assertNotIn(str(f), json.dumps(items), "ids and names only, never a path")
+            self.assertRegex(items[0]["modified"], r"^\d{4}-\d\d-\d\dT")
+
+    def test_a_file_still_being_written_is_not_offered(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = self.folder(d)
+            (f / "Recording-now.mp4").write_bytes(b"growing")   # just written
+            names = [i["name"] for i in localfiles.list_recordings(f, probe=lambda p: None)]
+            self.assertNotIn("Recording-now.mp4", names)
+
+    def test_symlinks_out_of_the_folder_and_sub_folders_are_ignored(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = self.folder(d)
+            outside = pathlib.Path(d) / "secret.mp4"
+            outside.write_bytes(b"private")
+            os.utime(outside, (1, 1))
+            (f / "link.mp4").symlink_to(outside)
+            (f / "dirlink.mp4").symlink_to(pathlib.Path(d))
+            sub = f / "sub"
+            sub.mkdir()
+            (sub / "inner.mp4").write_bytes(b"x")
+            os.utime(sub / "inner.mp4", (1, 1))
+            (f / "inside-link.mp4").symlink_to(f / "Sunday.mp4")   # inside the folder: fine
+            names = {i["name"] for i in localfiles.list_recordings(f, probe=lambda p: None)}
+            self.assertNotIn("link.mp4", names)
+            self.assertNotIn("dirlink.mp4", names)
+            self.assertNotIn("inner.mp4", names)
+            self.assertNotIn("folder.mp4", names)
+            self.assertIn("inside-link.mp4", names)
+            rid = localfiles.local_id("link.mp4")
+            with self.assertRaises(RuntimeError):
+                localfiles.find_recording(f, rid)
+
+    def test_only_a_listed_id_resolves_and_nothing_else_reaches_the_disk(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = self.folder(d)
+            ok = localfiles.find_recording(f, localfiles.local_id("Sunday.mp4"))
+            self.assertEqual(ok, (f / "Sunday.mp4").resolve())
+            for bad in ("../etc/passwd", "/etc/passwd", "Sunday.mp4", "local-" + "z" * 32, "local-" + "0" * 31, None, "local-" + "0" * 32):
+                with self.assertRaises(RuntimeError, msg=str(bad)):
+                    localfiles.find_recording(f, bad)
+
+    def test_import_links_or_copies_into_the_job_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = self.folder(d)
+            dest = pathlib.Path(d) / "job" / "tmp-local.mp4"
+            dest.parent.mkdir()
+            localfiles.import_recording(f, localfiles.local_id("Sunday.mp4"), dest)
+            self.assertEqual(dest.read_bytes(), b"a" * 10)
+            with mock.patch.object(os, "link", side_effect=OSError("cross-device")):
+                dest2 = pathlib.Path(d) / "job" / "copy.mp4"
+                localfiles.import_recording(f, localfiles.local_id("Sunday.mp4"), dest2)
+            self.assertEqual(dest2.read_bytes(), b"a" * 10)
+            self.assertFalse(dest2.with_name("copy.mp4.copying").exists())
+
+    def test_fetch_source_takes_a_local_recording_from_the_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = self.folder(d)
+            work = pathlib.Path(d) / "work"
+            work.mkdir()
+            job = {"source_kind": "local", "source_id": localfiles.local_id("Newer.MKV")}
+            with mock.patch.dict(os.environ, {"SUBS_RECORDINGS": str(f)}):
+                src, _ = stages.fetch_source(job, work, FakeJob())
+            self.assertEqual((src.name, src.read_bytes()), ("source.mkv", b"c" * 7))
+            job["source_id"] = "../../../etc/passwd"
+            with mock.patch.dict(os.environ, {"SUBS_RECORDINGS": str(f)}), self.assertRaises(RuntimeError):
+                stages.fetch_source(job, pathlib.Path(d) / "work2", FakeJob())
+            with mock.patch.dict(os.environ, {"SUBS_RECORDINGS": "gdrive:Stream Recordings"}), self.assertRaises(RuntimeError):
+                stages.fetch_source({"source_kind": "local", "source_id": localfiles.local_id("Newer.MKV")}, pathlib.Path(d) / "work3", FakeJob())
+
+    def test_recordings_setting_is_a_folder_or_an_rclone_path(self):
+        self.assertEqual(localfiles.local_recordings_dir("~/Movies"), pathlib.Path(os.path.expanduser("~/Movies")))
+        self.assertEqual(localfiles.local_recordings_dir("/Volumes/Media/Rec"), pathlib.Path("/Volumes/Media/Rec"))
+        self.assertIsNone(localfiles.local_recordings_dir("gdrive:HBC Media/Stream Recordings"))
+        self.assertIsNone(localfiles.local_recordings_dir(""))
+        self.assertIsNone(localfiles.local_recordings_dir(None))
+        self.assertIsNone(localfiles.local_recordings_dir("relative/path"))
+
+    def test_daemon_lists_the_folder_and_reports_its_folders(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = self.folder(d)
+            sent = []
+            r = daemon.Runner.__new__(daemon.Runner)
+            r.stop = daemon.threading.Event()
+            r.client = mock.Mock(put_recordings=lambda items: (sent.append(items), r.stop.set()))
+            with mock.patch.dict(os.environ, {"SUBS_RECORDINGS": str(f)}), mock.patch.object(localfiles, "probe_duration", lambda p: None):
+                r.recordings_loop()
+            self.assertEqual([i["name"] for i in sent[0]], ["Newer.MKV", "Sunday.mp4", "Older.mov"])
+
+    def test_a_job_id_that_is_not_32_hex_never_becomes_a_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = daemon.Runner.__new__(daemon.Runner)
+            r.workdir = pathlib.Path(d)
+            r.client = mock.Mock()
+            r.lock = daemon.threading.Lock()
+            r.active = set()
+            r.args = mock.Mock()
+            for bad in ("../../evil", "a" * 31, "A" * 32, ""):
+                r.run_stage({"id": bad, "state": "fetching"}, 1)
+            self.assertEqual(os.listdir(d), [])
+            r.client.job.assert_not_called()
+
+
+class WorkerProviderWiring(unittest.TestCase):
+    """SUBS_PROVIDER=worker (the default): the runner holds no AI key; the Worker meters the budget."""
+
+    def test_the_default_provider_is_worker_and_needs_no_keychain_key(self):
+        env = {k: v for k, v in os.environ.items() if k != "SUBS_PROVIDER"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(subprocess, "run", side_effect=AssertionError("keychain read")):
+            stages.secrets_into_env()
+            prov = stages.provider(mock.Mock(llm=lambda body: {}))
+        self.assertEqual(prov.name, "worker")
+        self.assertNotIn("AZURE_OPENAI_KEY", os.environ)
+
+    def test_local_providers_still_read_their_key(self):
+        with mock.patch.dict(os.environ, {"SUBS_PROVIDER": "azure"}, clear=False), \
+                mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "k-from-keychain\n", "")) as run:
+            os.environ.pop("AZURE_OPENAI_KEY", None)
+            stages.secrets_into_env()
+            self.assertEqual(os.environ.get("AZURE_OPENAI_KEY"), "k-from-keychain")
+            self.assertTrue(run.called)
+            os.environ.pop("AZURE_OPENAI_KEY", None)
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+
+    def test_calls_go_through_the_job_client_and_the_budget_is_not_charged_twice(self):
+        import provider as P
+        usage_calls, posted = [], []
+        jc = mock.Mock()
+        jc.usage = lambda t=0: (usage_calls.append(t), {"used": 0, "budget": 1000, "remaining": 1000})[1]
+
+        def llm(body):
+            posted.append(body)
+            return {"choices": [{"message": {"content": "hi"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                    "budget": {"used": 15, "budget": 1000, "remaining": 985}}
+        jc.llm = llm
+        prov = stages.guard(P.make_provider("worker", post=jc.llm), jc)
+        self.assertEqual(prov.complete("sys", "user"), "hi")
+        self.assertEqual(usage_calls, [0], "only the read at the start: the Worker charged the 15 tokens itself")
+        self.assertEqual(posted[0]["max_completion_tokens"], 16000)
+        self.assertEqual(set(posted[0]), {"messages", "max_completion_tokens"})
+
+    def test_the_pre_check_follows_the_workers_budget(self):
+        import provider as P
+        jc = mock.Mock()
+        jc.usage = lambda t=0: {"used": 0, "budget": 100, "remaining": 100}
+        spent = {"choices": [{"message": {"content": "x"}}], "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                 "budget": {"used": 100, "budget": 100, "remaining": 0}}
+        calls = []
+        prov = stages.guard(P.make_provider("worker", post=lambda b: (calls.append(b), spent)[1]), jc)
+        prov.complete("s", "u")
+        with self.assertRaises(stages.BudgetExceeded):
+            prov.complete("s", "u")
+        self.assertEqual(len(calls), 1)
+
+    def test_client_llm_posts_the_epoch_with_the_chat_request(self):
+        seen = {}
+
+        class Res:
+            status = 200
+            headers = {"content-type": "application/json"}
+            def read(self): return b'{"choices": []}'
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def opener(req, timeout=None):
+            seen["url"], seen["body"], seen["auth"] = req.full_url, json.loads(req.data), req.get_header("Authorization")
+            return Res()
+        c = client.Client("https://x.example", "name.secret-token-0123456789", opener=opener)
+        c.job("a" * 32, 5).llm({"messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": 100})
+        self.assertTrue(seen["url"].endswith(f"/video/api/runner/jobs/{'a' * 32}/llm"))
+        self.assertEqual(seen["body"]["epoch"], 5)
+        self.assertEqual(seen["body"]["max_completion_tokens"], 100)
+
+    def test_version_moved_for_local_delivery_and_the_worker_provider(self):
+        self.assertGreaterEqual(daemon.version_tuple(daemon.VERSION), (0, 4, 0))
 
 
 if __name__ == "__main__":

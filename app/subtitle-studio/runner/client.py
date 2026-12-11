@@ -19,18 +19,35 @@ class ApiError(Exception):
         self.status, self.body = status, body
 
 
-def delivery_targets(raw=None):
-    """SUBS_DELIVER_TO: where finished videos go. "r2" (the default) uploads to the website's own
-    storage, to be downloaded from its page. Anything else is an rclone path (Google Drive), the
-    opt-in: "gdrive:HBC Media/Translated Sermons". Both: "r2,gdrive:HBC Media/Translated Sermons".
-    Returns (r2: bool, folder: str | None)."""
+DEFAULT_LOCAL_DIR = "~/Movies/Subtitled Sermons"
+
+
+def local_dir_of(raw):
+    """The absolute folder for a `local:<folder>` delivery (default ~/Movies/Subtitled Sermons)."""
     import os
-    raw = os.environ.get("SUBS_DELIVER_TO", "r2") if raw is None else raw
-    items = [x.strip() for x in raw.split(",") if x.strip()] or ["r2"]
-    folders = [x.rstrip("/") for x in items if x != "r2"]
+    return os.path.abspath(os.path.expanduser(raw or DEFAULT_LOCAL_DIR))
+
+
+def delivery_targets(raw=None):
+    """SUBS_DELIVER_TO: where finished videos go, comma separated.
+
+      local:<folder>   a folder on this computer (the default: ~/Movies/Subtitled Sermons)
+      r2               upload to the website's own storage, to be downloaded from its page (opt-in)
+      anything else    an rclone path (Google Drive), opt-in: "gdrive:HBC Media/Translated Sermons"
+
+    Returns (local: str | None, r2: bool, folder: str | None). Unset or empty means the default
+    local folder. At most one local folder and one rclone path."""
+    import os
+    raw = os.environ.get("SUBS_DELIVER_TO", "") if raw is None else raw
+    items = [x.strip() for x in raw.split(",") if x.strip()] or ["local"]
+    locals_ = [x for x in items if x == "local" or x.startswith("local:")]
+    folders = [x.rstrip("/") for x in items if x != "r2" and x not in locals_]
     if len(folders) > 1:
-        raise SystemExit(f"SUBS_DELIVER_TO names {len(folders)} folders; use at most one rclone path (plus r2)")
-    return "r2" in items, (folders[0] if folders else None)
+        raise SystemExit(f"SUBS_DELIVER_TO names {len(folders)} folders; use at most one rclone path")
+    if len(locals_) > 1:
+        raise SystemExit("SUBS_DELIVER_TO names more than one local folder; use at most one")
+    local = local_dir_of(locals_[0][6:]) if locals_ else None
+    return local, "r2" in items, (folders[0] if folders else None)
 
 
 def keychain_token(name):
@@ -40,7 +57,7 @@ def keychain_token(name):
     out = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name, "-w"],
                          capture_output=True, text=True)
     if out.returncode:
-        raise SystemExit(f"no runner token in the keychain for '{name}': run scripts/add-runner.sh {name}")
+        raise SystemExit(f"no runner key in the keychain for '{name}': run the installer again (the website's setup page makes a key)")
     return out.stdout.strip()
 
 
@@ -90,6 +107,9 @@ class Client:
     def expired(self):
         """Ids of jobs the Worker expired (idle too long): their working folders can go."""
         return (self._req("GET", "/expired") or {}).get("ids", [])
+
+    def self_info(self):
+        return self._req("GET", "/self")
 
     def put_recordings(self, items):
         return self._req("PUT", "/recordings", {"items": items})
@@ -155,9 +175,17 @@ class JobClient:
     def video_complete(self):
         return self.c._req("POST", self.p + "/video/complete", {"epoch": self.epoch}, timeout=300)
 
-    def delivery(self, kind, key, state, lang="", ref=None):
-        return self.c._req("POST", self.p + "/delivery",
-                           {"epoch": self.epoch, "kind": kind, "lang": lang, "key": key, "state": state, "ref": ref})
+    def delivery(self, kind, key, state, lang="", ref=None, size=None, md5=None):
+        body = {"epoch": self.epoch, "kind": kind, "lang": lang, "key": key, "state": state, "ref": ref}
+        if size is not None:   # a local receipt says what was saved
+            body["size"], body["md5"] = size, md5
+        return self.c._req("POST", self.p + "/delivery", body)
+
+    def llm(self, body):
+        """Translation through the Worker: the chat request a provider would have sent
+        (messages, max_completion_tokens, response_format). The Worker adds the model and key,
+        and charges the job's token budget. Returns the Azure-shaped reply plus a `budget` object."""
+        return self.c._req("POST", self.p + "/llm", {"epoch": self.epoch, **body}, timeout=180, retries=0)
 
     def deliveries(self):
         return self.c._req("GET", self.p + "/deliveries", headers={"X-Epoch": str(self.epoch)})["deliveries"]

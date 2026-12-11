@@ -12,14 +12,16 @@ alongside it.
 
     python3 daemon.py --base https://live-translate.heartbeatchurch.com.au --name church-mini
 
-The runner token is read from the keychain (scripts/add-runner.sh puts it there).
-Configuration that is not secret comes from the environment:
+The runner key is read from the login keychain (the installer puts it there; the website's
+/video/#/setup page makes it). Configuration that is not secret comes from the environment:
 
     SUBS_WORKDIR        where job folders live (default ~/Library/Application Support/heartbeat-subtitles)
-    SUBS_RECORDINGS     rclone path of the stream-recordings folder, e.g. "gdrive:HBC Media/Stream Recordings"
-    SUBS_DELIVER_TO     where finished videos go: "r2" (default: uploaded to the website, downloaded from its
-                        page), an rclone path for Google Drive, e.g. "gdrive:HBC Media/Translated Sermons",
-                        or both: "r2,gdrive:HBC Media/Translated Sermons"
+    SUBS_RECORDINGS     where recordings are picked up: a folder on this computer (e.g. ~/Movies), or an
+                        rclone path of a Drive folder, e.g. "gdrive:HBC Media/Stream Recordings"
+    SUBS_DELIVER_TO     where finished videos go, comma separated: "local:<folder>" (default
+                        local:~/Movies/Subtitled Sermons), "r2" (uploaded to the website, downloaded from its
+                        page), an rclone path for Google Drive, e.g. "gdrive:HBC Media/Translated Sermons"
+    SUBS_PROVIDER       worker (default: the website translates, this computer holds no AI key), azure or claude
     SUBS_CANARY_VIDEO   a public YouTube id fetched once a day to prove YouTube still serves this runner
     SUBS_MIN_FREE_GB    free disk (GB) below which heavy stages are not claimed (default 30)
     SUBS_MAX_SOURCE_HOURS  longest recording accepted (default 4)
@@ -29,14 +31,16 @@ import argparse, json, logging, os, pathlib, re, shutil, signal, subprocess, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import localfiles  # noqa: E402
 from client import Client, StaleEpoch, ApiError, delivery_targets, keychain_token  # noqa: E402
 from redact import redact, safe_traceback  # noqa: E402
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 POLL_S = 15
 RENEW_S = 30
 HEARTBEAT_S = 30
 RECORDINGS_S = 300
+LOCAL_RECORDINGS_S = 60     # listing a local folder is cheap
 CANARY_S = 24 * 3600
 EXPIRED_S = 3600
 KEEP_FREE_GB = 30          # default of SUBS_MIN_FREE_GB
@@ -69,12 +73,11 @@ def preflight(workdir):
     for tool in ("ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             problems.append(f"{tool} is not installed")
-    # rclone is for Google Drive only: the recordings folder, Drive sources, the Drive delivery.
+    # rclone is for Google Drive only: a Drive recordings folder, Drive sources, the Drive delivery.
     if not shutil.which("rclone"):
-        if delivery_targets()[1] or os.environ.get("SUBS_RECORDINGS"):
+        rec = os.environ.get("SUBS_RECORDINGS")
+        if delivery_targets()[2] or (rec and localfiles.local_recordings_dir(rec) is None):
             problems.append("rclone is not installed (SUBS_DELIVER_TO or SUBS_RECORDINGS names a Drive path)")
-        else:
-            log.warning("rclone is not installed: Drive recordings and Drive delivery are unavailable")
     if not shutil.which("yt-dlp"):
         log.warning("yt-dlp is not installed: YouTube links will fail (Drive and uploads still work)")
     fonts = HERE.parent.parent.parent / "youtube" / "zh_subs" / "fonts"
@@ -87,8 +90,13 @@ def preflight(workdir):
 
 def delivers():
     """What this runner can deliver to, for the website's "Where should it go?" panel."""
-    to_r2, folder = delivery_targets()
-    return (["r2"] if to_r2 else []) + (["drive"] if folder else [])
+    local, to_r2, folder = delivery_targets()
+    return (["local"] if local else []) + (["r2"] if to_r2 else []) + (["drive"] if folder else [])
+
+
+def recordings_folder():
+    """The local recordings folder (a Path), or None when recordings come from Drive or nowhere."""
+    return localfiles.local_recordings_dir(os.environ.get("SUBS_RECORDINGS"))
 
 
 def version_tuple(v):
@@ -212,7 +220,9 @@ class Runner:
             try:
                 r = self.client.heartbeat(version=VERSION, commit=git_commit(), busy_heavy=self.busy_heavy,
                                           disk_free_gb=round(disk_free_gb(self.workdir), 1),
-                                          low_disk=self.low_disk(), delivers=delivers())
+                                          low_disk=self.low_disk(), delivers=delivers(),
+                                          local_dir=delivery_targets()[0],
+                                          recordings_dir=str(recordings_folder() or "") or None)
                 if r and r.get("min_version") and version_tuple(r["min_version"]) > version_tuple(VERSION):
                     log.error("the server wants runner %s or newer (this is %s): pull and restart", r["min_version"], VERSION)
             except Exception as e:  # keep beating through network blips
@@ -222,8 +232,11 @@ class Runner:
     def recordings_loop(self):
         src = os.environ.get("SUBS_RECORDINGS")
         if not src:
-            log.info("SUBS_RECORDINGS not set: the website won't list Drive recordings")
+            log.info("SUBS_RECORDINGS not set: the website won't list recordings")
             return
+        folder = recordings_folder()
+        if folder:
+            return self.local_recordings_loop(folder)
         while not self.stop.is_set():
             try:
                 out = subprocess.run(["rclone", "lsjson", "--files-only", "--no-mimetype", src],
@@ -236,6 +249,22 @@ class Runner:
             except Exception as e:
                 log.warning("recordings: %s", redact(e))
             self.stop.wait(RECORDINGS_S)
+
+    def local_recordings_loop(self, folder):
+        """Tell the website which videos sit in the recordings folder (never their paths)."""
+        warned = False
+        while not self.stop.is_set():
+            try:
+                if not folder.is_dir():
+                    if not warned:
+                        log.warning("recordings folder %s does not exist: nothing to list", folder)
+                        warned = True
+                else:
+                    warned = False
+                    self.client.put_recordings(localfiles.list_recordings(folder))
+            except Exception as e:
+                log.warning("recordings: %s", redact(e))
+            self.stop.wait(LOCAL_RECORDINGS_S)
 
     def canary_loop(self):
         vid = os.environ.get("SUBS_CANARY_VIDEO")
@@ -303,6 +332,10 @@ class Runner:
 
     def run_stage(self, job, epoch):
         jid, stage = job["id"], job["state"]
+        if not isinstance(jid, str) or not JOB_ID.fullmatch(jid):
+            # The id becomes a folder name: never take anything but 32 hex digits from the network.
+            log.error("refusing a job with a malformed id")
+            return
         jc = self.client.job(jid, epoch)
         job_dir = self.workdir / jid
         job_dir.mkdir(exist_ok=True)
@@ -375,6 +408,12 @@ class Runner:
             kill_group(pid, wait=3)
 
     def main(self):
+        local = delivery_targets()[0]
+        if local:
+            try:
+                pathlib.Path(local).mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                log.error("cannot create the output folder %s: %s", local, e)
         problems = preflight(self.workdir)
         if problems:
             for p in problems:
@@ -395,7 +434,7 @@ class Runner:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base", required=True, help="https://live-translate.heartbeatchurch.com.au")
-    ap.add_argument("--name", required=True, help="this runner's name, as registered with add-runner.sh")
+    ap.add_argument("--name", required=True, help="this runner's name (the part of its key before the dot)")
     ap.add_argument("--workdir", default=os.environ.get("SUBS_WORKDIR", "~/Library/Application Support/heartbeat-subtitles"))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     Runner(ap.parse_args()).main()

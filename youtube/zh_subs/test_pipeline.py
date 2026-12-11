@@ -1347,6 +1347,61 @@ def test_provider():
         except P.ProviderError:
             ok = True
         check("unknown provider name is rejected", ok)
+        # --- worker: through the website, no key on this machine
+        class _Api(Exception):
+            def __init__(self, status, body):
+                super().__init__(f"{status}: {body}"); self.status, self.body = status, body
+        sent, replies = [], []
+        def post(body):
+            sent.append(body)
+            r = replies.pop(0)
+            if isinstance(r, Exception): raise r
+            return r
+        def reply(text, used=30):
+            return {"choices": [{"message": {"content": text}}], "usage": {"prompt_tokens": 5, "completion_tokens": 7},
+                    "budget": {"used": used, "budget": 100, "remaining": 100 - used}}
+        saved = {k: os.environ.pop(k) for k in ("AZURE_OPENAI_KEY", "ANTHROPIC_API_KEY") if k in os.environ}
+        try:
+            wp = P.make_provider("worker", post=post, sleep=lambda s: None)
+            budgets = []
+            wp.on_budget = budgets.append
+            replies.append(reply("hello"))
+            check("worker: returns the text with no API key in the environment", wp.complete("SYS", "USER") == "hello")
+            check("worker: sends only messages and max_completion_tokens (the Worker fixes the model)",
+                  sent[0] == {"messages": [{"role": "system", "content": "SYS"}, {"role": "user", "content": "USER"}], "max_completion_tokens": 16000}, sent[0])
+            check("worker: usage is tallied and the Worker's budget is passed on",
+                  wp.usage == {"input": 5, "output": 7} and budgets == [{"used": 30, "budget": 100, "remaining": 70}])
+            check("worker: max_completion_tokens never exceeds the Worker's cap", (replies.append(reply("x")) or wp.complete("s", "u", max_tokens=99999)) == "x" and sent[-1]["max_completion_tokens"] == 16000)
+            charged = []
+            wp.after_call = charged.append
+            replies.extend([_Api(502, '{"error":"upstream"}'), reply("again")])
+            check("worker: a 502 is retried like any 5xx", wp.complete("s", "u") == "again" and len(sent) == 4 and charged == [12])
+            replies.append(_Api(402, '{"error":"This video has used up its AI budget","code":"budget_exceeded"}'))
+            try:
+                wp.complete("s", "u"); msg = ""
+            except P.ProviderError as e:
+                msg = str(e)
+            check("worker: a spent budget (402) is final, not retried, and says why", "used up its AI budget" in msg and not replies, msg)
+            class StaleEpoch(Exception): pass
+            replies.append(StaleEpoch("lease lost"))
+            try:
+                wp.complete("s", "u"); raised = False
+            except StaleEpoch:
+                raised = True
+            check("worker: a lost lease stops the stage (not swallowed as a provider error)", raised)
+            replies.extend([OSError("offline"), OSError("offline"), OSError("offline")])
+            try:
+                wp.complete("s", "u"); msg = ""
+            except P.ProviderError as e:
+                msg = str(e)
+            check("worker: an unreachable website is a provider error after retries", "HTTP 503" in msg and "could not be reached" in msg, msg)
+            try:
+                P.make_provider("worker"); ok = False
+            except P.ProviderError:
+                ok = True
+            check("worker: needs a job to talk through", ok)
+        finally:
+            os.environ.update(saved)
 
         # --- translate_batch
         class Stub(P.Provider):

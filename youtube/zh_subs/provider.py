@@ -2,9 +2,13 @@
 """LLM provider for the subtitle service: translation batches and the ASR resolver.
 
 The CLI skill has the session's own model do this work. A service has no
-session, so the runner calls a model through here. Two backends, same
+session, so the runner calls a model through here. Three backends, same
 interface, chosen by name:
 
+    worker  The runner's default. The request goes to the website's Worker
+            (JobClient.llm), which holds the Azure OpenAI key, enforces the
+            per-job token budget and forwards it. The computer running this
+            holds no key at all.
     azure   Azure OpenAI chat completions. AZURE_OPENAI_ENDPOINT,
             AZURE_OPENAI_DEPLOYMENT, AZURE_OPENAI_KEY (optional
             AZURE_OPENAI_API_VERSION).
@@ -129,11 +133,56 @@ class ClaudeProvider(Provider):
         self._count(u.get("input_tokens", 0), u.get("output_tokens", 0))
         return "".join(b.get("text", "") for b in obj.get("content", []) if b.get("type") == "text")
 
+class WorkerProvider(Provider):
+    """Chat through the website's Worker. `post(body) -> reply` is the runner's JobClient.llm:
+    it sends {messages, max_completion_tokens} (the Worker fixes the model, adds the key, and
+    charges the job's budget from the reply's usage), and raises an object with .status and
+    .body for an HTTP error. A lost lease (StaleEpoch) is not caught here: the stage must stop."""
+    name = "worker"
+    server_metered = True   # the Worker charges the budget itself; the runner must not charge twice
+
+    def __init__(self, post=None, **kw):
+        super().__init__(**kw)
+        if post is None:
+            raise ProviderError("the worker provider needs a job to talk through")
+        self.post = post
+        self.on_budget = None   # called with the Worker's {used, budget, remaining} after each reply
+        self.http = self._via_worker
+
+    def _via_worker(self, url, headers, body):
+        try:
+            reply = self.post(json.loads(body))
+        except Exception as e:
+            status = getattr(e, "status", None)
+            if not isinstance(status, int):
+                if type(e).__name__ == "StaleEpoch":
+                    raise
+                return 503, b"the website could not be reached"
+            text = getattr(e, "body", "") or ""
+            try:   # the Worker's own words ({"error": ...}) rather than the raw JSON
+                text = json.loads(text).get("error", text)
+            except (ValueError, AttributeError):
+                pass
+            return status, str(text).encode("utf-8")
+        return 200, json.dumps(reply).encode("utf-8")
+
+    def _request(self, system, user, max_tokens):
+        return ("worker", {}, {"messages": [{"role": "system", "content": system},
+                                            {"role": "user", "content": user}],
+                               "max_completion_tokens": min(int(max_tokens), 16000)})
+
+    def _parse(self, obj):
+        u = obj.get("usage") or {}
+        self._count(u.get("prompt_tokens", 0), u.get("completion_tokens", 0))
+        if self.on_budget and isinstance(obj.get("budget"), dict):
+            self.on_budget(obj["budget"])
+        return obj["choices"][0]["message"]["content"] or ""
+
 def make_provider(name, **kw):
     try:
-        return {"azure": AzureProvider, "claude": ClaudeProvider}[name](**kw)
+        return {"worker": WorkerProvider, "azure": AzureProvider, "claude": ClaudeProvider}[name](**kw)
     except KeyError:
-        raise ProviderError(f"unknown provider {name!r}; use azure or claude") from None
+        raise ProviderError(f"unknown provider {name!r}; use worker, azure or claude") from None
 
 # ---------------------------------------------------------------- translation
 
