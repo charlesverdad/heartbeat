@@ -1,11 +1,12 @@
 """Folders on the church computer: where recordings are picked up and where finished videos are saved.
 
 Standard library only. Everything here treats a name from outside (the website, a file listing) as
-untrusted: files are only ever taken from directly inside the one configured folder, a symlink that
-leads out of it is refused, and a recording is chosen by an opaque id (a hash of its file name),
-never by a path.
+untrusted: files are only ever taken from directly inside the one configured folder, every symlink
+in it is refused, and a recording is chosen by an opaque id (a hash of its file name), never by a
+path. Opens go through a pinned directory fd with O_NOFOLLOW, and what was opened is checked
+(fstat) against what was validated, so a file swapped for a link in between is not followed.
 """
-import hashlib, os, pathlib, re, shutil, subprocess, time
+import hashlib, os, pathlib, re, secrets, shutil, stat, subprocess, time
 
 VIDEO_EXT = (".mp4", ".mov", ".mkv", ".m4v")
 LOCAL_ID = re.compile(r"local-[0-9a-f]{32}")
@@ -52,9 +53,23 @@ def probe_duration(path, timeout=10):
         return None
 
 
+def _pin(folder):
+    """An fd for the folder itself (O_NOFOLLOW: not through a symlink as its last part), or None
+    where this platform cannot open files relative to one (callers then use plain paths with the
+    same flags)."""
+    if os.open not in os.supports_dir_fd:
+        return None
+    return os.open(str(folder), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW)
+
+
+def _at(dfd, folder, name):
+    """(path-or-name, dir_fd kwargs) for `name` inside the pinned folder."""
+    return (name, {"dir_fd": dfd}) if dfd is not None else (os.path.join(str(folder), name), {})
+
+
 def _entries(folder):
-    """(name, resolved path, stat) of the video files directly in `folder`. Dot files, other
-    types, sub-folders and symlinks that resolve outside the folder are left out."""
+    """(name, path, lstat) of the video files directly in `folder`. Dot files, other types,
+    sub-folders and symlinks (of any kind) are left out."""
     folder = pathlib.Path(folder)
     try:
         root = folder.resolve(strict=True)
@@ -69,13 +84,12 @@ def _entries(folder):
         if name.startswith(".") or not name.lower().endswith(VIDEO_EXT):
             continue
         try:
-            real = (root / name).resolve(strict=True)
-            st = real.stat()
+            st = os.lstat(root / name)
         except OSError:
             continue
-        if real.parent != root or not real.is_file():
-            continue   # a symlink out of the folder, or a directory called x.mp4
-        out.append((name, real, st))
+        if not stat.S_ISREG(st.st_mode):
+            continue   # a symlink, or a directory called x.mp4
+        out.append((name, root / name, st))
     return out
 
 
@@ -103,33 +117,66 @@ def list_recordings(folder, probe=probe_duration, now=None, settle=SETTLE_S, lim
     return items[:limit]
 
 
-def find_recording(folder, rid):
-    """The real path of the recording with this id, or raise. The id is checked first, so
+def _find_entry(folder, rid):
+    """(name, path, lstat) of the recording with this id, or raise. The id is checked first, so
     nothing but a hash ever reaches the file system."""
     if not isinstance(rid, str) or not LOCAL_ID.fullmatch(rid):
         raise RuntimeError("bad recording id")
-    for name, real, _st in _entries(folder):
+    for name, real, st in _entries(folder):
         if local_id(name) == rid:
-            return real
+            return name, real, st
     raise RuntimeError("that recording is no longer in the recordings folder")
+
+
+def find_recording(folder, rid):
+    """The path of the recording with this id, or raise."""
+    return _find_entry(folder, rid)[1]
 
 
 def import_recording(folder, rid, dest):
     """Put the recording at `dest` (a path in the job folder): a hard link when both are on one
-    disk (no copy, no extra space), else a copy. Returns dest."""
-    real = find_recording(folder, rid)
+    disk (no copy, no extra space), else a copy. Returns dest.
+
+    The file is opened with O_NOFOLLOW relative to a pinned folder fd and must be the very file that
+    was validated (regular, same device and inode). A hard link made is checked the same way, and a
+    copy reads from the open fd, never from the path again."""
+    name, _real, vst = _find_entry(folder, rid)
     dest = pathlib.Path(dest)
-    dest.unlink(missing_ok=True)
+    root = pathlib.Path(folder).resolve(strict=True)
+    dfd = _pin(root)
     try:
-        os.link(real, dest, follow_symlinks=False)
-    except OSError:
-        tmp = dest.with_name(dest.name + ".copying")
+        target, kw = _at(dfd, root, name)
         try:
-            with open(real, "rb") as src, open(tmp, "wb") as out:
-                shutil.copyfileobj(src, out, 8 << 20)
-            tmp.replace(dest)
+            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW, **kw)
+        except OSError as e:
+            raise RuntimeError("that recording is not a plain file in the recordings folder") from e
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (vst.st_dev, vst.st_ino):
+                raise RuntimeError("that recording changed while it was being picked up: not used")
+            dest.unlink(missing_ok=True)
+            try:
+                os.link(target, dest, follow_symlinks=False, **({"src_dir_fd": dfd} if dfd is not None else {}))
+            except OSError:
+                pass
+            else:
+                lst = os.lstat(dest)
+                if stat.S_ISREG(lst.st_mode) and (lst.st_dev, lst.st_ino) == (st.st_dev, st.st_ino):
+                    return dest
+                dest.unlink(missing_ok=True)   # the name was swapped between the check and the link
+                raise RuntimeError("that recording changed while it was being picked up: not used")
+            tmp = dest.with_name(dest.name + ".copying")
+            try:
+                with open(fd, "rb", closefd=False) as src, open(tmp, "wb") as out:
+                    shutil.copyfileobj(src, out, 8 << 20)
+                tmp.replace(dest)
+            finally:
+                tmp.unlink(missing_ok=True)
         finally:
-            tmp.unlink(missing_ok=True)
+            os.close(fd)
+    finally:
+        if dfd is not None:
+            os.close(dfd)
     return dest
 
 
@@ -139,13 +186,37 @@ def suffixed(name, n):
     return f"{stem}-{n}{dot}{ext}" if dot else f"{name}-{n}"
 
 
+def _md5_fd(fd):
+    h = hashlib.md5()
+    while True:
+        b = os.read(fd, 8 << 20)
+        if not b:
+            return h.hexdigest()
+        h.update(b)
+
+
+def _has_md5(path, kw, md5):
+    """Does the file at `path` (opened without following links) have this MD5?"""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW, **kw)
+    except OSError:
+        return False
+    try:
+        return _md5_fd(fd) == md5
+    finally:
+        os.close(fd)
+
+
 def deliver(src, folder, name, md5, record=lambda name: None, margin=256 << 20):
     """Save `src` into `folder` as `name`, atomically, and return the final Path.
 
-    It is written under a temporary dot name in the same folder, checked against `md5`, and then
-    linked into place, which fails (instead of overwriting) if the name is taken: a name collision
-    gets a suffix (-2, -3, ...). A file already there with the same MD5 is the same delivery
-    repeated and is used as it is. `record(name)` is told each name before it is written."""
+    The folder is pinned (an fd, not a symlink) and everything below is relative to it. The copy is
+    written under an unpredictable dot name created with O_CREAT|O_EXCL|O_NOFOLLOW (a pre-planted
+    link cannot be written through), read back and checked against `md5`, and then hard-linked into
+    place without following links: that fails (instead of overwriting) if the name is taken, and a
+    name collision gets a suffix (-2, -3, ...). A regular file already there with the same MD5 is
+    the same delivery repeated and is used as it is. `record(name)` is told each name before it is
+    written."""
     if not re.fullmatch(r"[A-Za-z0-9._ -]{1,200}", name) or name.startswith("."):
         raise RuntimeError("bad output file name")
     folder = pathlib.Path(folder)
@@ -155,34 +226,54 @@ def deliver(src, folder, name, md5, record=lambda name: None, margin=256 << 20):
     size = os.path.getsize(src)
     if shutil.disk_usage(folder).free < size + margin:
         raise RuntimeError(f"not enough free space in {folder} for this video ({size / 1e9:.1f} GB)")
-    for n in range(1, 60):
-        cand = name if n == 1 else suffixed(name, n)
-        final = folder / cand
-        if final.is_symlink():
-            continue
-        if final.exists():
-            if final.is_file() and file_md5(final) == md5:
-                return final
-            continue
-        record(cand)
-        tmp = folder / f".{cand}.{md5[:8]}.partial"
-        try:
-            with open(src, "rb") as a, open(tmp, "wb") as b:
-                shutil.copyfileobj(a, b, 8 << 20)
-                b.flush()
-                os.fsync(b.fileno())
-            if file_md5(tmp) != md5:
-                raise RuntimeError("the saved copy's checksum doesn't match: retry delivery")
+    root = folder.resolve(strict=True)
+    dfd = _pin(root)
+    both = {"src_dir_fd": dfd, "dst_dir_fd": dfd} if dfd is not None else {}
+    try:
+        for n in range(1, 60):
+            cand = name if n == 1 else suffixed(name, n)
+            final = folder / cand
+            fpath, kw = _at(dfd, root, cand)
             try:
-                os.link(tmp, final)             # fails if the name was taken meanwhile
-            except FileExistsError:
-                continue
-            except OSError:                      # a volume without hard links: rename, after a last look
-                if final.exists():
+                fst = os.stat(fpath, follow_symlinks=False, **kw)
+            except FileNotFoundError:
+                fst = None
+            if fst is not None:
+                if stat.S_ISREG(fst.st_mode) and _has_md5(fpath, kw, md5):
+                    return final
+                continue   # a symlink, a directory, or someone else's file
+            record(cand)
+            tmp = f".{cand}.{secrets.token_hex(8)}.partial"
+            tpath, tkw = _at(dfd, root, tmp)
+            fd = os.open(tpath, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, **tkw)
+            try:
+                try:
+                    with open(src, "rb") as a, open(fd, "wb", closefd=False) as b:
+                        shutil.copyfileobj(a, b, 8 << 20)
+                        b.flush()
+                        os.fsync(fd)
+                finally:
+                    os.close(fd)
+                if not _has_md5(tpath, tkw, md5):
+                    raise RuntimeError("the saved copy's checksum doesn't match: retry delivery")
+                try:
+                    os.link(tpath, fpath, follow_symlinks=False, **both)
+                except FileExistsError:
                     continue
-                tmp.replace(final)
-            return final
-        finally:
-            tmp.unlink(missing_ok=True)
-    raise RuntimeError("could not find a free file name in the output folder")
-
+                except OSError:                  # a volume without hard links: rename, after a last look
+                    try:
+                        os.stat(fpath, follow_symlinks=False, **kw)
+                        continue
+                    except FileNotFoundError:
+                        pass
+                    os.rename(tpath, fpath, **both)
+                return final
+            finally:
+                try:
+                    os.unlink(tpath, **tkw)
+                except FileNotFoundError:
+                    pass
+        raise RuntimeError("could not find a free file name in the output folder")
+    finally:
+        if dfd is not None:
+            os.close(dfd)

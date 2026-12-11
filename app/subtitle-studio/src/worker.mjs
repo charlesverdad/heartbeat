@@ -537,7 +537,7 @@ async function runnerApi(request, env, path, now) {
 		if (!r.meta.changes) throw S.staleEpoch();
 		return json({ ok: true, rev });
 	}
-	if (rest === 'llm' && method === 'POST') return LLM.chat(request, env, runner, id);
+	if (rest === 'llm' && method === 'POST') return LLM.chat(request, env, runner, id, now);
 	if (rest === 'video' && method === 'POST') return D.startVideo(request, env, runner, id, now);
 	if (rest === 'video/complete' && method === 'POST') return D.completeVideo(request, env, runner, id, now);
 	const vp = /^video\/parts\/(\d{1,5})$/.exec(rest);

@@ -943,13 +943,13 @@ class LocalDelivery(unittest.TestCase):
             src, out = pathlib.Path(d) / "a.mp4", pathlib.Path(d) / "out"
             src.write_bytes(b"0123456789")
             seen = []
-            real = localfiles.file_md5
+            real = localfiles._md5_fd
 
-            def spy(path):
+            def spy(fd):
                 seen.append(sorted(p.name for p in out.iterdir()))
-                return real(path)
-            with mock.patch.object(localfiles, "file_md5", spy):
-                final = localfiles.deliver(src, out, "Final.mp4", real(src))
+                return real(fd)
+            with mock.patch.object(localfiles, "_md5_fd", spy):
+                final = localfiles.deliver(src, out, "Final.mp4", localfiles.file_md5(src))
             self.assertEqual(final.name, "Final.mp4")
             # while the copy was being checked only a dot-named partial existed
             self.assertTrue(all(n.startswith(".") for n in seen[0]) and seen[0], seen)
@@ -1071,13 +1071,13 @@ class LocalRecordings(unittest.TestCase):
             sub.mkdir()
             (sub / "inner.mp4").write_bytes(b"x")
             os.utime(sub / "inner.mp4", (1, 1))
-            (f / "inside-link.mp4").symlink_to(f / "Sunday.mp4")   # inside the folder: fine
+            (f / "inside-link.mp4").symlink_to(f / "Sunday.mp4")   # any symlink is refused, even inside the folder
             names = {i["name"] for i in localfiles.list_recordings(f, probe=lambda p: None)}
             self.assertNotIn("link.mp4", names)
             self.assertNotIn("dirlink.mp4", names)
             self.assertNotIn("inner.mp4", names)
             self.assertNotIn("folder.mp4", names)
-            self.assertIn("inside-link.mp4", names)
+            self.assertNotIn("inside-link.mp4", names)
             rid = localfiles.local_id("link.mp4")
             with self.assertRaises(RuntimeError):
                 localfiles.find_recording(f, rid)
@@ -1224,6 +1224,150 @@ class WorkerProviderWiring(unittest.TestCase):
 
     def test_version_moved_for_local_delivery_and_the_worker_provider(self):
         self.assertGreaterEqual(daemon.version_tuple(daemon.VERSION), (0, 4, 0))
+
+
+class SymlinkAndRaceSafety(unittest.TestCase):
+    """Security review (gpt-6-astra, GLM-5.2): a pre-planted or swapped symlink is never followed."""
+
+    def test_delivery_temp_name_is_unpredictable_and_a_planted_link_is_not_written_through(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, out, victim = pathlib.Path(d) / "a.mp4", pathlib.Path(d) / "out", pathlib.Path(d) / "victim"
+            out.mkdir()
+            src.write_bytes(b"data")
+            victim.write_bytes(b"keep me")
+            md5 = localfiles.file_md5(src)
+            # The old, predictable temp name, pre-planted as a link to a victim file.
+            (out / f".Final.mp4.{md5[:8]}.partial").symlink_to(victim)
+            final = localfiles.deliver(src, out, "Final.mp4", md5)
+            self.assertEqual(final.read_bytes(), b"data")
+            self.assertEqual(victim.read_bytes(), b"keep me")
+            # A link planted at whatever name the random suffix produces is refused by O_EXCL|O_NOFOLLOW.
+            def fixed(n):
+                return "fixed0123456789a"
+            (out / ".Two.mp4.fixed0123456789a.partial").symlink_to(victim)
+            with mock.patch.object(localfiles.secrets, "token_hex", fixed):
+                with self.assertRaises(OSError):
+                    localfiles.deliver(src, out, "Two.mp4", md5)
+            self.assertEqual(victim.read_bytes(), b"keep me")
+
+    def test_temp_names_differ_between_deliveries(self):
+        seen = set()
+        real = os.open
+        def spy(path, flags, *a, **k):
+            if isinstance(path, str) and path.endswith(".partial") and flags & os.O_CREAT:
+                seen.add(path)
+                self.assertTrue(flags & os.O_EXCL and flags & os.O_NOFOLLOW)
+            return real(path, flags, *a, **k)
+        with tempfile.TemporaryDirectory() as d:
+            src, out = pathlib.Path(d) / "a.mp4", pathlib.Path(d) / "out"
+            src.write_bytes(b"data")
+            md5 = localfiles.file_md5(src)
+            with mock.patch.object(os, "open", spy):
+                for i in range(3):
+                    localfiles.deliver(src, out, f"F{i}.mp4", md5)
+        self.assertEqual(len(seen), 3)
+
+    def test_delivery_folder_that_is_a_symlink_swapped_in_after_pinning_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, out, evil = pathlib.Path(d) / "a.mp4", pathlib.Path(d) / "out", pathlib.Path(d) / "evil"
+            out.mkdir()
+            evil.mkdir()
+            src.write_bytes(b"data")
+            md5 = localfiles.file_md5(src)
+            real_pin = localfiles._pin
+            def pin_then_swap(folder):
+                fd = real_pin(folder)
+                # After the folder is pinned, replace it with a link to another folder.
+                out.rename(pathlib.Path(d) / "moved")
+                out.symlink_to(evil)
+                return fd
+            with mock.patch.object(localfiles, "_pin", pin_then_swap):
+                localfiles.deliver(src, out, "Final.mp4", md5)
+            self.assertEqual(list(evil.iterdir()), [], "nothing was written through the swapped link")
+            self.assertEqual((pathlib.Path(d) / "moved" / "Final.mp4").read_bytes(), b"data")
+
+    def test_delivery_refuses_a_folder_that_is_itself_a_symlink_at_pin_time(self):
+        with tempfile.TemporaryDirectory() as d:
+            real_dir = pathlib.Path(d) / "real"
+            real_dir.mkdir()
+            link = pathlib.Path(d) / "link"
+            link.symlink_to(real_dir)
+            with self.assertRaises(OSError):
+                os.close(localfiles._pin(link))   # O_NOFOLLOW: the pin itself fails on a link
+
+    def recordings(self, d):
+        f = pathlib.Path(d) / "Rec"
+        f.mkdir()
+        (f / "Sunday.mp4").write_bytes(b"real recording")
+        os.utime(f / "Sunday.mp4", (1, 1))
+        return f
+
+    def test_import_swapped_for_a_symlink_after_validation_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = self.recordings(d)
+            secret = pathlib.Path(d) / "secret.txt"
+            secret.write_bytes(b"TOP SECRET")
+            rid = localfiles.local_id("Sunday.mp4")
+            real_find = localfiles._find_entry
+            def find_then_swap(folder, r):
+                got = real_find(folder, r)
+                (f / "Sunday.mp4").unlink()
+                (f / "Sunday.mp4").symlink_to(secret)   # the swap, between validate and open
+                return got
+            dest = pathlib.Path(d) / "job.mp4"
+            with mock.patch.object(localfiles, "_find_entry", find_then_swap):
+                with self.assertRaises(RuntimeError):
+                    localfiles.import_recording(f, rid, dest)
+            self.assertFalse(dest.exists() or dest.is_symlink())
+
+    def test_import_swapped_for_another_regular_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = self.recordings(d)
+            rid = localfiles.local_id("Sunday.mp4")
+            real_find = localfiles._find_entry
+            def find_then_swap(folder, r):
+                got = real_find(folder, r)
+                (f / "other").write_bytes(b"a different file")
+                os.replace(f / "other", f / "Sunday.mp4")   # same name, different inode
+                return got
+            dest = pathlib.Path(d) / "job.mp4"
+            with mock.patch.object(localfiles, "_find_entry", find_then_swap):
+                with self.assertRaises(RuntimeError) as cm:
+                    localfiles.import_recording(f, rid, dest)
+            self.assertIn("changed", str(cm.exception))
+            self.assertFalse(dest.exists())
+
+    def test_import_copy_reads_from_the_open_file_not_the_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = self.recordings(d)
+            secret = pathlib.Path(d) / "secret.txt"
+            secret.write_bytes(b"TOP SECRET")
+            rid = localfiles.local_id("Sunday.mp4")
+            real_copy = shutil.copyfileobj
+            def swap_then_copy(src, dst, n=0):
+                (f / "Sunday.mp4").unlink()
+                (f / "Sunday.mp4").symlink_to(secret)   # swapped mid-copy
+                return real_copy(src, dst, n)
+            dest = pathlib.Path(d) / "job.mp4"
+            with mock.patch.object(os, "link", side_effect=OSError("cross-device")), mock.patch.object(shutil, "copyfileobj", swap_then_copy):
+                localfiles.import_recording(f, rid, dest)
+            self.assertEqual(dest.read_bytes(), b"real recording")
+
+    def test_import_refuses_a_symlinked_recording_outright(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = self.recordings(d)
+            secret = pathlib.Path(d) / "secret.mp4"
+            secret.write_bytes(b"TOP SECRET")
+            (f / "Link.mp4").symlink_to(secret)
+            with self.assertRaises(RuntimeError):
+                localfiles.import_recording(f, localfiles.local_id("Link.mp4"), pathlib.Path(d) / "job.mp4")
+
+    def test_import_still_hard_links_a_plain_recording(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = self.recordings(d)
+            dest = pathlib.Path(d) / "job.mp4"
+            localfiles.import_recording(f, localfiles.local_id("Sunday.mp4"), dest)
+            self.assertEqual(os.stat(dest).st_ino, os.stat(f / "Sunday.mp4").st_ino)
 
 
 if __name__ == "__main__":

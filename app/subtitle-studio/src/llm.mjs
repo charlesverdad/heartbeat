@@ -75,36 +75,60 @@ function upstreamUrl(env) {
 	return { url: `${base.origin}/openai/deployments/${dep}/chat/completions?api-version=${ver}`, key };
 }
 
-/** POST /api/runner/jobs/:id/llm  {epoch, messages, max_completion_tokens?, response_format?} */
-export async function chat(request, env, runner, id) {
+/** A conservative token count for a prompt: UTF-8 bytes / 2 (English is ~4 bytes a token, CJK ~1.5) plus a little per message. */
+export const estimatePromptTokens = (inputBytes, messages) => Math.ceil(inputBytes / 2) + 8 * messages;
+
+/** Upstream text for the server log only: no key, one short line. */
+function redact(text, key) {
+	let t = String(text).slice(0, 300).replace(/[\r\n]+/g, ' ');
+	if (key) t = t.split(key).join('[key]');
+	return t.replace(/[A-Za-z0-9_-]{24,}/g, '[x]');
+}
+
+/**
+ * POST /api/runner/jobs/:id/llm  {epoch, messages, max_completion_tokens?, response_format?}
+ *
+ * Spend is reserved before the call and settled after it (DESIGN.md "Security review"): the worst case
+ * (estimated prompt + max_completion_tokens) is taken from the budget in one guarded INSERT, at most two
+ * calls run per job, and whatever the upstream did is charged to the job id alone (not the epoch), so a
+ * runner that lost its lease mid-call still pays for it (and gets 409 back).
+ */
+export async function chat(request, env, runner, id, now = Date.now()) {
 	const b = await readJson(request, 400_000);
 	const job = await S.fenced(env.DB, id, runner.name, b.epoch);
 	if (!STAGES.includes(job.state)) throw new HttpError(409, `job is in ${job.state}: no AI calls now`, 'wrong_stage');
 	const { out, inputBytes } = validateChat(b);
 	const budget = L.limit(env, 'JOB_TOKEN_BUDGET');
-	// A soft cap: calls already in flight (two batches at a time) can carry the total a little past
-	// the budget, never more than the calls running at once. The next call is refused here.
-	if (job.tokens_used >= budget) {
-		throw new HttpError(402, `This video has used up its AI budget (${job.tokens_used.toLocaleString('en-US')} of ${budget.toLocaleString('en-US')} tokens), so no more translating or checking is done for it. An admin can raise JOB_TOKEN_BUDGET if more is wanted.`, 'budget_exceeded');
-	}
 	const { url, key } = upstreamUrl(env);
-	let res;
+	const worst = estimatePromptTokens(inputBytes, out.messages.length) + out.max_completion_tokens;
+	const r = await S.reserveLlm(env.DB, job, worst, budget, now);
+	if (r.refused === 'stale') throw S.staleEpoch();
+	if (r.refused === 'busy') throw new HttpError(429, 'two AI calls are already running for this video: wait for one to finish', 'llm_busy');
+	if (r.refused === 'budget') {
+		throw new HttpError(402, `This video has used up its AI budget (${r.used.toLocaleString('en-US')} of ${budget.toLocaleString('en-US')} tokens, counting calls still running), so no more translating or checking is done for it. An admin can raise JOB_TOKEN_BUDGET if more is wanted.`, 'budget_exceeded');
+	}
+	const settle = (tokens) => S.settleLlm(env.DB, job.id, r.id, tokens);
+	let res, text;
 	try {
 		res = await (env.LLM_FETCH || fetch)(url, { method: 'POST', headers: { 'content-type': 'application/json', 'api-key': key }, body: JSON.stringify(out), signal: AbortSignal.timeout(UPSTREAM_MS) });
+		text = await res.text();
 	} catch (e) {
+		// Timeout or a dropped body: Azure may still have run (and billed) it. Charge the full reservation.
 		console.error('llm upstream', e?.name || 'error'); // never the request, never the key
+		await settle(worst);
 		throw new HttpError(503, 'the AI service did not answer in time: try again', 'llm_upstream');
 	}
-	const text = await res.text();
 	if (!res.ok) {
-		console.error('llm upstream status', res.status);
+		console.error('llm upstream status', res.status, redact(text, key));
+		await settle(0); // an error status is not billed
 		const s = res.status === 429 ? 429 : res.status >= 500 ? 502 : 400;
-		throw new HttpError(s, `the AI service refused the request (HTTP ${res.status}): ${text.slice(0, 200).replace(/[\r\n]+/g, ' ')}`, 'llm_upstream');
+		throw new HttpError(s, `AI service error ${res.status}`, 'llm_upstream');
 	}
 	let obj;
 	try {
 		obj = JSON.parse(text);
 	} catch {
+		await settle(worst);
 		throw new HttpError(502, 'the AI service sent something unreadable', 'llm_upstream');
 	}
 	const choice = obj?.choices?.[0];
@@ -114,7 +138,9 @@ export async function chat(request, env, runner, id) {
 	// A reply with no usage still costs: charge an estimate rather than let it through free.
 	const prompt = Number.isFinite(pt) && pt >= 0 ? Math.floor(pt) : Math.ceil(inputBytes / 3);
 	const completion = Number.isFinite(ct) && ct >= 0 ? Math.floor(ct) : Math.ceil(content.length / 2);
-	const used = await S.addUsage(env.DB, job, prompt + completion);
+	const used = await settle(prompt + completion);
+	// Charged. If the lease was lost meanwhile the runner no longer owns this answer.
+	await S.fenced(env.DB, id, runner.name, b.epoch);
 	return json({
 		choices: [{ message: { role: 'assistant', content }, finish_reason: choice?.finish_reason ?? null }],
 		usage: { prompt_tokens: prompt, completion_tokens: completion },

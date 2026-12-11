@@ -933,3 +933,4 @@ Decided by Opus 5.5, for Charles's request to "only correct a few" lines:
   `python3 - <<'EOF'` heredoc that edits a file containing `EOF` (the shell runs the rest). Local E2E needs a fake
   `mlx_whisper` on PYTHONPATH (canned words) and a fake chat server on 127.0.0.1 (the Worker allows an http loopback
   endpoint only); the recording must be older than 60 s (the runner skips files still being written).
+- Security review 2 (2026-12-11): reserve the worst-case LLM spend in one guarded INSERT before the paid call (`llm_reservations`), settle after, charge by job id not epoch. The fake D1 now serialises `batch()` (one connection, concurrent batches collided). Open files with a pinned dir fd + O_NOFOLLOW/O_EXCL and fstat-compare dev/ino with what was validated; any symlink in the recordings folder is refused. `python3 -` heredocs in a compound `cd && ...` line are refused by the worktree guard: write the script to the scratchpad and run it alone.

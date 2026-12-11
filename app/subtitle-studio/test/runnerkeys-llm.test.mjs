@@ -184,22 +184,21 @@ test('llm: fenced by job, runner and epoch, and only in resolving or translating
 	assert.equal((await call('POST', `/api/runner/jobs/${id}/llm`, chatBody())).status, 401, 'no token');
 });
 
-test('llm: the budget is enforced from the response usage, and a spent budget refuses before any upstream call', async () => {
+test('llm: the budget is reserved up front and settled from the response usage', async () => {
 	const up = fakeUpstream({ body: { choices: [{ message: { content: 'x' } }], usage: { prompt_tokens: 600, completion_tokens: 500 } } });
-	const { env, call } = await setup({ JOB_TOKEN_BUDGET: '2000' });
+	// Each call reserves est(prompt) + max_completion_tokens = 7 + 1500 here, so 2200 admits two calls.
+	const { env, call } = await setup({ JOB_TOKEN_BUDGET: '3300' });
 	Object.assign(env, llmEnv(up));
 	const id = await translating(call, env);
-	const go = () => call('POST', `/api/runner/jobs/${id}/llm`, chatBody(), { runner: true });
+	const go = () => call('POST', `/api/runner/jobs/${id}/llm`, chatBody({ max_completion_tokens: 1500 }), { runner: true });
 	assert.equal((await go()).body.budget.used, 1100);
-	const second = await go();
-	assert.equal(second.status, 200);
-	assert.equal(second.body.budget.used, 2200, 'a call that crosses the line is allowed to finish (soft cap)');
-	assert.equal(second.body.budget.remaining, 0);
-	const third = await go();
+	assert.equal((await go()).body.budget.used, 2200);
+	const third = await go(); // 2200 + 1507 > 3300
 	assert.equal(third.status, 402);
 	assert.equal(third.body.code, 'budget_exceeded');
 	assert.equal(up.calls.length, 2);
 	assert.equal((await env.DB.prepare('SELECT tokens_used FROM jobs WHERE id = ?').bind(id).first()).tokens_used, 2200);
+	assert.equal((await env.DB.prepare('SELECT COUNT(*) n FROM llm_reservations').first()).n, 0, 'every reservation settled');
 });
 
 test('llm: a reply without usage is charged an estimate, not given free', async () => {
@@ -242,25 +241,167 @@ test('llm: only whitelisted fields, capped sizes, no tools, model never set by t
 	for (const c of up.calls) assert.deepEqual(Object.keys(c.body).filter((k) => !['messages', 'max_completion_tokens', 'response_format'].includes(k)), []);
 });
 
-test('llm: upstream failures map to retryable or final errors and charge nothing', async () => {
+test('llm: upstream error statuses map to short messages and charge nothing; the upstream text stays server-side', async () => {
 	const { env, call } = await setup();
 	const id = await translating(call, env);
 	const post = () => call('POST', `/api/runner/jobs/${id}/llm`, chatBody(), { runner: true });
-	Object.assign(env, llmEnv(fakeUpstream({ status: 429, body: { error: 'slow down' } })));
-	assert.equal((await post()).status, 429);
-	env.LLM_FETCH = fakeUpstream({ status: 500, body: { error: 'boom' } });
-	assert.equal((await post()).status, 502);
-	env.LLM_FETCH = fakeUpstream({ status: 400, body: { error: { code: 'content_filter' } } });
-	const f = await post();
-	assert.equal(f.status, 400);
-	assert.ok(!JSON.stringify(f.body).includes('sekret'));
+	const logged = [];
+	const realErr = console.error;
+	console.error = (...a) => logged.push(a.join(' '));
+	try {
+		Object.assign(env, llmEnv(fakeUpstream({ status: 429, body: { error: 'slow down' } })));
+		const r429 = await post();
+		assert.equal(r429.status, 429);
+		assert.equal(r429.body.error, 'AI service error 429');
+		env.LLM_FETCH = fakeUpstream({ status: 500, body: { error: 'boom' } });
+		assert.equal((await post()).status, 502);
+		env.LLM_FETCH = fakeUpstream({ status: 400, body: { error: { code: 'content_filter', message: 'deployment gpt-secret-name at sekret-key-123 abcdefghijklmnopqrstuvwxyz0123' } } });
+		const f = await post();
+		assert.equal(f.status, 400);
+		assert.equal(f.body.error, 'AI service error 400');
+		const wire = JSON.stringify(f.body);
+		assert.ok(!wire.includes('sekret') && !wire.includes('content_filter') && !wire.includes('gpt-secret-name'));
+	} finally {
+		console.error = realErr;
+	}
+	const log = logged.join('\n');
+	assert.match(log, /content_filter/, 'a snippet is logged');
+	assert.ok(!log.includes('sekret-key-123') && !log.includes('abcdefghijklmnopqrstuvwxyz0123'), 'but redacted');
+	assert.equal((await env.DB.prepare('SELECT tokens_used FROM jobs WHERE id = ?').bind(id).first()).tokens_used, 0);
+});
+
+test('llm: a timeout, a dropped body or unreadable JSON charges the full reservation', async () => {
+	const { env, call } = await setup();
+	const id = await translating(call, env);
+	const post = () => call('POST', `/api/runner/jobs/${id}/llm`, chatBody({ max_completion_tokens: 1000 }), { runner: true });
+	const worst = Math.ceil(('brief'.length + 'hello'.length) / 2) + 16 + 1000; // bytes/2 + 8 per message + max
+	const used = async () => (await env.DB.prepare('SELECT tokens_used FROM jobs WHERE id = ?').bind(id).first()).tokens_used;
+	Object.assign(env, llmEnv(null));
 	env.LLM_FETCH = async () => {
 		throw new Error('network down with sekret-key-123');
 	};
 	const n = await post();
 	assert.equal(n.status, 503);
 	assert.ok(!JSON.stringify(n.body).includes('sekret'));
-	assert.equal((await env.DB.prepare('SELECT tokens_used FROM jobs WHERE id = ?').bind(id).first()).tokens_used, 0);
+	assert.equal(await used(), worst, 'timeout');
+	env.LLM_FETCH = async () => ({ ok: true, status: 200, text: async () => { throw new Error('reset'); } });
+	assert.equal((await post()).status, 503);
+	assert.equal(await used(), 2 * worst, 'body read failure');
+	env.LLM_FETCH = fakeUpstream({ body: 'not json at all' });
+	env.LLM_FETCH = async () => new Response('<html>', { status: 200 });
+	assert.equal((await post()).status, 502);
+	assert.equal(await used(), 3 * worst, 'parse failure');
+	assert.equal((await env.DB.prepare('SELECT COUNT(*) n FROM llm_reservations').first()).n, 0);
+});
+
+test('llm: parallel calls cannot overshoot the budget: reservations are taken before any upstream call', async () => {
+	// Budget fits exactly two reservations of 1007 (and the concurrency cap is 2 as well); a third in flight is refused.
+	let release;
+	const gate = new Promise((r) => (release = r));
+	const up = async (url, init) => {
+		up.calls.push(1);
+		await gate;
+		return new Response(JSON.stringify({ choices: [{ message: { content: 'x' } }], usage: { prompt_tokens: 7, completion_tokens: 1000 } }));
+	};
+	up.calls = [];
+	const { env, call } = await setup({ JOB_TOKEN_BUDGET: '2100' });
+	Object.assign(env, llmEnv(up));
+	const id = await translating(call, env);
+	const go = () => call('POST', `/api/runner/jobs/${id}/llm`, chatBody({ max_completion_tokens: 1000 }), { runner: true });
+	const all = Promise.all(Array.from({ length: 8 }, go));
+	await new Promise((r) => setTimeout(r, 50));
+	const mid = (await env.DB.prepare('SELECT COALESCE(SUM(tokens),0) t, COUNT(*) n FROM llm_reservations').first());
+	assert.ok(mid.n <= 2 && mid.t <= 2100, `reserved ${mid.n} calls / ${mid.t}`);
+	release();
+	const rs = await all;
+	const ok = rs.filter((r) => r.status === 200).length;
+	assert.ok(ok >= 1 && ok <= 2);
+	assert.equal(up.calls.length, ok, 'only admitted calls reached the upstream');
+	for (const r of rs.filter((r) => r.status !== 200)) assert.ok([402, 429].includes(r.status), r.status);
+	const total = (await env.DB.prepare('SELECT tokens_used FROM jobs WHERE id = ?').bind(id).first()).tokens_used;
+	assert.ok(total <= 2100, `charged ${total}`);
+	assert.equal(total, ok * 1007);
+});
+
+test('llm: at most two calls in flight per job, and the cap frees when one finishes', async () => {
+	const releases = [];
+	const up = async () => {
+		await new Promise((r) => releases.push(r));
+		return new Response(JSON.stringify({ choices: [{ message: { content: 'x' } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }));
+	};
+	const { env, call } = await setup();
+	Object.assign(env, llmEnv(up));
+	const id = await translating(call, env);
+	const go = () => call('POST', `/api/runner/jobs/${id}/llm`, chatBody(), { runner: true });
+	const a = go();
+	const b = go();
+	await new Promise((r) => setTimeout(r, 50));
+	const c = await go();
+	assert.equal(c.status, 429);
+	assert.equal(c.body.code, 'llm_busy');
+	releases.shift()();
+	assert.equal((await a).status, 200);
+	const d = go();
+	await new Promise((r) => setTimeout(r, 50));
+	assert.equal(releases.length, 2, 'a slot was free again');
+	releases.forEach((r) => r());
+	assert.equal((await b).status, 200);
+	assert.equal((await d).status, 200);
+});
+
+test('llm: losing the lease mid-call still charges the usage; the stale runner gets 409', async () => {
+	const { env, call } = await setup();
+	const id = await translating(call, env);
+	Object.assign(env, llmEnv(null));
+	env.LLM_FETCH = async () => {
+		await env.DB.prepare('UPDATE jobs SET epoch = 4, runner = NULL WHERE id = ?').bind(id).run(); // lease taken over mid-call
+		return new Response(JSON.stringify({ choices: [{ message: { content: 'x' } }], usage: { prompt_tokens: 40, completion_tokens: 60 } }));
+	};
+	const r = await call('POST', `/api/runner/jobs/${id}/llm`, chatBody(), { runner: true });
+	assert.equal(r.status, 409);
+	assert.equal(r.body.code, 'stale_epoch');
+	assert.equal((await env.DB.prepare('SELECT tokens_used FROM jobs WHERE id = ?').bind(id).first()).tokens_used, 100, 'charged anyway');
+	assert.equal((await env.DB.prepare('SELECT COUNT(*) n FROM llm_reservations').first()).n, 0);
+	// And a stale runner cannot START a call (fenced at the reservation).
+	env.LLM_FETCH = fakeUpstream();
+	assert.equal((await call('POST', `/api/runner/jobs/${id}/llm`, chatBody(), { runner: true })).status, 409);
+	assert.equal(env.LLM_FETCH.calls.length, 0);
+});
+
+test('llm: the lease lost between the read and the reservation is refused before any upstream call', async () => {
+	const { env, call } = await setup();
+	const id = await translating(call, env);
+	const up = fakeUpstream();
+	Object.assign(env, llmEnv(up));
+	const realPrepare = env.DB.prepare.bind(env.DB);
+	let flipped = false;
+	env.DB.prepare = (sql) => {
+		if (!flipped && /INSERT INTO llm_reservations/.test(sql)) {
+			flipped = true;
+			env.DB._db.exec(`UPDATE jobs SET epoch = 9 WHERE id = '${id}'`);
+		}
+		return realPrepare(sql);
+	};
+	assert.equal((await call('POST', `/api/runner/jobs/${id}/llm`, chatBody(), { runner: true })).status, 409);
+	assert.equal(up.calls.length, 0);
+});
+
+test('llm: a reservation left by a crashed Worker expires after 5 minutes, charged at full cost', async () => {
+	const up = fakeUpstream();
+	const { env, call, tick, now } = await setup();
+	Object.assign(env, llmEnv(up));
+	const id = await translating(call, env);
+	// Two leaked reservations: the cap is full.
+	for (let i = 0; i < 2; i++) await env.DB.prepare('INSERT INTO llm_reservations (job, tokens, created_at) VALUES (?, ?, ?)').bind(id, 5000, now()).run();
+	const go = () => call('POST', `/api/runner/jobs/${id}/llm`, chatBody(), { runner: true });
+	assert.equal((await go()).status, 429);
+	tick(4 * 60_000);
+	assert.equal((await go()).status, 429, 'not yet');
+	tick(61_000);
+	const r = await go();
+	assert.equal(r.status, 200);
+	assert.equal(r.body.budget.used, 10_000 + 150, 'the two leaked reservations were charged in full, then this call');
+	assert.equal((await env.DB.prepare('SELECT COUNT(*) n FROM llm_reservations').first()).n, 0);
 });
 
 test('llm: without a key or an https endpoint it says so instead of calling out', async () => {

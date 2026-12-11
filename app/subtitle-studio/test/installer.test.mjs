@@ -3,7 +3,7 @@
 import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync, readdirSync, existsSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -44,7 +44,7 @@ test('every module the bundle imports is in it: a fresh unpack imports cleanly',
 test('install.command is one file with the version, the address and the checksum filled in, and the archive appended', () => {
 	const text = readFileSync(join(out, 'install.command'), 'latin1');
 	assert.match(text, new RegExp(`^VERSION="${version}"$`, 'm'));
-	assert.match(text, /^BASE_URL="https:\/\/runner.example"$/m);
+	assert.match(text, /^BASE_URL='https:\/\/runner.example'$/m);
 	const sha = readFileSync(join(out, 'runner.tar.gz.sha256'), 'utf8').split(/\s+/)[0];
 	assert.match(text, new RegExp(`^ARCHIVE_SHA256="${sha}"$`, 'm'));
 	assert.equal(text.split('\n').filter((l) => l === '__ARCHIVE__').length, 1);
@@ -129,4 +129,84 @@ test('the key is read silently and handed to the keychain on stdin, never in arg
 	assert.ok(!/security (add|set)-generic-password[^\n]*-w/.test(text), 'no add-generic-password with -w in argv');
 	assert.ok(!/echo[^\n]*\$key|printf '%s\\n' "\$key"/.test(text), 'the key is never printed');
 	assert.match(text, /-H @-/, 'curl takes the Authorization header from stdin');
+});
+
+// ------------------------------------------------------------ security review: --base, install and uninstall folders
+
+test('--base is validated: a shell, sed or XML metacharacter never reaches the installer', () => {
+	const build = (base) => spawnSync('bash', [join(ROOT, 'scripts/build-runner-bundle.sh'), '--out', mkdtempSync(join(tmpdir(), 'badbase-')), '--base', base], { encoding: 'utf8' });
+	for (const bad of ['https://x.example"; touch /tmp/pwned; echo "', "https://x.example'$(id)'", 'https://x.example/$(id)', 'https://x.example/a b', 'https://x.example|&', 'https://x.example\\n', 'https://user:pw@x.example', 'https://x.example/../etc', 'http://evil.example', 'ftp://x.example', 'x.example', '']) {
+		const r = build(bad);
+		assert.equal(r.status, 2, `${JSON.stringify(bad)}: ${r.stdout}${r.stderr}`);
+		assert.match(r.stderr, /refusing --base/);
+	}
+	for (const good of ['https://live.example.org', 'https://live.example.org:8443/video', 'http://127.0.0.1:8795', 'http://localhost']) {
+		const dir = mkdtempSync(join(tmpdir(), 'goodbase-'));
+		const r = spawnSync('bash', [join(ROOT, 'scripts/build-runner-bundle.sh'), '--out', dir, '--base', good], { encoding: 'utf8' });
+		assert.equal(r.status, 0, `${good}: ${r.stderr}`);
+		assert.ok(readFileSync(join(dir, 'install.command'), 'latin1').includes(`\nBASE_URL='${good}'\n`));
+		assert.equal(sh(['-n', join(dir, 'install.command')]).status, 0);
+	}
+});
+
+function homeWithSettings(settings) {
+	const home = mkdtempSync(join(tmpdir(), 'home-'));
+	mkdirSync(join(home, '.heartbeat-subtitles'));
+	writeFileSync(join(home, '.heartbeat-subtitles', 'settings'), Object.entries(settings).map(([k, v]) => `${k}=${typeof v === 'function' ? v(home) : v}`).join('\n') + '\n');
+	return home;
+}
+
+test('install: a recordings or output folder inside, equal to, or holding the runner folders is refused', () => {
+	const cases = {
+		'recordings = the install folder': { RECORDINGS: (h) => `${h}/.heartbeat-subtitles` },
+		'output inside the install folder': { OUTPUT: (h) => `${h}/.heartbeat-subtitles/videos` },
+		'output inside the work folder': { OUTPUT: (h) => `${h}/Library/Application Support/heartbeat-subtitles/out` },
+		'recordings that hold the install folder': { RECORDINGS: (h) => h },
+	};
+	for (const [what, set] of Object.entries(cases)) {
+		const home = homeWithSettings(set);
+		const r = dryRun(['--dry-run', '--yes'], home);
+		assert.notEqual(r.status, 0, what + r.stdout);
+		assert.match(r.stderr, /runner's own folder/, what);
+	}
+	// A link into the install folder is caught too (the real path is compared).
+	const home = homeWithSettings({});
+	symlinkSync(join(home, '.heartbeat-subtitles'), join(home, 'Videos'));
+	writeFileSync(join(home, '.heartbeat-subtitles', 'settings'), `RECORDINGS=${home}/Videos\n`);
+	assert.notEqual(dryRun(['--dry-run', '--yes'], home).status, 0, 'symlink');
+	// Ordinary folders still pass.
+	const ok = homeWithSettings({ RECORDINGS: (h) => `${h}/Movies`, OUTPUT: (h) => `${h}/Movies/Subtitled Sermons` });
+	const r = dryRun(['--dry-run', '--yes'], ok);
+	assert.equal(r.status, 0, r.stdout + r.stderr);
+});
+
+test('uninstall: refuses to delete a tree that is, or holds, the recordings or output folder', () => {
+	const yes = 'y\n'.repeat(8);
+	const run = (home) => sh([join(out, 'install.command'), '--dry-run', '--uninstall'], { env: { ...process.env, HOME: home }, input: yes });
+	// Settings from an older install that pointed the output into the install folder.
+	let home = homeWithSettings({ OUTPUT: (h) => `${h}/.heartbeat-subtitles/videos` });
+	let r = run(home);
+	assert.equal(r.status, 0, r.stdout + r.stderr);
+	assert.ok(!r.stdout.includes('would delete ' + join(home, '.heartbeat-subtitles')), r.stdout);
+	assert.match(r.stdout, /Not deleting .*\.heartbeat-subtitles: it is, or holds, your folder/);
+	// The recordings folder is the install folder itself.
+	home = homeWithSettings({ RECORDINGS: (h) => `${h}/.heartbeat-subtitles` });
+	r = run(home);
+	assert.match(r.stdout, /Not deleting/);
+	assert.ok(!r.stdout.includes('would delete ' + join(home, '.heartbeat-subtitles')), r.stdout);
+	// A link spelling: the output reaches the work folder through a symlink.
+	home = homeWithSettings({});
+	mkdirSync(join(home, 'Library/Application Support/heartbeat-subtitles/out'), { recursive: true });
+	symlinkSync(join(home, 'Library/Application Support/heartbeat-subtitles/out'), join(home, 'Movies'));
+	writeFileSync(join(home, '.heartbeat-subtitles', 'settings'), `OUTPUT=${home}/Movies\n`);
+	r = run(home);
+	assert.match(r.stdout, /Not deleting .*heartbeat-subtitles: it is, or holds, your folder/);
+	assert.ok(!r.stdout.includes('would delete ' + join(home, 'Library/Application Support/heartbeat-subtitles')), r.stdout);
+	// Ordinary settings: both known folders are offered for deletion, nothing refused.
+	home = homeWithSettings({ RECORDINGS: (h) => `${h}/Movies`, OUTPUT: (h) => `${h}/Movies/Subtitled Sermons` });
+	mkdirSync(join(home, 'Library/Application Support/heartbeat-subtitles'), { recursive: true });
+	r = run(home);
+	assert.ok(r.stdout.includes('would delete ' + join(home, '.heartbeat-subtitles')), r.stdout);
+	assert.ok(r.stdout.includes('would delete ' + join(home, 'Library/Application Support/heartbeat-subtitles')), r.stdout);
+	assert.ok(!/Not deleting/.test(r.stdout));
 });

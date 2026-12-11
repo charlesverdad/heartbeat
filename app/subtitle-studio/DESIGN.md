@@ -529,7 +529,27 @@ area never takes them.
 - No secret in argv, files or logs: the key goes through `read -s`, `security -i` stdin and `curl -H @-`;
   the plist has none; the Worker's AI key is a Wrangler secret piped from `tofu output -raw` without echo;
   the runner holds no AI key at all.
-- Worker-side whitelisting and caps on the LLM request; upstream errors are summarised (status and the first
-  200 characters of the upstream text), never the request or the key.
+- Worker-side whitelisting and caps on the LLM request; upstream errors are reduced to `AI service error <status>`
+  (the upstream text goes only to a redacted server log), never the request or the key.
 - From the GLM check of f7a1432: `expireIdle` now survives an R2 failure per job (the D1 rows are always
   removed), and every uploaded part bumps `jobs.updated_at`, so a long upload is not expired mid-way.
+
+### Security review of the local-output change (2026-12-11, f7a1432..fb6b984)
+
+Reviewed by gpt-6-astra (Codex) and GLM-5.2 (nano; verdict approve, four lows that overlap Codex's). Fixed by
+Sonnet 5.5 (migration `0007_llm_reservations.sql`; the runner protocol is unchanged, so no version bump).
+
+| # | Finding | Found by | Fix |
+|---|---|---|---|
+| 6 | Parallel `/llm` calls all pass the budget check, then each charges afterwards: the budget is a suggestion (P1) | gpt-6-astra P1, GLM-5.2 | `src/llm.mjs`, `store.mjs` `reserveLlm`/`settleLlm`: the worst case is reserved in one guarded `INSERT` into `llm_reservations` (fence, at most 2 in flight, `tokens_used` + reserved + this <= budget) before Azure is called, then settled with real usage. Timeout / body-read / parse failure charge the full reservation. A reservation older than 5 minutes is settled at full cost by the next call, so a crashed Worker leaks nothing |
+| 7 | A runner that lost its epoch during a call was not charged (the charge was fenced) (P1) | gpt-6-astra P1 | The epoch fences only the start of a call (in the reservation `INSERT`). Settling is keyed by job and reservation id, unfenced: the call is always charged, and the stale runner still gets 409 |
+| 8 | Delivery's temp file `.name.md5prefix.partial` was predictable and opened with plain `open`, so a pre-planted symlink was written through (P2) | gpt-6-astra P2 | `runner/localfiles.py deliver`: the folder is pinned with an fd (`O_NOFOLLOW`), the temp file is created `O_CREAT|O_EXCL|O_NOFOLLOW` with a random suffix, read back by fd, and hard-linked into place without following links (rename only where hard links are unavailable). Existing names are inspected with `lstat`; a symlink is never reused |
+| 9 | Recording import: validated by path, then opened/linked by path (TOCTOU), and a symlink inside the folder was allowed (P2) | gpt-6-astra P2 | `import_recording` opens the recording `O_NOFOLLOW` relative to a pinned folder fd, `fstat`s it and requires the validated device and inode, and a hard link is verified the same way; the copy reads from the open fd. Every symlink in the recordings folder is refused (listing and import) |
+| 10 | `--base` was pasted into the installer through `sed` and a double-quoted literal (P2) | gpt-6-astra P2 | `scripts/build-runner-bundle.sh` accepts only `https://host[:port][/path]` (letters, digits, `. _ - /`, no `..`) or `http://127.0.0.1` / `http://localhost`; it is written as a single-quoted, escaped literal. Test: malicious values exit 2 |
+| 11 | Uninstall `rm -rf`s the install and work folders, which could hold the recordings or finished videos (P2) | gpt-6-astra P2 | `install.command`: install refuses recordings/output folders that are, hold, or sit inside `~/.heartbeat-subtitles` or the work folder (realpath compared, so links count). Uninstall deletes only those two known folders and refuses any that equals or contains the configured recordings or output folder. Tested with `--dry-run` in a temp HOME |
+| 12 | Upstream error text echoed to the runner and the pages (unconfirmed) | gpt-6-astra | The response is `AI service error <status>`; a redacted snippet (key removed, long tokens masked, 300 chars) goes to the Worker log |
+
+Not changed: hard links are still used for local recordings (no copy of a multi-GB file); they are made
+without following links and checked against the opened file's inode. The 5-minute reservation expiry is longer
+than the 110-second upstream timeout, so a live call is never swept. A near-budget call can be refused
+although its real usage would have fitted, because the worst case is reserved; raise `JOB_TOKEN_BUDGET` if that bites.

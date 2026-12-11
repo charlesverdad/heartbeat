@@ -47,20 +47,27 @@ export function fakeD1() {
 	const db = new DatabaseSync(':memory:');
 	const dir = new URL('../migrations/', import.meta.url);
 	for (const f of readdirSync(dir).sort()) if (f.endsWith('.sql')) db.exec(readFileSync(new URL(f, dir), 'utf8'));
+	let tail = Promise.resolve();
+	async function batchNow(stmts) {
+		db.exec('BEGIN');
+		try {
+			const out = [];
+			for (const s of stmts) out.push(await s.run());
+			db.exec('COMMIT');
+			return out;
+		} catch (e) {
+			db.exec('ROLLBACK');
+			throw e;
+		}
+	}
 	return {
 		_db: db,
 		prepare: (sql) => new Stmt(db, sql),
-		async batch(stmts) {
-			db.exec('BEGIN');
-			try {
-				const out = [];
-				for (const s of stmts) out.push(await s.run());
-				db.exec('COMMIT');
-				return out;
-			} catch (e) {
-				db.exec('ROLLBACK');
-				throw e;
-			}
+		// One transaction at a time, as D1 does (the fake shares one connection).
+		batch(stmts) {
+			const run = tail.then(() => batchNow(stmts));
+			tail = run.catch(() => {});
+			return run;
 		},
 	};
 }

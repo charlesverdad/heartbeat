@@ -184,12 +184,20 @@ The Worker holds the key (`AZURE_OPENAI_KEY`, a secret) and sets the model (`AZU
 - Request whitelist: `epoch`, `messages`, `max_completion_tokens`, `response_format`. Any other field is 400
   `bad_llm_request` (so no `model`, `tools`, `functions`, `stream`). `messages`: 1 to 40, text content only,
   200 KB in total (413 above). `max_completion_tokens`: integer 1 to 16000 (default 16000).
-- Budget: the usage in the upstream response (`prompt_tokens + completion_tokens`; an estimate if the reply
-  has none) is added to the job's `tokens_used`, the same total `/usage` reads. At or over `JOB_TOKEN_BUDGET`
-  the call is refused before any upstream request: 402 `budget_exceeded`. It is a soft cap: calls already in
-  flight can carry the total past the budget by at most what they use.
-- Errors: 503 `llm_unconfigured` (no key or endpoint), 429 / 502 / 400 `llm_upstream` (the upstream's status,
-  with its first 200 characters), 503 `llm_upstream` (no answer). Nothing is charged for a failed call.
+- Budget, reserved before the call: the worst case (UTF-8 bytes of the messages / 2, plus 8 per message, plus
+  `max_completion_tokens`) is reserved in one guarded `INSERT` into `llm_reservations`, which fails unless the
+  runner still holds the job at this epoch, fewer than 2 calls of the job are in flight (429 `llm_busy`), and
+  `tokens_used` + reservations in flight + this reservation fits `JOB_TOKEN_BUDGET` (402 `budget_exceeded`).
+  Parallel calls therefore cannot overshoot the budget. After the call the reservation is settled: the usage in
+  the upstream response (`prompt_tokens + completion_tokens`; an estimate if it has none) is added to the job's
+  `tokens_used` (the total `/usage` reads) and the reservation is released. A timeout, a failed body read or
+  unreadable JSON is charged at the full reservation (Azure may still bill it); an upstream error status is not
+  charged. A reservation older than 5 minutes (a crashed Worker) is settled at its full cost by the job's next call.
+- Charging does not depend on the lease: the epoch fences only the start of a call. If the runner lost the job
+  while the call ran, the usage is still charged and the answer is 409 `stale_epoch`.
+- Errors: 503 `llm_unconfigured` (no key or endpoint), 429 / 502 / 400 `llm_upstream` with the short message
+  `AI service error <status>` (the upstream's text is never returned; a redacted snippet goes to the Worker log),
+  503 `llm_upstream` (no answer).
 
 ### Local delivery and local recordings
 

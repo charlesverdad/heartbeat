@@ -136,6 +136,13 @@ the recording was listed from the local folder, the job went through every stage
 with no temp file left, the Worker held a `local` receipt (path, size, md5 matching the file), and revoking the
 key stopped the runner. No paid calls.
 
+Security review of f7a1432..fb6b984 (gpt-6-astra, GLM-5.2), fixed 2026-12-11 (DESIGN.md "Security review of the
+local-output change"): LLM budget reserved before the call (migration 0007, 2 in flight, expiry 5 min) and
+charged regardless of the epoch; symlink-safe delivery and recording import (pinned dir fd, O_NOFOLLOW/O_EXCL,
+random temp name, inode check); `--base` validated and quoted; install/uninstall refuse folders that overlap the
+runner's own folders; upstream error text no longer returned. Tests: Worker 98 (node), runner 89, pipeline 308.
+Apply `0007` with the deploy (`wrangler d1 migrations apply`).
+
 Still to do (for people, after deploy):
 - [ ] `deploy.sh --secret` once (sets the Worker's AI key), then deploy.
 - [ ] On the Mac mini: make a key on `/video/#/setup`, download and run the installer (steps on that page).

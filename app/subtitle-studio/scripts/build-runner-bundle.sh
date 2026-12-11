@@ -25,6 +25,18 @@ while [[ $# -gt 0 ]]; do
 done
 BASE="${BASE%/}"
 
+# --base ends up in the installer a person runs: only a plain address is accepted (https://host[:port][/path],
+# or http for a loopback dev server), never shell, sed or XML metacharacters.
+HOST_PATH='([A-Za-z0-9.-]+)(:[0-9]{1,5})?(/[A-Za-z0-9._/-]*)?'
+if ! { [[ "$BASE" =~ ^https://$HOST_PATH$ ]] || [[ "$BASE" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]{1,5})?(/[A-Za-z0-9._/-]*)?$ ]]; } || [[ "$BASE" == *..* ]]; then
+	echo "refusing --base: it must be https://host[:port][/path] (letters, digits, . _ - /), or http://127.0.0.1 or http://localhost for development" >&2
+	exit 2
+fi
+# BASE is written into the installer as a single-quoted shell literal (a quote inside it would be closed and reopened).
+shq() { local q="'" s="$1"; s="${s//$q/$q\\$q$q}"; printf "'%s'" "$s"; }
+# ... and escaped for the sed replacement that puts it there.
+sed_escape() { printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'; }
+
 VERSION="$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' runner/daemon.py)"
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "cannot read VERSION from runner/daemon.py" >&2; exit 1; }
 
@@ -70,7 +82,7 @@ SHA="$(shasum -a 256 "$OUT/runner.tar.gz" | cut -d' ' -f1)"
 printf '%s  runner.tar.gz\n' "$SHA" > "$OUT/runner.tar.gz.sha256"
 printf '%s\n' "$VERSION" > "$OUT/VERSION"
 
-sed -e "s|@VERSION@|$VERSION|" -e "s|@BASE_URL@|$BASE|" -e "s|@ARCHIVE_SHA256@|$SHA|" runner/install.command.in > "$OUT/install.command"
+sed -e "s|@VERSION@|$VERSION|" -e "s|@BASE_URL@|$(sed_escape "$(shq "$BASE")")|" -e "s|@ARCHIVE_SHA256@|$SHA|" runner/install.command.in > "$OUT/install.command"
 base64 < "$OUT/runner.tar.gz" >> "$OUT/install.command"
 chmod 755 "$OUT/install.command"
 echo "runner $VERSION: $OUT/runner.tar.gz ($SHA), $OUT/install.command"

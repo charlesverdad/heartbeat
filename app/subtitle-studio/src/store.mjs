@@ -136,6 +136,64 @@ export async function addUsage(db, job, tokens) {
 	return row.tokens_used;
 }
 
+export const LLM_MAX_INFLIGHT = 2;
+export const LLM_RESERVATION_TTL_MS = 5 * 60_000;
+
+/**
+ * Settle reservations older than the TTL at their full cost (the Worker that held them may have
+ * died while Azure was billing). One transaction, so a row is charged once and removed once.
+ */
+export async function sweepLlm(db, jobId, now) {
+	const cutoff = now - LLM_RESERVATION_TTL_MS;
+	await db.batch([
+		db.prepare(`UPDATE jobs SET tokens_used = tokens_used + (SELECT COALESCE(SUM(tokens), 0) FROM llm_reservations WHERE job = ? AND created_at <= ?) WHERE id = ?`).bind(jobId, cutoff, jobId),
+		db.prepare(`DELETE FROM llm_reservations WHERE job = ? AND created_at <= ?`).bind(jobId, cutoff),
+	]);
+}
+
+/**
+ * Reserve `tokens` for one call, in one guarded INSERT: only while this runner holds the job at
+ * this epoch, fewer than LLM_MAX_INFLIGHT calls are in flight, and used + reserved + this fits the
+ * budget. Returns the reservation id, or the reason it was refused: 'stale' | 'busy' | 'budget'.
+ */
+export async function reserveLlm(db, job, tokens, budget, now) {
+	await sweepLlm(db, job.id, now);
+	const f = fenceSql(job);
+	const live = now - LLM_RESERVATION_TTL_MS;
+	const row = await db
+		.prepare(
+			`INSERT INTO llm_reservations (job, tokens, created_at)
+			 SELECT ?, ?, ?
+			 WHERE ${f.sql}
+			   AND (SELECT COUNT(*) FROM llm_reservations WHERE job = ? AND created_at > ?) < ?
+			   AND (SELECT tokens_used FROM jobs WHERE id = ?) + (SELECT COALESCE(SUM(tokens), 0) FROM llm_reservations WHERE job = ? AND created_at > ?) + ? <= ?
+			 RETURNING id`,
+		)
+		.bind(job.id, tokens, now, ...f.args, job.id, live, LLM_MAX_INFLIGHT, job.id, job.id, live, tokens, budget)
+		.first();
+	if (row) return { id: row.id };
+	// Refused: say why (these reads only choose the message; the INSERT above was the decision).
+	const cur = await db.prepare(`SELECT runner, epoch, state, tokens_used FROM jobs WHERE id = ?`).bind(job.id).first();
+	if (!cur || cur.runner !== job.runner || cur.epoch !== job.epoch || !MACHINE.includes(cur.state)) return { refused: 'stale' };
+	const n = (await db.prepare(`SELECT COUNT(*) n FROM llm_reservations WHERE job = ? AND created_at > ?`).bind(job.id, live).first()).n;
+	return n >= LLM_MAX_INFLIGHT ? { refused: 'busy' } : { refused: 'budget', used: cur.tokens_used };
+}
+
+/**
+ * End a reservation: charge `tokens` (actual usage, or the full reservation on a failure that may
+ * still have been billed) and drop the row. Keyed by the reservation and the job id only, never by
+ * the epoch: a successful upstream call is charged even if the runner lost its lease meanwhile.
+ * If the sweep already settled the row at full cost, nothing more is charged. Returns the new total.
+ */
+export async function settleLlm(db, jobId, resId, tokens) {
+	const rs = await db.batch([
+		db.prepare(`UPDATE jobs SET tokens_used = tokens_used + ? WHERE id = ? AND EXISTS (SELECT 1 FROM llm_reservations WHERE id = ?)`).bind(tokens, jobId, resId),
+		db.prepare(`DELETE FROM llm_reservations WHERE id = ?`).bind(resId),
+	]);
+	void rs;
+	return (await db.prepare(`SELECT tokens_used FROM jobs WHERE id = ?`).bind(jobId).first())?.tokens_used ?? 0;
+}
+
 const DATA_MAX = 32_000;
 
 /** `goto` sends a job backwards on ok:true: rendering found text problems, or delivery lost the file. */

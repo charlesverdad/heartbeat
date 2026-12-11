@@ -33,7 +33,7 @@
 set -euo pipefail
 
 VERSION="@VERSION@"
-BASE_URL="@BASE_URL@"
+BASE_URL=@BASE_URL@
 ARCHIVE_SHA256="@ARCHIVE_SHA256@"
 
 LABEL="au.com.heartbeatchurch.subtitles-runner"
@@ -116,9 +116,43 @@ get_setting() { # NAME -> value or empty
 	sed -n "s/^$1=//p" "$SETTINGS" | head -n 1
 }
 
+# canon_path PATH: the real path, with symlinks resolved, even when the last parts do not exist yet.
+canon_path() {
+	local p="$1" tail="" d
+	while [ ! -e "$p" ] && [ "$p" != / ] && [ "$p" != . ]; do tail="/$(basename "$p")$tail"; p="$(dirname "$p")"; done
+	d="$(cd "$p" 2>/dev/null && pwd -P)" || d="$p"
+	printf '%s%s\n' "${d%/}" "$tail"
+}
+
+# nested A B: 0 when A is B or inside B (both already canonical).
+nested() { [ "$1" = "$2" ] || case "$1" in "$2"/*) return 0 ;; *) return 1 ;; esac; }
+
+# overlaps A B: 0 when either folder is the other or inside it. Paths are canonicalised first.
+overlaps() {
+	local a b
+	a="$(canon_path "$1")"; b="$(canon_path "$2")"
+	nested "$a" "$b" || nested "$b" "$a"
+}
+
 xml_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
 
 # ---------------------------------------------------------------- uninstall
+
+# holds_user_folder DIR REC OUT: 0 (and says so) when DIR equals or contains the recordings or the output folder.
+holds_user_folder() {
+	local dir="$1" f d c
+	shift
+	d="$(canon_path "$dir")"
+	for f in "$@"; do
+		[ -n "$f" ] || continue
+		c="$(canon_path "$f")"
+		if nested "$c" "$d"; then
+			say "    Not deleting $dir: it is, or holds, your folder $f. Remove it by hand if you really want it gone."
+			return 0
+		fi
+	done
+	return 1
+}
 
 do_uninstall() {
 	step "Removing the church computer's runner"
@@ -136,11 +170,15 @@ do_uninstall() {
 			security delete-generic-password -s "$KEYCHAIN_SERVICE" -a "$name" >/dev/null 2>&1 || true
 		fi
 	fi
+	# Only these two known folders are ever deleted, and never one that is, or holds, a folder the
+	# settings name for recordings or finished videos (however the path is spelled or linked).
+	local rec out
+	rec="$(get_setting RECORDINGS)"; out="$(get_setting OUTPUT)"
 	if ask_yn "Delete the installed runner and its Python environment ($HB_DIR)?" y; then
-		if dry; then say "    [dry-run] would delete $HB_DIR"; else rm -rf "$HB_DIR"; fi
+		if holds_user_folder "$HB_DIR" "$rec" "$out"; then :; elif dry; then say "    [dry-run] would delete $HB_DIR"; else rm -rf "$HB_DIR"; fi
 	fi
 	if [ -d "$WORKDIR" ] && ask_yn "Delete the working folders of past jobs ($WORKDIR)? Finished videos are not in there." n; then
-		if dry; then say "    [dry-run] would delete $WORKDIR"; else rm -rf "$WORKDIR"; fi
+		if holds_user_folder "$WORKDIR" "$rec" "$out"; then :; elif dry; then say "    [dry-run] would delete $WORKDIR"; else rm -rf "$WORKDIR"; fi
 	fi
 	say ""
 	say "Done. Also revoke this computer's key on the website's setup page, so it can't be used again."
@@ -331,6 +369,13 @@ ask_folders() {
 	RECORDINGS="$(ask_path "    Recordings folder:" "$def_rec")"
 	say "    Where should the finished videos (with subtitles) be saved?"
 	OUTPUT="$(ask_path "    Finished videos folder:" "$def_out")"
+	# The runner's own folders are deleted on uninstall: never let them be, or hold, a folder with videos in it.
+	local dir f
+	for dir in "$HB_DIR" "$WORKDIR"; do
+		for f in "$RECORDINGS" "$OUTPUT"; do
+			if overlaps "$f" "$dir"; then die "$f is inside, or contains, the runner's own folder $dir (it is deleted when the runner is uninstalled). Choose a folder somewhere else, such as ~/Movies."; fi
+		done
+	done
 	[ -d "$RECORDINGS" ] || say "    Note: $RECORDINGS does not exist yet; the website will list nothing until it does."
 	if dry; then say "    [dry-run] would create $OUTPUT"; else mkdir -p "$OUTPUT"; fi
 	say "    If macOS asks whether the runner may access your Movies folder (or another), choose Allow."
