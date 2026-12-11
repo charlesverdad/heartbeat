@@ -171,3 +171,24 @@ test('setup: destinations decide which console sections show', async () => {
 	assert.deepEqual(sectionsFor(['zoom']), { phones: false, freeshow: true, zoom: true }); // look options style the camera page
 	assert.deepEqual(sectionsFor(undefined), { phones: true, freeshow: true, zoom: true }); // no setup: everything
 });
+
+// ---- retention (privacy: nothing said lingers)
+import { CUE_TTL_MS, LOG_KEEP_MS, STOP_GRACE_MS, cutoff, logCutoff, nextAlarm, purgeDue } from '../src/retention.mjs';
+
+test('retention: room lines live 3 hours, the session log a week', () => {
+	const now = Date.UTC(2026, 11, 13, 1);
+	assert.equal(cutoff(now), now - 3 * 3600e3);
+	assert.equal(logCutoff(now), now - 7 * 86400e3);
+	assert.ok(CUE_TTL_MS < LOG_KEEP_MS && STOP_GRACE_MS < CUE_TTL_MS);
+});
+
+test('retention: the alarm fires for the earliest of expiry and a Stop clear-out, never in the past', () => {
+	const now = 1_000_000_000;
+	assert.equal(nextAlarm(now, null, null), null);
+	assert.equal(nextAlarm(now, now - 1000, null), now - 1000 + CUE_TTL_MS);
+	assert.equal(nextAlarm(now, now, now + STOP_GRACE_MS), now + STOP_GRACE_MS);
+	assert.equal(nextAlarm(now, now - 2 * CUE_TTL_MS, null), now + 1000); // overdue: soon, not in the past
+	assert.equal(purgeDue(now, null), false);
+	assert.equal(purgeDue(now, now + 1), false);
+	assert.equal(purgeDue(now, now), true);
+});

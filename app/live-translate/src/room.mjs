@@ -5,10 +5,10 @@
 
 import { DurableObject } from 'cloudflare:workers';
 import { countLangs, parsePublisherMessage, parseViewerMessage, viewerLang } from './protocol.mjs';
+import { STOP_GRACE_MS, cutoff, nextAlarm, purgeDue } from './retention.mjs';
 
 const KEEP_CUES = 300; // history kept per channel (about an hour of sermon)
 const SNAPSHOT_CUES = 40; // sent to a viewer when it (re)connects
-const CUE_TTL_MS = 6 * 60 * 60 * 1000; // history older than this is dropped on the next write
 
 export class ChannelRoom extends DurableObject {
 	constructor(ctx, env) {
@@ -21,6 +21,32 @@ export class ChannelRoom extends DurableObject {
 		if (!this.sql.exec(`PRAGMA table_info(cues)`).toArray().some((c) => c.name === 'src')) this.sql.exec(`ALTER TABLE cues ADD COLUMN src TEXT`);
 		// Keep-alive pings are answered at the edge without waking the object.
 		ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
+		// Rooms written before retention existed may hold old lines and no alarm: clean up on first wake.
+		ctx.blockConcurrencyWhile(() => this.expire(Date.now()));
+	}
+
+	/** Drops what is too old (or everything, once a Stop's grace is over), then sets the next alarm. */
+	async expire(now) {
+		if (purgeDue(now, this.getMeta('purgeAt', null))) {
+			this.sql.exec(`DELETE FROM cues`);
+			this.setMeta('interim', null);
+			this.setMeta('purgeAt', null);
+			this.broadcast({ t: 'clear' });
+		} else {
+			this.sql.exec(`DELETE FROM cues WHERE at < ?`, cutoff(now));
+		}
+		await this.schedule(now);
+	}
+
+	async schedule(now) {
+		const oldest = this.sql.exec(`SELECT MIN(at) AS at FROM cues`).one().at;
+		const when = nextAlarm(now, oldest ?? null, this.getMeta('purgeAt', null));
+		if (when == null) await this.ctx.storage.deleteAlarm();
+		else await this.ctx.storage.setAlarm(when);
+	}
+
+	async alarm() {
+		await this.expire(Date.now());
 	}
 
 	getMeta(k, def) {
@@ -42,7 +68,7 @@ export class ChannelRoom extends DurableObject {
 		const cues = status.hidden
 			? []
 			: this.sql
-					.exec(`SELECT id, seg, en, tr, at, src FROM cues ORDER BY id DESC LIMIT ?`, SNAPSHOT_CUES)
+					.exec(`SELECT id, seg, en, tr, at, src FROM cues WHERE at >= ? ORDER BY id DESC LIMIT ?`, cutoff(Date.now()), SNAPSHOT_CUES)
 					.toArray()
 					.reverse()
 					.map((r) => ({ id: r.id, seg: r.seg, en: r.en, tr: JSON.parse(r.tr), at: r.at, ...(r.src ? { src: r.src } : {}) }));
@@ -128,6 +154,11 @@ export class ChannelRoom extends DurableObject {
 		if (msg.t === 'status') {
 			this.setMeta('status', { live: msg.live, hidden: msg.hidden });
 			if (msg.hidden || !msg.live) this.setMeta('interim', null);
+			// Stop: clear the room after a short grace. Start again before then: keep it.
+			const now = Date.now();
+			if (!msg.live && status.live) this.setMeta('purgeAt', now + STOP_GRACE_MS);
+			if (msg.live) this.setMeta('purgeAt', null);
+			await this.schedule(now);
 			this.broadcast(this.status());
 			return;
 		}
@@ -139,6 +170,8 @@ export class ChannelRoom extends DurableObject {
 		if (msg.t === 'clear') {
 			this.sql.exec(`DELETE FROM cues`);
 			this.setMeta('interim', null);
+			this.setMeta('purgeAt', null);
+			await this.schedule(Date.now());
 			this.broadcast({ t: 'clear' });
 			return;
 		}
@@ -153,7 +186,8 @@ export class ChannelRoom extends DurableObject {
 		const at = Date.now();
 		this.sql.exec(`INSERT INTO cues (seg, en, tr, at, src) VALUES (?, ?, ?, ?, ?)`, msg.seg, msg.en, JSON.stringify(msg.tr), at, msg.src || null);
 		const id = this.sql.exec(`SELECT last_insert_rowid() AS id`).one().id;
-		this.sql.exec(`DELETE FROM cues WHERE id <= ? OR at < ?`, id - KEEP_CUES, at - CUE_TTL_MS);
+		this.sql.exec(`DELETE FROM cues WHERE id <= ? OR at < ?`, id - KEEP_CUES, cutoff(at));
+		await this.schedule(at);
 		this.setMeta('interim', null);
 		this.broadcast({ t: 'final', id, seg: msg.seg, en: msg.en, tr: msg.tr, at, ...(msg.src ? { src: msg.src } : {}) });
 	}
