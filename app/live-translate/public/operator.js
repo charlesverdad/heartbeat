@@ -7,7 +7,6 @@ import { finalLagMs, percentile } from '/lag.mjs';
 import { RTL } from '/viewer.mjs';
 import { duration, FinalQueue, splitLong, usd, worthCorrecting } from '/pipeline.mjs';
 import { initSetup } from '/setup-flow.js';
-import { normalizeDest } from '/setup.mjs';
 import { getMode, initConsoleUi, READY } from '/console-ui.js';
 
 const SDK = window.SpeechSDK;
@@ -1364,9 +1363,9 @@ async function loadUsage() {
 	new ResizeObserver(fitPreview).observe($('preview'));
 	connectPublisher();
 	loadUsage();
-	// The guided setup: no saved setup opens it; otherwise the console shows only the chosen destinations.
+	// Which console sections show follows "Where captions show" (setup-flow.js apply). The old guided walkthrough no
+	// longer opens: the Ready checklist covers the same steps (Charles, 2026-12-12). Its menu item is hidden.
 	setupFlow = initSetup({ $, settings, save, isRunning: () => running, forcedDest: () => (MODE === 'zoom' ? ['zoom'] : null), onApply: () => ui.refresh() });
-	if (MODE === 'sunday' && !normalizeDest(settings.setup?.dest)) setupFlow.open();
 	ui.refresh();
 	// Zoom class: opening the camera window is the last step, so it also starts the captions.
 	if (MODE === 'zoom') $('cam-link').addEventListener('click', () => !running && start());

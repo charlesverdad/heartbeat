@@ -7,6 +7,7 @@
 
 import { DurableObject } from 'cloudflare:workers';
 import { caps, chargeLlm, chargeSpeech, releaseSpeech, prices, rollDay, sessionCost } from './budget-core.mjs';
+import { LOG_SWEEP_MS, logCutoff } from './retention.mjs';
 
 export { caps, chargeLlm, chargeSpeech, prices, rollDay, sessionCost, sydneyDay, TOKEN_SPAN_MS } from './budget-core.mjs';
 
@@ -26,14 +27,31 @@ export class Budget extends DurableObject {
 		this.sql.exec(`CREATE TABLE IF NOT EXISTS lines (
 			id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, session TEXT, room TEXT, seg TEXT,
 			asr_en TEXT, asr_tr TEXT, en TEXT, tr TEXT, parts TEXT, prev TEXT, outcome TEXT, model TEXT)`);
+		// Kept for a week (retention.mjs), then deleted. Lines logged before that rule are swept on the first wake.
+		ctx.blockConcurrencyWhile(() => this.sweepLines(Date.now()));
+	}
+
+	/** Deletes session-log lines older than a week; keeps an alarm set while any remain. */
+	async sweepLines(now) {
+		this.sql.exec(`DELETE FROM lines WHERE at < ?`, logCutoff(now));
+		const left = this.sql.exec(`SELECT COUNT(*) AS n FROM lines`).one().n;
+		if (!left) await this.ctx.storage.deleteAlarm();
+		else if ((await this.ctx.storage.getAlarm()) == null) await this.ctx.storage.setAlarm(now + LOG_SWEEP_MS);
+	}
+
+	async alarm() {
+		await this.ctx.storage.deleteAlarm();
+		await this.sweepLines(Date.now());
 	}
 
 	async logLine(l) {
 		const j = (v) => (v == null ? null : JSON.stringify(v));
+		const now = Date.now();
 		this.sql.exec(
 			`INSERT INTO lines (at, session, room, seg, asr_en, asr_tr, en, tr, parts, prev, outcome, model) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			Date.now(), l.session || '', l.room || '', l.seg || '', l.asrEn || '', j(l.asrTr), l.en ?? null, j(l.tr), j(l.parts), j(l.prev), l.outcome || '', l.model || '',
+			now, l.session || '', l.room || '', l.seg || '', l.asrEn || '', j(l.asrTr), l.en ?? null, j(l.tr), j(l.parts), j(l.prev), l.outcome || '', l.model || '',
 		);
+		if ((await this.ctx.storage.getAlarm()) == null) await this.ctx.storage.setAlarm(now + LOG_SWEEP_MS);
 	}
 
 	async lines({ session = '', room = '', since = 0, limit = 5000 } = {}) {
