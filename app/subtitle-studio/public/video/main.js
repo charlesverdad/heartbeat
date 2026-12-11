@@ -5,7 +5,7 @@
 //   #/job/<id>/<step>   video | english (only while the English is open)
 //   #/setup             set up the church computer: runner keys and the installer
 import { api, say } from './api.js';
-import { h, toast } from './ui.js';
+import { h, toast, purgedWords } from './ui.js';
 import { mountHome } from './pick.js';
 import { mountSetup } from './setup.js';
 import { mountVideo } from './video.js';
@@ -22,7 +22,16 @@ const STEPS = [
 	['look', '3 Languages and style', 'Languages and style'],
 	['send', '4 Check and send', 'Check and send'],
 ];
-const MODS = { video: mountVideo, english: mountEnglish, look: mountLook, send: mountSend };
+// A job whose text was deleted (30 days after it finished, or by "Delete now"): nothing to edit, restyle or retry.
+function mountPurged(root, ctx) {
+	const job = ctx.job;
+	root.append(
+		h('section', { class: 'intro' }, h('h1', { text: purgedWords(job) }), h('p', { text: 'The sentences, translations and files for this video were removed from this website. It can no longer be edited, restyled or retried.' })),
+		h('div', { class: 'cols' }, h('div', { class: 'main' }, h('section', { class: 'panel' }, h('p', { class: 'sub', text: 'The finished video is still on the church computer, in the folder it was saved to.' }), h('p', {}, h('a', { class: 'btn primary', href: '#/' }, 'Start another video'))))),
+	);
+	return {};
+}
+const MODS = { video: mountVideo, english: mountEnglish, look: mountLook, send: mountSend, purged: mountPurged };
 const MACHINE = ['queued', 'fetching', 'transcribing', 'resolving', 'translating', 'building', 'rendering', 'delivering', 'publishing'];
 const FAILED_VIEW = { fetching: 'video', transcribing: 'video', resolving: 'video', translating: 'look', building: 'look' };
 
@@ -49,6 +58,7 @@ let view = null; // { key, mod }
 let timer = null;
 
 function stateView(job) {
+	if (job.purged_at) return 'purged';
 	if (job.state === 'failed') return FAILED_VIEW[job.failed_stage] || 'send';
 	if (['queued', 'uploading', 'fetching', 'transcribing', 'resolving'].includes(job.state)) return 'video';
 	if (job.state === 'english') return localStorage.getItem(`hb-span-seen:${job.id}`) ? 'english' : 'video';
@@ -57,6 +67,7 @@ function stateView(job) {
 }
 
 function pickView(job, step) {
+	if (job.purged_at) return 'purged';
 	if (job.state === 'english' && (step === 'video' || step === 'english')) return step;
 	return stateView(job);
 }
@@ -81,7 +92,7 @@ function apply(job, online, more) {
 	ctx.job = job;
 	ctx.online = online;
 	if (more) (ctx.delivers = more.delivers || []), (ctx.localDir = more.local_dir || null), (ctx.video = more.video || null), (ctx.lowDisk = !!more.runner_low_disk);
-	if (prev.state !== job.state || prev.failed_stage !== job.failed_stage) handle();
+	if (prev.state !== job.state || prev.failed_stage !== job.failed_stage || !!prev.purged_at !== !!job.purged_at) handle();
 	else view?.mod?.update?.(ctx);
 }
 
@@ -210,4 +221,6 @@ document.addEventListener('visibilitychange', () => {
 	if (!document.hidden && ctx.job) ctx.refresh().then(schedulePoll, () => {});
 });
 window.addEventListener('hashchange', handle);
+// "Delete now" (ui.js) says the text is gone: show the job as deleted.
+document.addEventListener('job-purged', (e) => e.detail && ctx.job?.id === e.detail.id && ctx.setJob(e.detail));
 handle();

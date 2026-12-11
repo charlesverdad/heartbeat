@@ -105,7 +105,7 @@ class Client:
         return (r["job"], r["epoch"]) if r else (None, None)
 
     def expired(self):
-        """Ids of jobs the Worker expired (idle too long): their working folders can go."""
+        """Ids of jobs the Worker expired (idle too long) or purged (text deleted): their working folders can go."""
         return (self._req("GET", "/expired") or {}).get("ids", [])
 
     def self_info(self):

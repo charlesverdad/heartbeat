@@ -7,6 +7,7 @@
 //    base hash), so an edit can never land on a line that changed underneath it.
 
 import { HttpError, textHash } from './util.mjs';
+import { refusePurged } from './retention.mjs';
 
 export const MACHINE = ['fetching', 'transcribing', 'resolving', 'translating', 'building', 'rendering', 'delivering', 'publishing'];
 /** Stages that load the runner's CPU/GPU; a runner runs one of these at a time. */
@@ -377,6 +378,7 @@ const EN_STATES = ['english', 'check'];
 export async function applyEdits(db, id, edits, author, now) {
 	if (!Array.isArray(edits) || !edits.length || edits.length > 2000) throw new HttpError(400, 'edits');
 	const job = await getJob(db, id);
+	refusePurged(job);
 	let touchesTranslation = false;
 	let touchesEnglish = false;
 	for (const e of edits) {
@@ -483,6 +485,7 @@ export async function replaceAll(db, id, find, replace, { remember, author, now 
 	replace = String(replace ?? '').trim();
 	if (!find || find.length > 100 || replace.length > 100) throw new HttpError(400, 'find/replace');
 	const job = await getJob(db, id);
+	refusePurged(job);
 	if (!EN_STATES.includes(job.state)) throw new HttpError(409, `can't change the English while ${job.state}`, 'locked');
 	const re = new RegExp(`(?<![\\p{L}\\p{N}])${escapeRe(find)}(?![\\p{L}\\p{N}])`, 'giu');
 	const { results } = await db.prepare(`SELECT sid, text, hash FROM sentences WHERE job = ? AND kind = 'speech'`).bind(id).all();
@@ -505,6 +508,7 @@ export async function replaceAll(db, id, find, replace, { remember, author, now 
 /** A person finishes a step. `from` must be the current state, so a double click is harmless. */
 export async function advance(db, id, from, body, now) {
 	const job = await getJob(db, id);
+	refusePurged(job);
 	if (job.state !== from) throw new HttpError(409, `job is in ${job.state}`, 'wrong_state');
 	if (from === 'english') {
 		if (job.span_start == null || job.span_end == null || job.span_end <= job.span_start) throw new HttpError(400, 'set where the sermon starts and ends first');
@@ -544,12 +548,13 @@ async function requireTranslated(db, job) {
 }
 
 async function setState(db, id, from, to, now) {
-	const r = await db.prepare('UPDATE jobs SET state = ?, runner = NULL, lease_until = 0, updated_at = ? WHERE id = ? AND state = ?').bind(to, now, id, from).run();
+	const r = await db.prepare('UPDATE jobs SET state = ?, runner = NULL, lease_until = 0, updated_at = ? WHERE id = ? AND state = ? AND purged_at IS NULL').bind(to, now, id, from).run();
 	if (!r.meta.changes) throw new HttpError(409, 'state changed', 'wrong_state');
 }
 
 export async function retry(db, id, now) {
 	const job = await getJob(db, id);
+	refusePurged(job);
 	if (job.state !== 'failed' || !MACHINE.includes(job.failed_stage)) throw new HttpError(409, 'only a failed job can be retried');
 	// A failed render usually means the text is the problem: go back to checking, so a person
 	// can fix it and Send again, instead of rendering the same text into the same failure.
@@ -569,6 +574,7 @@ export async function retry(db, id, now) {
  * revision, so delivery sends a new file instead of finding the old receipt. */
 export async function restyle(db, id, style, now) {
 	const job = await getJob(db, id);
+	refusePurged(job);
 	if (!['check', 'done'].includes(job.state)) throw new HttpError(409, `can't restyle while ${job.state}`);
 	const langs = style.subs.map((s) => s.lang);
 	if (JSON.stringify([...langs].sort()) !== JSON.stringify([...(job.langs || [])].sort())) {
@@ -576,7 +582,7 @@ export async function restyle(db, id, style, now) {
 	}
 	if (job.state === 'check') await requireTranslated(db, job); // same rule as Send
 	const r = await db
-		.prepare(`UPDATE jobs SET style = ?, state = 'rendering', rev = rev + 1, render_rev = rev + 1, runner = NULL, lease_until = 0, updated_at = ? WHERE id = ? AND state = ?`)
+		.prepare(`UPDATE jobs SET style = ?, state = 'rendering', rev = rev + 1, render_rev = rev + 1, runner = NULL, lease_until = 0, updated_at = ? WHERE id = ? AND state = ? AND purged_at IS NULL`)
 		.bind(JSON.stringify(style), now, id, job.state)
 		.run();
 	if (!r.meta.changes) throw new HttpError(409, 'state changed');
@@ -584,6 +590,7 @@ export async function restyle(db, id, style, now) {
 }
 
 export async function setSpan(db, id, start, end, now) {
+	refusePurged(await getJob(db, id));
 	start = Number(start);
 	end = Number(end);
 	if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) throw new HttpError(400, 'span');
@@ -596,8 +603,9 @@ export async function setSpan(db, id, start, end, now) {
 }
 
 export async function publishTracks(db, id, now) {
+	refusePurged(await getJob(db, id));
 	const r = await db
-		.prepare(`UPDATE jobs SET state = 'publishing', runner = NULL, lease_until = 0, updated_at = ? WHERE id = ? AND state = 'done'`)
+		.prepare(`UPDATE jobs SET state = 'publishing', runner = NULL, lease_until = 0, updated_at = ? WHERE id = ? AND state = 'done' AND purged_at IS NULL`)
 		.bind(now, id)
 		.run();
 	if (!r.meta.changes) throw new HttpError(409, 'tracks can be published once the job is done');

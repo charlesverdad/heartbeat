@@ -1,4 +1,5 @@
 // Tiny DOM helpers and shared pieces. No framework, no innerHTML with data.
+import { api, say } from './api.js';
 
 export function h(tag, props, ...kids) {
 	const el = document.createElement(tag);
@@ -136,17 +137,48 @@ export function runnerNote(job, online, lowDisk = false) {
 	return h('div', { class: 'note problem', role: 'status' }, h('div', { class: 'grow' }, h('b', { text: 'The church computer is switched off.' }), h('span', { text: "This will start by itself once it's on again. Nothing is lost." })));
 }
 
+/** What a finished job's text retention means, in plain words (DESIGN.md "Retention"). */
+export const RETENTION_NOTE = 'The text is deleted 30 days after the video is made; the video on the church computer stays.';
+export const TEXT_DELETED = 'Text deleted after 30 days';
+
+/** The words for a job whose text is gone ("Deleted after 30 days" is the title the Worker gives an aged-out one). */
+export const purgedWords = (job) => (job.title === 'Deleted after 30 days' ? TEXT_DELETED : 'Text deleted');
+
+/**
+ * "Delete the text now" for a done or failed job: asks first, then asks the Worker. The page learns of the
+ * result through the 'job-purged' event (main.js re-renders the job as deleted).
+ */
+export function deleteNowControl(job) {
+	const err = h('p', { class: 'warnline', role: 'alert' });
+	const box = h('div', { class: 'row' });
+	const btn = h('button', { type: 'button', class: 'btn ghost' }, 'Delete now');
+	btn.addEventListener('click', async () => {
+		if (!confirm('Delete the text of this video now? The sentences, translations and files on this website are removed for good, and the video can no longer be changed. The video on the church computer stays.')) return;
+		btn.disabled = true;
+		err.textContent = '';
+		try {
+			const r = await api('POST', `/jobs/${job.id}/purge`);
+			document.dispatchEvent(new CustomEvent('job-purged', { detail: r.job }));
+		} catch (e) {
+			btn.disabled = false;
+			err.textContent = say(e);
+		}
+	});
+	box.append(btn, h('span', { class: 'hint', text: 'Removes the text from this website at once, instead of waiting 30 days.' }));
+	return h('div', {}, box, err);
+}
+
 /** A failed job: what stopped, and a button to try again. */
 export function failedCard(job, onRetry) {
 	if (job.error === 'expired') {
 		// Left untouched for too long: cleared, and not something to retry.
-		return h('div', { class: 'note problem', role: 'alert' }, h('div', { class: 'grow' }, h('b', { text: 'This video was left for too long and has been cleared.' }), h('span', { class: 'small', text: 'Unfinished videos are cleared after 14 days. Start it again from the front page.' }), h('span', { class: 'row' }, h('a', { class: 'btn', href: '#/' }, 'Back to the start'))));
+		return h('div', { class: 'note problem', role: 'alert' }, h('div', { class: 'grow' }, h('b', { text: 'This video was left for too long and has been cleared.' }), h('span', { class: 'small', text: 'Unfinished videos are cleared after 14 days. Start it again from the front page.' }), h('span', { class: 'row' }, h('a', { class: 'btn', href: '#/' }, 'Back to the start')), deleteNowControl(job)));
 	}
 	const WHAT = { fetching: 'getting the video', transcribing: 'writing out the English', resolving: 'looking for misheard words', translating: 'translating', building: 'checking the subtitles', rendering: 'making the video', delivering: 'sending it', publishing: 'publishing the tracks' };
 	const btn = h('button', { type: 'button', class: 'btn danger', onclick: () => onRetry(btn) }, 'Try again');
 	return h(
 		'div',
 		{ class: 'note problem', role: 'alert' },
-		h('div', { class: 'grow' }, h('b', { text: `It stopped while ${WHAT[job.failed_stage] || 'working'}.` }), job.error ? h('span', { class: 'small', text: job.error }) : null, h('span', { class: 'row' }, btn)),
+		h('div', { class: 'grow' }, h('b', { text: `It stopped while ${WHAT[job.failed_stage] || 'working'}.` }), job.error ? h('span', { class: 'small', text: job.error }) : null, h('span', { class: 'row' }, btn), h('span', { class: 'hint', text: RETENTION_NOTE }), deleteNowControl(job)),
 	);
 }

@@ -1,6 +1,6 @@
 // Step 4: check and send, then progress, then the finished video (links, restyle, publish tracks).
 import { api, say, artifact, loadSentences, textHash, normText } from './api.js';
-import { h, fmt, fmtSize, clock, toast, progressBar, setProgress, runnerNote, failedCard } from './ui.js';
+import { h, fmt, fmtSize, clock, toast, progressBar, setProgress, runnerNote, failedCard, deleteNowControl, RETENTION_NOTE } from './ui.js';
 import { createStyleEditor, LANGS } from './look.js';
 
 const LANG_NAME = { fa: 'Farsi', zh: 'Traditional Chinese' };
@@ -514,7 +514,7 @@ function done(root, ctx) {
 					: null,
 				h('details', { class: 'panel' }, h('summary', { class: 'big', text: 'Change the style and make it again' }), h('div', { style: { display: 'flex', flexDirection: 'column', gap: '16px', marginTop: '16px' } }, ed.preview, ed.cards, h('div', { class: 'row' }, again, h('span', { class: 'hint', text: 'No new translation. The new video is saved next to this one with a new number in its name.' })))),
 			),
-			h('aside', {}, err, h('section', { class: 'well' }, h('h2', { text: 'Subtitle files' }), h('p', { class: 'hint', text: 'To keep or upload yourself. Times start at the beginning of the sermon, like the video.' }), srtLinks(job)), h('a', { class: 'btn primary', href: '#/' }, 'Start another video')),
+			h('aside', {}, err, h('section', { class: 'well' }, h('h2', { text: 'Privacy' }), h('p', { class: 'hint', text: RETENTION_NOTE }), deleteNowControl(job)), h('section', { class: 'well' }, h('h2', { text: 'Subtitle files' }), h('p', { class: 'hint', text: 'To keep or upload yourself. Times start at the beginning of the sermon, like the video.' }), srtLinks(job)), h('a', { class: 'btn primary', href: '#/' }, 'Start another video')),
 		),
 	);
 	return {};

@@ -110,8 +110,18 @@ export function fakeR2() {
 			return d ? obj(key, d, opts.range) : null;
 		},
 		async delete(key) {
-			store.delete(key);
-			meta.delete(key);
+			for (const k of Array.isArray(key) ? key : [key]) {
+				store.delete(k);
+				meta.delete(k);
+			}
+		},
+		// R2 list: keys under a prefix in order, paged by an opaque cursor (the index to resume from).
+		async list({ prefix = '', cursor, limit = 1000 } = {}) {
+			const all = [...store.keys()].filter((k) => k.startsWith(prefix)).sort();
+			const from = cursor ? Number(cursor) : 0;
+			const page = all.slice(from, from + limit);
+			const truncated = from + limit < all.length;
+			return { objects: page.map((key) => ({ key, size: store.get(key).length })), truncated, cursor: truncated ? String(from + limit) : undefined };
 		},
 		async createMultipartUpload(key, opts = {}) {
 			const uploadId = 'u' + Math.random().toString(36).slice(2);

@@ -18,8 +18,8 @@ export function limit(env, name) {
 }
 
 const UNFINISHED = `state NOT IN ('done','failed')`;
-/** Sources newer than this still sit in R2 (the 90-day lifecycle rule on tmp/ removes older ones). */
-const SOURCE_KEPT_MS = 90 * DAY_MS;
+/** Sources newer than this still sit in R2 (the 30-day lifecycle rule on tmp/ and the retention purge remove older ones). */
+const SOURCE_KEPT_MS = 30 * DAY_MS;
 
 /**
  * The admission rules as one SQL condition, to sit in the WHERE of the INSERT that creates the

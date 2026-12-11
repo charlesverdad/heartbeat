@@ -165,10 +165,9 @@ process a large video.
     until a person deletes it from the done screen (D1 below). No lifecycle
     rule expires it; one rule aborts half-sent multipart uploads under `jobs/`
     after 7 days.
-  - Transcripts, edits, translations, cues and styles are **kept** in R2 and D1,
-    with no lifecycle rule, so a reviewed sermon can be re-burned years later
-    without re-translating.
-  - Only `audio-32k.m4a`, `frames/` and `previews/` expire, after 90 days.
+  - **Superseded by "Retention" below (2026-12-12):** transcripts, edits and translations are no
+    longer kept for good. They are deleted 30 days after the job is done, and the `tmp/` lifecycle rule is
+    30 days, not 90.
 - **Delivery receipts:**
   - Before an external call, the runner writes a `delivery` row
     (`intent → done`).
@@ -208,6 +207,56 @@ process a large video.
 - **Environment:** a dedicated venv with yt-dlp pinned, upgraded in a staged
   step that runs the canary first. There is no `nix-shell` on the daemon path,
   because it can hang. A launchd plist with KeepAlive.
+
+## Retention (2026-12-12; decided by Charles)
+
+Captions can come from a private meeting, and old captions were seen lingering, so nothing is kept
+longer than it needs to be. Decided by Charles: **a finished job's text is deleted 30 days after it is done.**
+
+| What | How long | Where it is enforced |
+|---|---|---|
+| Live-translation room (what phones and the projector show) | 3 hours, and 10 minutes after Stop | live-translate `retention.mjs`, Durable Object alarms |
+| Live-translation session log (operator only) | 7 days | same |
+| Subtitle Studio job text (sentences, translations, edit history, suggestions, QA, title, source id, error text) | 30 days after the job is `done` or `failed` | `src/retention.mjs`, `JOB_TEXT_DAYS` |
+| Subtitle Studio R2 objects of the job (`tmp/<id>/`, `jobs/<id>/`: audio, frames, previews, QA, source, an R2-delivered video) | with the text; `tmp/` also has a 30-day lifecycle rule as a backstop | purge, terraform `expire-tmp-after-30-days` |
+| The finished video on the church computer | kept: it is the deliverable | the runner never deletes it |
+
+How the purge works (decided by Sonnet-5.5, details):
+
+- **When.** A job whose `state` is `done` or `failed` and whose `updated_at` (the moment it finished) is older than
+  `JOB_TEXT_DAYS` (Worker var, 30). An expired job (idle 14 days, then failed) therefore loses its text 30 days
+  after it expired. Unfinished jobs are never purged: idle expiry handles them.
+- **Where it runs.** On every runner heartbeat (next to idle expiry) and from an hourly Cron Trigger
+  (`wrangler.jsonc` `triggers.crons`, `scheduled()` in `worker.mjs`), so it also runs while no runner is online.
+  A Worker may have both a route and crons; `wrangler deploy` registers both. Each run purges at most 5 new jobs; the rest
+  wait for the next run. Each job is its own try/catch, so one failure does not stop the batch (the lesson of `expireIdle`).
+- **Order, privacy first.** (1) One guarded `UPDATE` claims the job: it only matches a finished job that is not yet
+  purged, so two sweeps (or a sweep and "Delete now") cannot both purge it, and a job restyled meanwhile is skipped.
+  It sets `purged_at`, `purge_pending = 1`, replaces the title and clears the source id, the `data` blob and the error text.
+  (2) The text tables are deleted in one batch. (3) The R2 objects under `tmp/<id>/` and `jobs/<id>/` are listed and
+  deleted, open multipart uploads are aborted, the upload bookkeeping rows go, and `purge_pending` is cleared. If step 3
+  fails, the text is already gone and `purge_pending` stays 1: the next sweep finishes it.
+- **Kept (non-sensitive metadata):** id, service date, creation and finish times, state, `failed_stage`, languages, the
+  style JSON (fonts, sizes, positions), duration and span, revision numbers, token count, who started it, the source kind,
+  and every delivery receipt's kind, size, MD5 and state (the R2 receipt is marked `deleted`). The receipt's name and path
+  (`deliveries.key`, `ref`) are scrubbed to `deleted-<job id>` and `deleted`, since a path can carry a meeting's name (the
+  key stays unique per job because Drive receipts have a unique index on it).
+- **Title:** replaced by "Deleted after 30 days" (or "Deleted" after "Delete now"). The title is the most likely
+  place for a private meeting's name, and nothing on a purged job needs it. The saved video's name is built by the runner
+  from the service date and languages (`Heartbeat-<date>-sermon-<langs>-1080p.mp4`), not from the title. The file on the
+  Mac mini keeps its name because it is the deliverable; the website forgets it. Decided by Sonnet-5.5.
+- **Word list kept on purpose.** "Change it everywhere" with Remember stores only `(from, to, added_by, at)` in the shared
+  `words` table: church vocabulary (names, terms) meant to persist across jobs. It holds words, not sentences, is not per
+  job, and is not purged. Nothing else per job lives outside the purged tables.
+- **Heartbeat.** Idle expiry stays awaited on the heartbeat (one cheap UPDATE); the purge runs in `ctx.waitUntil`, so it
+  never adds to the heartbeat's latency. The cron handler awaits both.
+- **Refused afterwards:** a purged job answers 409 `purged` to edits, replace, span, advance, retry, restyle and publish
+  tracks (also guarded inside each SQL statement). The pages show "Text deleted after 30 days" and nothing to do.
+- **Runner.** `GET /api/runner/expired` also lists jobs purged in the last 60 days. The runner deletes their working
+  folders (`cleanup_expired`, 32-lower-hex path check, never a symlink, never a folder a stage is running in). The video
+  it delivered is in the delivery folder, not the working folder, so it stays.
+- **People.** The done screen says "The text is deleted 30 days after the video is made; the video on the church
+  computer stays." and offers **Delete now** (confirm first) on done and failed jobs, which purges at once.
 
 ## Security and privacy
 
@@ -372,7 +421,7 @@ Logged per job.
 | Outputs go public before review | Codex P0, GLM F1 | Private by default; explicit publish (S8) |
 | Retrying delivery duplicates outputs | Codex P1, GLM F2 | Receipts, intent rows, update in place |
 | Edits live in localStorage, keyed by index | GLM F3 | D1 revisions, stable ids, base hash |
-| The 90-day lifecycle deletes reviewed work | Codex P0, GLM F3 | Only the media expires |
+| The 90-day lifecycle deletes reviewed work (the 90 days is now 30, and the Worker purges whole jobs: see Retention) | Codex P0, GLM F3 | Only the media expires |
 | The timing table is best case only | Codex P1, GLM F4 | Best/worst table; measure in step 1e |
 | The ASR resolver was dropped | GLM F5 | `resolving` stage added |
 | Song-filter lines can't be restored | GLM F6 | Un-drop on Screen 2 |
@@ -417,6 +466,7 @@ Each is a Worker var in `wrangler.jsonc` (or a runner environment setting) with 
 | LLM tokens (input + output, every call incl. retries) per job | 600,000 | `JOB_TOKEN_BUDGET` |
 | R2: uploads in progress + kept uploaded sources | 40 GB | `MAX_STORAGE_GB` |
 | Unfinished job idle before it expires | 14 days | `JOB_IDLE_DAYS` |
+| Finished job's text and R2 files kept after it is done or failed | 30 days | `JOB_TEXT_DAYS` (see Retention) |
 | Runner free-disk reserve for heavy stages | 30 GB | runner `SUBS_MIN_FREE_GB` |
 | YouTube download size / wall-clock | 12G / 2 h | runner `SUBS_YT_MAX_FILESIZE`, `SUBS_YT_TIMEOUT_S` |
 | Source (any kind) and YouTube duration | 4 h | runner `SUBS_MAX_SOURCE_HOURS` |
