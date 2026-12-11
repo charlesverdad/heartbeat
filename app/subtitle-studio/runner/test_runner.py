@@ -340,6 +340,33 @@ class R2Delivery(unittest.TestCase):
             with self.assertRaises(client.ApiError):
                 self.run_it(work, jc2)
 
+    def test_upload_gone_restarts_from_the_start_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            (work / "render-r2.mp4").write_bytes(b"0123456789abc")
+
+            class Gone(FakeJob):
+                gone = 1
+
+                def video_part(self, n, data, md5):
+                    if n == 2 and self.gone:
+                        self.gone -= 1
+                        self.stored = {}   # the Worker cleared its rows
+                        raise client.ApiError(410, '{"error":"x","code":"upload_gone"}')
+                    return super().video_part(n, data, md5)
+            jc = Gone()
+            self.run_it(work, jc)
+            self.assertEqual(jc.started, 2)
+            self.assertEqual(jc.blob, b"0123456789abc")
+
+            class AlwaysGone(FakeJob):
+                def video_part(self, n, data, md5):
+                    raise client.ApiError(410, '{"error":"x","code":"upload_gone"}')
+            jc2 = AlwaysGone()
+            with self.assertRaises(client.ApiError):
+                self.run_it(work, jc2)
+            self.assertEqual(jc2.started, 2, "one restart, then give up")
+
     def test_stale_epoch_stops_the_upload(self):
         with tempfile.TemporaryDirectory() as d:
             work = pathlib.Path(d)

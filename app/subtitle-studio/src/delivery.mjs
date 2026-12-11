@@ -41,19 +41,32 @@ async function abortUpload(env, up) {
  * The receipt, written only while the lease holds. `extra(f)` adds more statements to the same
  * transaction (they carry the same fence). 0 changes on the first means the fence failed.
  */
+function receiptStmt(db, job, rev, key, state, size, md5, now, f) {
+	return db
+		.prepare(
+			`INSERT INTO deliveries (job, kind, lang, rev, key, state, ref, at, size, md5)
+			 SELECT ?, 'r2', '', ?, ?, ?, ?, ?, ?, ? FROM jobs WHERE id = ? AND ${f.sql}
+			 ON CONFLICT (job, kind, lang, rev) DO UPDATE SET key = excluded.key, state = excluded.state, ref = excluded.ref, at = excluded.at, size = excluded.size, md5 = excluded.md5`,
+		)
+		.bind(job.id, rev, key, state, key, now, size, md5, job.id, ...f.args);
+}
+
 async function writeReceipt(db, job, rev, key, state, size, md5, now, extra = () => []) {
 	const f = S.fenceSql(job, ['delivering']);
-	const rs = await db.batch([
-		db
-			.prepare(
-				`INSERT INTO deliveries (job, kind, lang, rev, key, state, ref, at, size, md5)
-				 SELECT ?, 'r2', '', ?, ?, ?, ?, ?, ?, ? FROM jobs WHERE id = ? AND ${f.sql}
-				 ON CONFLICT (job, kind, lang, rev) DO UPDATE SET key = excluded.key, state = excluded.state, ref = excluded.ref, at = excluded.at, size = excluded.size, md5 = excluded.md5`,
-			)
-			.bind(job.id, rev, key, state, key, now, size, md5, job.id, ...f.args),
-		...extra(f),
-	]);
+	const rs = await db.batch([receiptStmt(db, job, rev, key, state, size, md5, now, f), ...extra(f)]);
 	if (!rs[0].meta.changes) throw S.staleEpoch();
+}
+
+// R2 aborts a multipart upload left open for 7 days; leave a day of margin.
+export const UPLOAD_MAX_AGE = 6 * 24 * 3600 * 1000;
+
+/** R2 says the multipart upload no longer exists (aborted by its lifecycle rule, or by us). */
+const isGone = (e) => /10024|NoSuchUpload|multipart upload does not exist|upload.*(not found|aborted)/i.test(String(e?.message ?? e));
+
+/** The rows of a dead upload go (fenced); the runner is told to start the video again. */
+async function uploadGone(db, job, rev) {
+	await db.batch(clearRows(job, rev, db)(S.fenceSql(job, ['delivering'])));
+	return new HttpError(410, 'the stored upload expired: start the video upload again', 'upload_gone');
 }
 
 function clearRows(job, rev, db) {
@@ -89,8 +102,8 @@ export async function startVideo(request, env, runner, id, now) {
 		if (up) await abortUpload(env, up);
 		return json({ done: true, key, size, md5 });
 	}
-	if (up && !(up.size === size && up.md5 === md5 && up.r2_key === r2k)) {
-		// The file changed (re-rendered): the old pieces are of no use.
+	if (up && (!(up.size === size && up.md5 === md5 && up.r2_key === r2k) || now - up.created_at > UPLOAD_MAX_AGE)) {
+		// The file changed (re-rendered), or the upload is old enough that R2 may have dropped it.
 		await abortUpload(env, up);
 		await db.batch([db.prepare('DELETE FROM video_parts WHERE job = ? AND rev = ?').bind(id, rev), db.prepare('DELETE FROM video_uploads WHERE job = ? AND rev = ?').bind(id, rev)]);
 		up = null;
@@ -98,17 +111,24 @@ export async function startVideo(request, env, runner, id, now) {
 	if (!up) {
 		const mp = await env.MEDIA.createMultipartUpload(r2k, { customMetadata: { epoch: String(job.epoch), md5 }, httpMetadata: { contentType: 'video/mp4' } });
 		const f = S.fenceSql(job, ['delivering']);
+		// One transaction, every statement fenced: if the lease is lost, none of it lands (no row
+		// pointing at an upload we abort below).
+		let rs;
 		try {
-			await db.batch([
-				db.prepare('DELETE FROM video_parts WHERE job = ? AND rev = ?').bind(id, rev),
+			rs = await db.batch([
+				db.prepare(`DELETE FROM video_parts WHERE job = ? AND rev = ? AND ${f.sql}`).bind(id, rev, ...f.args),
 				db
-					.prepare(`INSERT OR REPLACE INTO video_uploads (job, rev, upload_id, r2_key, size, md5, part_size) SELECT ?,?,?,?,?,?,? FROM jobs WHERE id = ? AND ${f.sql}`)
-					.bind(id, rev, mp.uploadId, r2k, size, md5, Number(env.VIDEO_PART_SIZE) || OUT_PART, id, ...f.args),
+					.prepare(`INSERT OR REPLACE INTO video_uploads (job, rev, upload_id, r2_key, size, md5, part_size, created_at) SELECT ?,?,?,?,?,?,?,? FROM jobs WHERE id = ? AND ${f.sql}`)
+					.bind(id, rev, mp.uploadId, r2k, size, md5, Number(env.VIDEO_PART_SIZE) || OUT_PART, now, id, ...f.args),
+				receiptStmt(db, job, rev, key, 'intent', size, md5, now, f),
 			]);
-			await writeReceipt(db, job, rev, key, 'intent', size, md5, now);
 		} catch (e) {
 			await abortUpload(env, { r2_key: r2k, upload_id: mp.uploadId });
 			throw e;
+		}
+		if (!rs[1].meta.changes || !rs[2].meta.changes) {
+			await abortUpload(env, { r2_key: r2k, upload_id: mp.uploadId });
+			throw S.staleEpoch();
 		}
 		up = await db.prepare('SELECT * FROM video_uploads WHERE job = ? AND rev = ?').bind(id, rev).first();
 		if (!up || up.upload_id !== mp.uploadId) {
@@ -137,7 +157,13 @@ export async function putVideoPart(request, env, runner, id, n) {
 	if (buf.byteLength !== want) throw new HttpError(400, `part ${n} must be ${want} bytes`);
 	const got = await md5hex(buf);
 	if (got !== claimed) throw new HttpError(422, `part ${n} arrived damaged (checksum differs): send it again`, 'part_md5');
-	const part = await env.MEDIA.resumeMultipartUpload(up.r2_key, up.upload_id).uploadPart(n, buf);
+	let part;
+	try {
+		part = await env.MEDIA.resumeMultipartUpload(up.r2_key, up.upload_id).uploadPart(n, buf);
+	} catch (e) {
+		if (isGone(e)) throw await uploadGone(db, job, rev);
+		throw e;
+	}
 	const f = S.fenceSql(job, ['delivering']);
 	const r = await db
 		.prepare(
@@ -170,7 +196,13 @@ export async function completeVideo(request, env, runner, id, now) {
 		const missing = [];
 		for (let i = 1; i <= want; i++) if (!results.some((p) => p.n === i)) missing.push(i);
 		if (missing.length) throw new HttpError(409, `parts missing: ${missing.slice(0, 20).join(',')}`, 'missing_parts');
-		const done = await env.MEDIA.resumeMultipartUpload(up.r2_key, up.upload_id).complete(results.map((p) => ({ partNumber: p.n, etag: p.etag })));
+		let done;
+		try {
+			done = await env.MEDIA.resumeMultipartUpload(up.r2_key, up.upload_id).complete(results.map((p) => ({ partNumber: p.n, etag: p.etag })));
+		} catch (e) {
+			if (isGone(e)) throw await uploadGone(db, job, rev);
+			throw e;
+		}
 		const size = done?.size ?? (await env.MEDIA.head(up.r2_key))?.size;
 		if (size !== up.size) {
 			await env.MEDIA.delete(up.r2_key);
@@ -194,8 +226,12 @@ export async function latestVideo(db, job) {
 /** Delete the stored videos of a finished job (the receipts stay, marked deleted). */
 export async function deleteVideos(env, id, now) {
 	const db = env.DB;
-	const { results } = await db.prepare(`SELECT rev, key FROM deliveries WHERE job = ? AND kind = 'r2' AND state = 'done'`).bind(id).all();
+	// Receipts first, guarded by the job being done; only the objects whose receipts this
+	// statement changed are deleted, so a restyle that just re-delivered keeps its file.
+	const { results } = await db
+		.prepare(`UPDATE deliveries SET state = 'deleted', at = ? WHERE job = ? AND kind = 'r2' AND state = 'done' AND EXISTS (SELECT 1 FROM jobs WHERE id = ? AND state = 'done') RETURNING key`)
+		.bind(now, id, id)
+		.all();
 	for (const d of results) await env.MEDIA.delete(r2Of(id, d.key));
-	const r = await db.prepare(`UPDATE deliveries SET state = 'deleted', at = ? WHERE job = ? AND kind = 'r2' AND state = 'done' AND EXISTS (SELECT 1 FROM jobs WHERE id = ? AND state = 'done')`).bind(now, id, id).run();
-	return { deleted: results.length, changed: r.meta.changes };
+	return { deleted: results.length, changed: results.length };
 }

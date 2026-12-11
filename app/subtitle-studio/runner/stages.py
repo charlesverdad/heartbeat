@@ -455,10 +455,21 @@ def bytes_md5(data):
     return hashlib.md5(data).hexdigest()
 
 
-def r2_upload(jc, path, name, md5, part_retries=3):
+def r2_upload(jc, path, name, md5, part_retries=3, restarts=1):
     """Upload the finished video to the website's own storage, in resumable parts. The Worker
     verifies each part's MD5 before storing it and reports which parts it already holds, so a
     runner that restarts mid-upload sends only what is missing. Returns {key, size, md5}."""
+    try:
+        return _r2_upload(jc, path, name, md5, part_retries)
+    except ApiError as e:
+        # 410 upload_gone: R2 dropped the multipart (7-day expiry). The Worker cleared its rows;
+        # start the video again, once.
+        if e.status == 410 and "upload_gone" in str(e.body) and restarts > 0:
+            return r2_upload(jc, path, name, md5, part_retries, restarts - 1)
+        raise
+
+
+def _r2_upload(jc, path, name, md5, part_retries):
     size = os.path.getsize(path)
     s = jc.video_start(name, size, md5)
     if s.get("done"):

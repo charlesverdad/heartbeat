@@ -259,3 +259,80 @@ test('a runner reports what it can deliver; the page learns of Drive only while 
 	j = await call('GET', `/api/jobs/${ID}`);
 	assert.deepEqual(j.body.delivers, ['drive', 'r2']);
 });
+
+test('a lease lost while the upload is opened leaves no upload row and no receipt, and the multipart is aborted', async () => {
+	const { env, start } = await setup();
+	const real = env.MEDIA.createMultipartUpload;
+	env.MEDIA.createMultipartUpload = async (...a) => {
+		const mp = await real(...a);
+		env.DB._db.exec(`UPDATE jobs SET epoch = epoch + 1, runner = 'mac2'`);
+		return mp;
+	};
+	const s = await start();
+	assert.equal(s.status, 409);
+	assert.equal(s.body.code, 'stale_epoch');
+	assert.equal(env.DB._db.prepare('SELECT count(*) n FROM video_uploads').get().n, 0);
+	assert.equal(env.DB._db.prepare('SELECT count(*) n FROM deliveries').get().n, 0);
+	assert.equal(env.MEDIA._uploads.size, 0, 'the orphan multipart was aborted');
+});
+
+test('a multipart R2 has dropped: part and complete answer 410 upload_gone and clear the rows; start opens a new one', async () => {
+	const { env, start, part, complete } = await setup();
+	await start();
+	await part(1);
+	env.MEDIA._uploads.clear(); // R2's 7-day lifecycle abort
+	const p = await part(2);
+	assert.equal(p.status, 410);
+	assert.equal(p.body.code, 'upload_gone');
+	assert.equal(env.DB._db.prepare('SELECT count(*) n FROM video_uploads').get().n, 0);
+	assert.equal(env.DB._db.prepare('SELECT count(*) n FROM video_parts').get().n, 0);
+	const again = await start();
+	assert.deepEqual(again.body.have, {}, 'restarts from nothing');
+	for (const n of [1, 2, 3, 4]) assert.equal((await part(n)).status, 200);
+	env.MEDIA._uploads.clear();
+	const c = await complete();
+	assert.equal(c.status, 410);
+	assert.equal(c.body.code, 'upload_gone');
+	assert.equal(env.DB._db.prepare('SELECT count(*) n FROM video_uploads').get().n, 0);
+	// Fenced: a stale runner's 410 path does not clear the new holder's rows.
+	await start();
+	env.MEDIA._uploads.clear();
+	env.DB._db.exec(`UPDATE jobs SET epoch = epoch + 1, runner = 'mac2'`);
+	assert.equal((await part(1, 3)).status, 409);
+	assert.equal(env.DB._db.prepare('SELECT count(*) n FROM video_uploads').get().n, 1);
+});
+
+test('start: an upload row older than 6 days is aborted and replaced', async () => {
+	const { env, start, part } = await setup();
+	await start();
+	await part(1);
+	const old = env.DB._db.prepare('SELECT upload_id FROM video_uploads').get().upload_id;
+	env.DB._db.exec('UPDATE video_uploads SET created_at = -1000000000');
+	const s = await start();
+	assert.equal(s.status, 200);
+	const row = env.DB._db.prepare('SELECT upload_id FROM video_uploads').get();
+	assert.notEqual(row.upload_id, old);
+	assert.deepEqual(s.body.have, {});
+	assert.equal(env.MEDIA._uploads.has(old), false);
+});
+
+test('delete: receipts are marked first, and an object whose receipt is not done is kept', async () => {
+	const { call, env } = await uploaded();
+	env.DB._db.exec(`UPDATE jobs SET state = 'done'`);
+	// The receipt is no longer 'done' by the time delete runs (a re-render took it over): its object stays.
+	env.DB._db.exec(`UPDATE deliveries SET state = 'intent'`);
+	const r = await call('DELETE', `/api/jobs/${ID}/video`);
+	assert.equal(r.body.deleted, 0);
+	assert.equal(env.MEDIA._store.has(KEY), true);
+	// The receipt already reads 'deleted' when R2 is asked to delete.
+	env.DB._db.exec(`UPDATE deliveries SET state = 'done'`);
+	let seen;
+	const realDel = env.MEDIA.delete;
+	env.MEDIA.delete = async (k) => {
+		seen = env.DB._db.prepare(`SELECT state FROM deliveries WHERE kind = 'r2'`).get().state;
+		return realDel(k);
+	};
+	const r2 = await call('DELETE', `/api/jobs/${ID}/video`);
+	assert.equal(r2.body.deleted, 1);
+	assert.equal(seen, 'deleted');
+});

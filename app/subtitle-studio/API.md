@@ -95,6 +95,8 @@ the page. All three calls need the job to be in `delivering` and held by the cal
 | PUT | `/api/runner/jobs/:id/video/parts/:n` | bytes; headers `X-Epoch`, `X-Part-MD5`, `Content-Length` | `{n, etag, md5}`. Every part is exactly `part_size` bytes except the last. The Worker computes the MD5 of what arrived; a mismatch is 422 `part_md5` and nothing is stored (send the part again). A part may be sent again |
 | POST | `/api/runner/jobs/:id/video/complete` | `{epoch}` | Stitches the parts (409 `missing_parts` lists the gaps), checks the size, writes the receipt and returns `{ok, key, size, md5}`. Repeating it after success is harmless |
 
+R2 drops a multipart upload left open for 7 days. If R2 no longer knows the upload, the part and complete calls clear the stored rows (fenced) and answer `410 upload_gone`; the runner calls `POST .../video` again and sends the file from the start (once; a second 410 fails the stage). `POST .../video` itself abandons an upload row older than 6 days and opens a new one. Opening the upload and writing its `intent` receipt are one transaction, so a lost lease leaves nothing behind. Deleting a finished video marks the receipts `deleted` first and removes only the objects whose receipts that statement changed.
+
 The receipt is a `deliveries` row `(job, 'r2', '', rev)` with `key`, `size`, `md5`; its state is
 `intent` while uploading, `done` once complete, and `deleted` after the page removed the file.
 It is written only by these calls: the generic `/delivery` call refuses `kind:'r2'`. The whole-file

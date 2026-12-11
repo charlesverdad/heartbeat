@@ -113,15 +113,22 @@ export function fakeR2() {
 		},
 		resumeMultipartUpload(key, uploadId) {
 			const up = uploads.get(uploadId);
+			// R2's error for an upload it no longer has (aborted, or expired by lifecycle).
+			const alive = () => {
+				if (!up) throw new Error('The specified multipart upload does not exist. (10024)');
+				return up;
+			};
 			return {
 				async uploadPart(n, body) {
-					up.parts.set(n, await bytes(body));
+					alive().parts.set(n, await bytes(body));
 					return { partNumber: n, etag: 'e' + n };
 				},
 				async abort() {
+					alive();
 					uploads.delete(uploadId);
 				},
 				async complete(parts) {
+					alive();
 					const chunks = parts.sort((a, b) => a.partNumber - b.partNumber).map((p) => up.parts.get(p.partNumber));
 					const total = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
 					let o = 0;
