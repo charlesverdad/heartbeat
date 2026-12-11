@@ -284,7 +284,8 @@ async function check(root, ctx) {
 
 	const problems = (qa.issues || []).length;
 	const driveOn = (ctx.delivers || []).includes('drive');
-	const r2On = !(ctx.delivers || []).length || ctx.delivers.includes('r2'); // nobody online: the default
+	const localOn = !(ctx.delivers || []).length || ctx.delivers.includes('local'); // nobody online: the default
+	const r2On = (ctx.delivers || []).includes('r2');
 	root.replaceChildren(
 		...[
 		h('section', { class: 'intro' }, h('h1', { text: 'Check and send' }), h('p', { text: 'The translation is done. Glance at the lines the AI was unsure of, choose where the video goes, and we’ll make it.' })),
@@ -306,12 +307,13 @@ async function check(root, ctx) {
 				h('h2', { text: 'Where should it go?' }),
 					// Where it goes is set up on the church computer, so these rows show what is on (the runner
 					// reports it). They are not switches. Download from this page is the default.
-					h('section', { class: 'dest', 'aria-labelledby': 'gd' }, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: r2On, disabled: true }), h('span', {}, h('b', { id: 'gd', text: 'Download from this page' }), h('span', { class: 'hint', text: r2On ? 'A video file with the subtitles burned in. It is kept here and you download it when it is ready. Only people signed in to this site can get it.' : 'Not switched on at the church computer.' })))),
-					h('section', { class: 'dest', 'aria-labelledby': 'dv' }, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: driveOn, disabled: true }), h('span', {}, h('b', { id: 'dv', text: 'Google Drive' }), h('span', { class: 'hint', text: driveOn ? 'Also copied to the church’s Translated Sermons folder in Google Drive.' : 'Not set up on the church computer, so the video is not copied to Drive.' })))),
+					h('section', { class: 'dest', 'aria-labelledby': 'lc' }, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: localOn, disabled: true }), h('span', {}, h('b', { id: 'lc', text: 'Saved on the church computer' }), h('span', { class: 'hint', text: localOn ? `A video file with the subtitles burned in, saved in ${ctx.localDir ? 'the folder ' + ctx.localDir : 'the Subtitled Sermons folder in Movies'} on the church computer. Nothing is uploaded anywhere.` : 'Not switched on at the church computer.' })))),
+						r2On ? h('section', { class: 'dest', 'aria-labelledby': 'gd' }, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: true, disabled: true }), h('span', {}, h('b', { id: 'gd', text: 'Download from this page' }), h('span', { class: 'hint', text: 'Also kept on this website, so you can download it here. Only people signed in to this site can get it.' })))) : null,
+					driveOn ? h('section', { class: 'dest', 'aria-labelledby': 'dv' }, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: true, disabled: true }), h('span', {}, h('b', { id: 'dv', text: 'Google Drive' }), h('span', { class: 'hint', text: 'Also copied to the church’s Translated Sermons folder in Google Drive.' })))) : null,
 				h(
 					'section',
 					{ class: 'dest', 'aria-labelledby': 'yt' },
-					h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: job.source_kind === 'youtube', disabled: true }), h('span', {}, h('b', { id: 'yt', text: 'Subtitle tracks on YouTube' }), h('span', { class: 'hint', text: job.source_kind === 'youtube' ? 'Added to the YouTube video as drafts: nothing is public until you publish them. Viewers pick one language with the CC button, one at a time, in YouTube’s own style.' : 'Only for videos that came from a YouTube link. A Drive recording’s timing may not match the copy on YouTube.' }))),
+					h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: job.source_kind === 'youtube', disabled: true }), h('span', {}, h('b', { id: 'yt', text: 'Subtitle tracks on YouTube' }), h('span', { class: 'hint', text: job.source_kind === 'youtube' ? 'Added to the YouTube video as drafts: nothing is public until you publish them. Viewers pick one language with the CC button, one at a time, in YouTube’s own style.' : 'Only for videos that came from a YouTube link. A recording’s timing may not match the copy on YouTube.' }))),
 				),
 				problems ? h('div', { class: 'note' }, h('span', { text: `The last check found ${problems} ${problems === 1 ? 'problem' : 'problems'}. If one is still there when the video is made, it comes back here.` })) : null,
 				err,
@@ -330,7 +332,7 @@ async function check(root, ctx) {
 
 const SEND_STAGES = [
 	['rendering', 'Making the video', 'About 10 minutes for a long sermon. The church computer burns the subtitles in.'],
-	['delivering', 'Saving it', 'Storing the video here so you can download it, and copying it to Google Drive if that is set up. Each piece is checked as it goes.'],
+	['delivering', 'Saving it', 'Saving the video on the church computer. The copy is checked against the original before it gets its final name.'],
 	['publishing', 'Publishing the tracks', 'Making the YouTube subtitle tracks public.'],
 ];
 
@@ -388,6 +390,10 @@ function done(root, ctx) {
 
 	const err = h('p', { class: 'warnline', role: 'alert' });
 	const where = d.drive ? driveWhere(d.drive) : null;
+	// A file saved on the church computer: the folder and the name, as the runner reported them.
+	const localPath = typeof d.local === 'string' ? d.local : null;
+	const localName = localPath ? localPath.split('/').pop() : null;
+	const localFolder = localPath ? localPath.slice(0, localPath.length - localName.length).replace(/\/$/, '') || '/' : null;
 	const copy = h('button', { type: 'button', class: 'btn small' }, 'Copy name');
 	copy.addEventListener('click', async () => {
 		try {
@@ -422,7 +428,7 @@ function done(root, ctx) {
 	const videoPanel = h('section', { class: 'panel', 'aria-labelledby': 'dl' });
 	let video = ctx.video;
 	function drawVideo(confirming) {
-		videoPanel.hidden = !video && !!d.drive && !d.r2; // a Drive-only delivery has no video here
+		videoPanel.hidden = !video && (!!d.drive || !!localPath) && !d.r2; // saved elsewhere: nothing stored here
 		const kids = [h('h2', { id: 'dl', text: 'Download video' })];
 		if (!video) {
 			kids.push(h('p', { class: 'sub', text: d.r2 ? 'This video was deleted from this page. To get it again, change the style below and make it again.' : 'No video is stored on this page for this job.' }));
@@ -475,9 +481,21 @@ function done(root, ctx) {
 			h(
 				'div',
 				{ class: 'main' },
-				videoPanel,
-				d.drive
-					? h(
+				localPath
+						? h(
+								'section',
+								{ class: 'panel', 'aria-labelledby': 'lcd' },
+								h('h2', { id: 'lcd', text: 'Saved on the church computer' }),
+								h('p', { class: 'hint', text: 'In the folder:' }),
+								h('div', { class: 'copyline' }, h('code', { text: localFolder })),
+								h('p', { class: 'hint', text: 'File name:' }),
+								h('div', { class: 'copyline' }, h('code', { text: localName }), h('button', { type: 'button', class: 'btn small', onclick: async () => { try { await navigator.clipboard.writeText(localName); toast('Copied the file name.'); } catch { toast('Could not copy. Select the name and copy it.', true); } } }, 'Copy name')),
+								h('p', { class: 'hint', text: 'The subtitles are burned in, so it plays anywhere. Nothing was uploaded: the file is only on the church computer.' }),
+						  )
+						: null,
+					videoPanel,
+					d.drive
+						? h(
 							'section',
 							{ class: 'panel', 'aria-labelledby': 'dr' },
 							h('h2', { id: 'dr', text: 'Google Drive' }),

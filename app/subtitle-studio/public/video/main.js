@@ -3,9 +3,11 @@
 //   #/                  home: which service, and recent videos
 //   #/job/<id>          the screen that fits the job's state
 //   #/job/<id>/<step>   video | english (only while the English is open)
+//   #/setup             set up the church computer: runner keys and the installer
 import { api, say } from './api.js';
 import { h, toast } from './ui.js';
 import { mountHome } from './pick.js';
+import { mountSetup } from './setup.js';
 import { mountVideo } from './video.js';
 import { mountEnglish } from './english.js';
 import { mountLook } from './look.js';
@@ -28,7 +30,8 @@ const ctx = {
 	job: null,
 	online: false,
 	lowDisk: false, // the online church computer says it is nearly out of disk
-	delivers: [], // where an online runner can send finished videos: "r2", "drive"
+	delivers: [], // where an online runner can send finished videos: "local", "r2", "drive"
+	localDir: null, // the folder on the church computer where finished videos are saved
 	video: null, // the stored video, once delivered: {name, size, key, current}
 	go: (hash) => (location.hash = hash),
 	/** Refetch the job now (after an action) and re-render if its state moved. */
@@ -77,7 +80,7 @@ function apply(job, online, more) {
 	if (!prev || prev.id !== job.id) return;
 	ctx.job = job;
 	ctx.online = online;
-	if (more) (ctx.delivers = more.delivers || []), (ctx.video = more.video || null), (ctx.lowDisk = !!more.runner_low_disk);
+	if (more) (ctx.delivers = more.delivers || []), (ctx.localDir = more.local_dir || null), (ctx.video = more.video || null), (ctx.lowDisk = !!more.runner_low_disk);
 	if (prev.state !== job.state || prev.failed_stage !== job.failed_stage) handle();
 	else view?.mod?.update?.(ctx);
 }
@@ -91,8 +94,20 @@ async function handle() {
 	clearTimeout(timer);
 	const parts = location.hash.replace(/^#\/?/, '').split('/');
 	document.querySelector('.toast')?.remove();
-	onHome = parts[0] !== 'job' || !parts[1];
+		onHome = (parts[0] !== 'job' || !parts[1]) && parts[0] !== 'setup';
 	drawUpload();
+	if (parts[0] === 'setup') {
+		view?.mod?.destroy?.();
+		view = null;
+		ctx.job = null;
+		stepsEl.replaceChildren(h('span', { 'aria-current': 'page' }, 'Set up the church computer'));
+		const root = h('div');
+		app.replaceChildren(root);
+		const mod = await mountSetup(root, ctx);
+		if (superseded()) return mod?.destroy?.();
+		view = { key: 'setup', mod };
+		return;
+	}
 	if (onHome) {
 		view?.mod?.destroy?.();
 		view = null;
@@ -127,6 +142,7 @@ async function handle() {
 		ctx.online = r.runner_online;
 		ctx.lowDisk = !!r.runner_low_disk;
 		ctx.delivers = r.delivers || [];
+		ctx.localDir = r.local_dir || null;
 		ctx.video = r.video || null;
 	}
 	const name = pickView(ctx.job, parts[2]);

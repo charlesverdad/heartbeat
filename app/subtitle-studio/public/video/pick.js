@@ -1,6 +1,6 @@
 // Home: "Which service?" (Drive recording, upload, or YouTube link) and the recent videos.
 import { api, say } from './api.js';
-import { h, icon, fmtSize, fmtDate, toast, progressBar, setProgress, STATE_WORDS } from './ui.js';
+import { h, icon, fmtSize, fmtDate, fmtLong, toast, progressBar, setProgress, STATE_WORDS } from './ui.js';
 import { beginUpload, currentUpload, onUpload, dismissUpload } from './upload.js';
 
 const YT = /(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:.*&)?v=|live\/|embed\/|shorts\/))([A-Za-z0-9_-]{11})/;
@@ -23,6 +23,9 @@ export async function mountHome(root, ctx) {
 	const lowDisk = online && runners.filter((r) => r.online).every((r) => r.low_disk);
 	// Newest first: the runner lists Drive, but don't trust its order.
 	const items = [...recs.items].sort((a, b) => String(b.modified).localeCompare(String(a.modified)));
+	// The recordings come from a folder on the church computer, or from Drive when it is set up that way.
+	const local = items.length ? items[0].kind === 'local' : false;
+	const place = local ? 'the church computer' : 'Drive';
 
 	let option = items.length ? 'newest' : 'upload';
 	let busy = false;
@@ -31,7 +34,7 @@ export async function mountHome(root, ctx) {
 	const date = h('input', { type: 'date', id: 'date' });
 	const ytUrl = h('input', { type: 'url', id: 'yt', placeholder: 'https://www.youtube.com/watch?v=…', autocomplete: 'off' });
 	const file = h('input', { type: 'file', id: 'file', accept: '.mp4,.mov,.m4v,.mkv,video/mp4,video/quicktime' });
-	const pickSel = h('select', { id: 'other', 'aria-label': 'Recording on Drive' }, items.map((it, i) => h('option', { value: it.id, text: `${it.name}${it.size ? ' · ' + fmtSize(it.size) : ''}` + (i === 0 ? ' (newest)' : '') })));
+	const pickSel = h('select', { id: 'other', 'aria-label': local ? 'Recording on the church computer' : 'Recording on Drive' }, items.map((it, i) => h('option', { value: it.id, text: `${it.name}${it.size ? ' · ' + fmtSize(it.size) : ''}` + (i === 0 ? ' (newest)' : '') })));
 	const err = h('p', { class: 'warnline', role: 'alert' });
 	const go = h('button', { type: 'button', class: 'btn primary' }, 'Next: get the English ready', icon('arrow', 18));
 	const upBar = progressBar(0);
@@ -60,13 +63,13 @@ export async function mountHome(root, ctx) {
 	const opts = {
 		drive: h('div', { class: 'opt', hidden: true }, h('label', { class: 'field', for: 'other' }, 'Recording', pickSel)),
 		upload: h('div', { class: 'opt', hidden: true }, h('label', { class: 'field', for: 'file' }, 'Video file', file), upBox),
-		youtube: h('div', { class: 'opt', hidden: true }, h('label', { class: 'field', for: 'yt' }, 'YouTube link', ytUrl), h('p', { class: 'hint', text: 'It can fail if YouTube refuses the church computer. An upload or a Drive recording is more reliable.' })),
+		youtube: h('div', { class: 'opt', hidden: true }, h('label', { class: 'field', for: 'yt' }, 'YouTube link', ytUrl), h('p', { class: 'hint', text: 'It can fail if YouTube refuses the church computer. An upload or a recording on the church computer is more reliable.' })),
 	};
 
 	const newest = items[0];
 	const cardsDef = [
-		['newest', newest ? newest.name : 'Newest recording on Drive', newest ? `Stream recording on the HBC Media drive${newest.size ? ' · ' + fmtSize(newest.size) : ''}${newest.modified ? ' · ' + fmtDate(isoDay(newest.modified)) : ''}` : 'Nothing found yet. The church computer lists the Drive folder when it is on.', newest ? 'Newest' : null, !newest],
-		['drive', 'Another recording on Drive', items.length > 1 ? 'Pick any video in the shared drive' : 'No other recordings found', null, items.length < 2],
+		['newest', newest ? newest.name : 'Newest recording on the church computer', newest ? `${local ? 'Saved on the church computer' + (recs.folder ? ' in ' + recs.folder : '') : 'Stream recording on the HBC Media drive'}${newest.size ? ' · ' + fmtSize(newest.size) : ''}${newest.duration ? ' · ' + fmtLong(newest.duration) : ''}${newest.modified ? ' · ' + fmtDate(isoDay(newest.modified)) : ''}` : `Nothing found yet. The church computer looks in ${recs.folder || 'its recordings folder'} while it is on.`, newest ? 'Newest' : null, !newest],
+		['drive', `Another recording on ${place}`, items.length > 1 ? (local ? 'Pick any video in the recordings folder' : 'Pick any video in the shared drive') : 'No other recordings found', null, items.length < 2],
 		['upload', 'Upload a video file', 'MP4 or MOV, for example one downloaded from YouTube Studio', null, false],
 		['youtube', 'A YouTube link from our channel', 'Fetched by the church computer, so it needs to be switched on', null, false],
 	];
@@ -98,7 +101,7 @@ export async function mountHome(root, ctx) {
 		if (option === 'newest' || option === 'drive') {
 			const it = driveItem();
 			if (!it) return void (err.textContent = 'Choose a recording.');
-			source = { kind: 'drive', id: it.id };
+			source = { kind: it.kind === 'local' ? 'local' : 'drive', id: it.id };
 		} else if (option === 'youtube') {
 			const m = YT.exec(ytUrl.value.trim()) || (/^[A-Za-z0-9_-]{11}$/.test(ytUrl.value.trim()) ? [0, ytUrl.value.trim()] : null);
 			if (!m) return void (err.textContent = "That doesn't look like a YouTube video link.");
@@ -170,7 +173,7 @@ export async function mountHome(root, ctx) {
 		? h('p', { class: 'hint', text: 'It is nearly out of disk space, so new videos wait until space is cleared. Nothing is lost.' })
 		: online
 			? null
-			: h('p', { class: 'hint', text: 'Videos from Drive, uploads and YouTube links all wait for it. Pick one anyway: it starts by itself once the computer is switched on.' });
+			: h('p', { class: 'hint', text: 'Recordings, uploads and YouTube links all wait for it. Pick one anyway: it starts by itself once the computer is switched on.' });
 
 	const recent = jobs.length
 		? h(
@@ -200,7 +203,7 @@ export async function mountHome(root, ctx) {
 		h(
 			'div',
 			{ class: 'view' },
-			h('section', { class: 'intro' }, h('h1', { text: 'Which service?' }), h('p', { text: "Start from the recording the streaming computer saved to Drive: it's sharper than YouTube's copy and there's nothing to download. Subtitles are usually ready within an hour or two, including your checks." })),
+			h('section', { class: 'intro' }, h('h1', { text: 'Which service?' }), h('p', { text: "Start from the recording the streaming computer saved: it's sharper than YouTube's copy and there's nothing to download. Subtitles are usually ready within an hour or two, including your checks." })),
 			loadError ? h('div', { class: 'note problem', role: 'alert', text: loadError }) : null,
 			h(
 				'div',
@@ -219,7 +222,7 @@ export async function mountHome(root, ctx) {
 				h(
 					'aside',
 					{},
-					h('section', { class: 'well', 'aria-label': 'The church computer' }, runnerPill, runnerNote, h('p', { class: 'hint', text: 'The English transcript is ready in about 5 minutes once it starts. Then you pick where the sermon starts and ends.' })),
+					h('section', { class: 'well', 'aria-label': 'The church computer' }, runnerPill, runnerNote, h('p', { class: 'hint', text: 'The English transcript is ready in about 5 minutes once it starts. Then you pick where the sermon starts and ends.' }), h('p', { class: 'hint' }, h('a', { href: '#/setup' }, 'Set up the church computer'))),
 					err,
 					go,
 				),
