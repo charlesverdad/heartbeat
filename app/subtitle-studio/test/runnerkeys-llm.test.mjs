@@ -1,0 +1,409 @@
+// Runner keys made on the website, the Worker-side LLM proxy, local recordings and receipts,
+// the installer downloads, and two upload/expiry fixes from the security check.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { route } from '../src/worker.mjs';
+import { sha256hex, HttpError } from '../src/util.mjs';
+import { DAY_MS } from '../src/limits.mjs';
+import { MAX_COMPLETION_TOKENS } from '../src/llm.mjs';
+import { env as makeEnv, ORIGIN } from './fakes.mjs';
+
+const SECRET = 'test-secret-abcdefghijklmnop';
+const LOCAL = 'local-0123456789abcdef0123456789abcdef';
+
+async function setup(vars = {}) {
+	const env = makeEnv({ MIN_RUNNER_VERSION: '0.4.0', ...vars });
+	await env.DB.prepare('INSERT INTO runners (name, token_hash) VALUES (?, ?)').bind('mini', await sha256hex(SECRET)).run();
+	let clock = 1_000_000_000_000;
+	const call = async (method, path, body, { runner, token, headers = {}, origin = ORIGIN } = {}) => {
+		const h = { ...headers };
+		if (runner) h.authorization = `Bearer ${token || 'mini.' + SECRET}`;
+		else if (method !== 'GET' && origin) h.origin = origin;
+		if (body !== undefined) h['content-type'] = 'application/json';
+		const req = new Request(ORIGIN + '/video' + path, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) });
+		try {
+			const res = await route(req, env, {}, clock);
+			const text = await res.text();
+			return { status: res.status, headers: res.headers, body: text ? (res.headers.get('content-type')?.includes('json') ? JSON.parse(text) : text) : null };
+		} catch (e) {
+			if (e instanceof HttpError) return { status: e.status, body: { error: e.message, code: e.code } };
+			throw e;
+		}
+	};
+	return { env, call, tick: (ms) => (clock += ms), now: () => clock };
+}
+
+// ------------------------------------------------------------ runner keys
+
+test('create key: the token is shown once, only its hash is stored, and it works as a runner key', async () => {
+	const { env, call } = await setup();
+	const r = await call('POST', '/api/runners', { name: 'church-mini' });
+	assert.equal(r.status, 201);
+	const { name, token } = r.body;
+	assert.equal(name, 'church-mini');
+	const m = /^church-mini\.([A-Za-z0-9_-]{43})$/.exec(token);
+	assert.ok(m, 'name.secret with 32 random bytes as base64url');
+	const row = await env.DB.prepare('SELECT * FROM runners WHERE name = ?').bind('church-mini').first();
+	assert.equal(row.token_hash, await sha256hex(m[1]));
+	assert.ok(!JSON.stringify(row).includes(m[1]), 'the secret itself is not stored');
+	assert.equal(row.created_by, 'dev@localhost');
+	// It authenticates as a runner.
+	assert.equal((await call('GET', '/api/runner/self', undefined, { runner: true, token })).status, 200);
+	// Listing never shows the token or its hash.
+	const list = await call('GET', '/api/runners');
+	const mine = list.body.runners.find((x) => x.name === 'church-mini');
+	assert.ok(mine && !('token_hash' in mine) && !JSON.stringify(list.body).includes(m[1]));
+	// Two keys differ.
+	const r2 = await call('POST', '/api/runners', { name: 'second' });
+	assert.notEqual(r2.body.token.split('.')[1], m[1]);
+});
+
+test('create key: names are validated and unique among active keys', async () => {
+	const { call } = await setup();
+	for (const bad of ['', 'Has Space', '../x', 'a'.repeat(41), '-lead']) assert.equal((await call('POST', '/api/runners', { name: bad })).status, 400, bad);
+	assert.equal((await call('POST', '/api/runners', { name: 'mini' })).body.code, 'name_taken');
+	assert.equal((await call('POST', '/api/runners', {})).status, 201, 'default name');
+});
+
+test('create key: at most 5 active, revoking frees a slot, and a revoked name can be used again', async () => {
+	const { env, call } = await setup();
+	for (let i = 0; i < 4; i++) assert.equal((await call('POST', '/api/runners', { name: `r${i}` })).status, 201); // mini + 4 = 5
+	const over = await call('POST', '/api/runners', { name: 'r9' });
+	assert.equal(over.status, 409);
+	assert.equal(over.body.code, 'runner_limit');
+	assert.equal((await call('DELETE', '/api/runners/r0')).status, 200);
+	const again = await call('POST', '/api/runners', { name: 'r0' });
+	assert.equal(again.status, 201);
+	// The old token is dead, the new one lives.
+	assert.equal((await call('POST', '/api/runners', { name: 'r8' })).body.code, 'runner_limit');
+	assert.equal((await env.DB.prepare('SELECT COUNT(*) n FROM runners WHERE revoked = 0').first()).n, 5);
+});
+
+test('revoke: the key stops working at once; unknown names are 404', async () => {
+	const { call } = await setup();
+	const { token } = (await call('POST', '/api/runners', { name: 'temp' })).body;
+	assert.equal((await call('GET', '/api/runner/self', undefined, { runner: true, token })).status, 200);
+	assert.equal((await call('DELETE', '/api/runners/temp')).status, 200);
+	assert.equal((await call('GET', '/api/runner/self', undefined, { runner: true, token })).status, 401);
+	assert.equal((await call('DELETE', '/api/runners/temp')).status, 404);
+	assert.equal((await call('DELETE', '/api/runners/nobody')).status, 404);
+	assert.equal((await call('GET', '/api/runners')).body.runners.some((x) => x.name === 'temp'), false);
+});
+
+test('runner key endpoints need our Origin, and the runner area never takes them', async () => {
+	const { env, call } = await setup();
+	assert.equal((await call('POST', '/api/runners', { name: 'x' }, { origin: 'https://evil.example' })).status, 403);
+	assert.equal((await call('POST', '/api/runners', { name: 'x' }, { origin: null })).status, 403);
+	assert.equal((await call('DELETE', '/api/runners/mini', undefined, { origin: 'https://evil.example' })).status, 403);
+	assert.equal((await env.DB.prepare('SELECT revoked FROM runners WHERE name = ?').bind('mini').first()).revoked, 0);
+	// Under the runner area a page-user request is refused (no JWT path there).
+	const r = await call('POST', '/api/runner/runners', { name: 'x' });
+	assert.equal(r.status, 401);
+});
+
+test('the list says who is online, out of date, and what the minimum version is', async () => {
+	const { env, call, now } = await setup();
+	await env.DB.prepare('UPDATE runners SET version = ?, last_seen = ? WHERE name = ?').bind('0.3.0', now() - 1000, 'mini').run();
+	const l = (await call('GET', '/api/runners')).body;
+	assert.equal(l.min_version, '0.4.0');
+	assert.equal(l.max_runners, 5);
+	const mini = l.runners.find((x) => x.name === 'mini');
+	assert.equal(mini.online, true);
+	assert.equal(mini.outdated, true);
+	await env.DB.prepare('UPDATE runners SET version = ? WHERE name = ?').bind('0.4.0', 'mini').run();
+	assert.equal((await call('GET', '/api/runners')).body.runners.find((x) => x.name === 'mini').outdated, false);
+});
+
+// ------------------------------------------------------------ LLM proxy
+
+async function translating(call, env, state = 'translating') {
+	const id = (await call('POST', '/api/jobs', { source: { kind: 'youtube', id: 'abcdefghijk' }, title: 'S' })).body.job.id;
+	await env.DB.prepare('UPDATE jobs SET state = ?, runner = ?, epoch = 3, lease_until = ? WHERE id = ?').bind(state, 'mini', 9e15, id).run();
+	return id;
+}
+
+function fakeUpstream(reply = {}) {
+	const calls = [];
+	const fn = async (url, init) => {
+		calls.push({ url, init, body: JSON.parse(init.body) });
+		const status = reply.status ?? 200;
+		return new Response(JSON.stringify(reply.body ?? { choices: [{ message: { content: '{"translations":[]}' }, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 50 } }), { status });
+	};
+	fn.calls = calls;
+	return fn;
+}
+
+const chatBody = (extra = {}) => ({ epoch: 3, messages: [{ role: 'system', content: 'brief' }, { role: 'user', content: 'hello' }], ...extra });
+const llmEnv = (up, extra = {}) => ({ AZURE_OPENAI_KEY: 'sekret-key-123', AZURE_OPENAI_ENDPOINT: 'https://oai.example.openai.azure.com/', LLM_FETCH: up, ...extra });
+
+test('llm: forwards with the Worker\'s own key and deployment, charges usage, answers in Azure shape', async () => {
+	const up = fakeUpstream();
+	const { env, call } = await setup();
+	Object.assign(env, llmEnv(up));
+	const id = await translating(call, env);
+	const r = await call('POST', `/api/runner/jobs/${id}/llm`, chatBody({ response_format: { type: 'json_object' } }), { runner: true });
+	assert.equal(r.status, 200, JSON.stringify(r.body));
+	assert.equal(r.body.choices[0].message.content, '{"translations":[]}');
+	assert.deepEqual(r.body.usage, { prompt_tokens: 100, completion_tokens: 50 });
+	assert.equal(r.body.budget.used, 150);
+	assert.equal(r.body.budget.remaining, 600_000 - 150);
+	const c = up.calls[0];
+	assert.equal(c.url, 'https://oai.example.openai.azure.com/openai/deployments/gpt-6.2-astra/chat/completions?api-version=2024-10-21');
+	assert.equal(c.init.headers['api-key'], 'sekret-key-123');
+	assert.deepEqual(c.body, { messages: chatBody().messages, max_completion_tokens: MAX_COMPLETION_TOKENS, response_format: { type: 'json_object' } });
+	// The same total the runner's usage call reads.
+	assert.equal((await call('POST', `/api/runner/jobs/${id}/usage`, { epoch: 3, tokens: 0 }, { runner: true })).body.used, 150);
+	// The key is never in the answer.
+	assert.ok(!JSON.stringify(r.body).includes('sekret'));
+});
+
+test('llm: the deployment is a Worker var', async () => {
+	const up = fakeUpstream();
+	const { env, call } = await setup();
+	Object.assign(env, llmEnv(up, { AZURE_OPENAI_DEPLOYMENT: 'other-model' }));
+	const id = await translating(call, env, 'resolving');
+	assert.equal((await call('POST', `/api/runner/jobs/${id}/llm`, chatBody(), { runner: true })).status, 200);
+	assert.match(up.calls[0].url, /deployments\/other-model\//);
+});
+
+test('llm: fenced by job, runner and epoch, and only in resolving or translating', async () => {
+	const up = fakeUpstream();
+	const { env, call } = await setup();
+	Object.assign(env, llmEnv(up));
+	const id = await translating(call, env);
+	assert.equal((await call('POST', `/api/runner/jobs/${id}/llm`, chatBody({ epoch: 2 }), { runner: true })).status, 409, 'wrong epoch');
+	await env.DB.prepare(`INSERT INTO runners (name, token_hash) VALUES ('mac2', ?)`).bind(await sha256hex(SECRET + 'x')).run();
+	const other = await call('POST', `/api/runner/jobs/${id}/llm`, chatBody(), { runner: true, token: 'mac2.' + SECRET + 'x' });
+	assert.equal(other.status, 409, 'another runner');
+	assert.equal((await call('POST', `/api/runner/jobs/${'0'.repeat(32)}/llm`, chatBody(), { runner: true })).status, 404);
+	await env.DB.prepare(`UPDATE jobs SET state = 'rendering' WHERE id = ?`).bind(id).run();
+	const wrong = await call('POST', `/api/runner/jobs/${id}/llm`, chatBody(), { runner: true });
+	assert.equal(wrong.status, 409);
+	assert.equal(wrong.body.code, 'wrong_stage');
+	assert.equal(up.calls.length, 0, 'nothing reached the upstream');
+	assert.equal((await call('POST', `/api/runner/jobs/${id}/llm`, chatBody())).status, 401, 'no token');
+});
+
+test('llm: the budget is enforced from the response usage, and a spent budget refuses before any upstream call', async () => {
+	const up = fakeUpstream({ body: { choices: [{ message: { content: 'x' } }], usage: { prompt_tokens: 600, completion_tokens: 500 } } });
+	const { env, call } = await setup({ JOB_TOKEN_BUDGET: '2000' });
+	Object.assign(env, llmEnv(up));
+	const id = await translating(call, env);
+	const go = () => call('POST', `/api/runner/jobs/${id}/llm`, chatBody(), { runner: true });
+	assert.equal((await go()).body.budget.used, 1100);
+	const second = await go();
+	assert.equal(second.status, 200);
+	assert.equal(second.body.budget.used, 2200, 'a call that crosses the line is allowed to finish (soft cap)');
+	assert.equal(second.body.budget.remaining, 0);
+	const third = await go();
+	assert.equal(third.status, 402);
+	assert.equal(third.body.code, 'budget_exceeded');
+	assert.equal(up.calls.length, 2);
+	assert.equal((await env.DB.prepare('SELECT tokens_used FROM jobs WHERE id = ?').bind(id).first()).tokens_used, 2200);
+});
+
+test('llm: a reply without usage is charged an estimate, not given free', async () => {
+	const up = fakeUpstream({ body: { choices: [{ message: { content: 'abcdef' } }] } });
+	const { env, call } = await setup();
+	Object.assign(env, llmEnv(up));
+	const id = await translating(call, env);
+	const r = await call('POST', `/api/runner/jobs/${id}/llm`, chatBody(), { runner: true });
+	assert.ok(r.body.budget.used > 0);
+});
+
+test('llm: only whitelisted fields, capped sizes, no tools, model never set by the runner', async () => {
+	const up = fakeUpstream();
+	const { env, call } = await setup();
+	Object.assign(env, llmEnv(up));
+	const id = await translating(call, env);
+	const post = (b) => call('POST', `/api/runner/jobs/${id}/llm`, b, { runner: true });
+	for (const extra of [{ model: 'gpt-expensive' }, { tools: [{ type: 'function' }] }, { functions: [] }, { tool_choice: 'auto' }, { stream: true }, { n: 5 }, { temperature: 2 }, { user: 'x' }, { logit_bias: {} }]) {
+		const r = await post(chatBody(extra));
+		assert.equal(r.status, 400, JSON.stringify(extra));
+		assert.equal(r.body.code, 'bad_llm_request');
+	}
+	assert.equal((await post(chatBody({ max_completion_tokens: MAX_COMPLETION_TOKENS + 1 }))).status, 400);
+	assert.equal((await post(chatBody({ max_completion_tokens: 0 }))).status, 400);
+	assert.equal((await post(chatBody({ max_completion_tokens: 1.5 }))).status, 400);
+	assert.equal((await post(chatBody({ max_completion_tokens: MAX_COMPLETION_TOKENS }))).status, 200);
+	assert.equal((await post({ epoch: 3, messages: [] })).status, 400);
+	assert.equal((await post({ epoch: 3 })).status, 400);
+	assert.equal((await post({ epoch: 3, messages: [{ role: 'tool', content: 'x' }] })).status, 400);
+	assert.equal((await post({ epoch: 3, messages: [{ role: 'user', content: [{ type: 'image_url' }] }] })).status, 400);
+	assert.equal((await post({ epoch: 3, messages: [{ role: 'user', content: 'x', tool_calls: [] }] })).status, 400);
+	assert.equal((await post({ epoch: 3, messages: Array.from({ length: 41 }, () => ({ role: 'user', content: 'x' })) })).status, 400);
+	assert.equal((await post(chatBody({ response_format: { type: 'json_schema', json_schema: {} } }))).status, 400);
+	assert.equal((await post(chatBody({ response_format: { type: 'json_object', extra: 1 } }))).status, 400);
+	const big = await post({ epoch: 3, messages: [{ role: 'user', content: 'a'.repeat(200 * 1024 + 1) }] });
+	assert.equal(big.status, 413);
+	const ok = await post({ epoch: 3, messages: [{ role: 'user', content: 'a'.repeat(200 * 1024) }] });
+	assert.equal(ok.status, 200, 'exactly 200 KB is fine');
+	// Everything that passed carried only whitelisted fields, and never a model.
+	for (const c of up.calls) assert.deepEqual(Object.keys(c.body).filter((k) => !['messages', 'max_completion_tokens', 'response_format'].includes(k)), []);
+});
+
+test('llm: upstream failures map to retryable or final errors and charge nothing', async () => {
+	const { env, call } = await setup();
+	const id = await translating(call, env);
+	const post = () => call('POST', `/api/runner/jobs/${id}/llm`, chatBody(), { runner: true });
+	Object.assign(env, llmEnv(fakeUpstream({ status: 429, body: { error: 'slow down' } })));
+	assert.equal((await post()).status, 429);
+	env.LLM_FETCH = fakeUpstream({ status: 500, body: { error: 'boom' } });
+	assert.equal((await post()).status, 502);
+	env.LLM_FETCH = fakeUpstream({ status: 400, body: { error: { code: 'content_filter' } } });
+	const f = await post();
+	assert.equal(f.status, 400);
+	assert.ok(!JSON.stringify(f.body).includes('sekret'));
+	env.LLM_FETCH = async () => {
+		throw new Error('network down with sekret-key-123');
+	};
+	const n = await post();
+	assert.equal(n.status, 503);
+	assert.ok(!JSON.stringify(n.body).includes('sekret'));
+	assert.equal((await env.DB.prepare('SELECT tokens_used FROM jobs WHERE id = ?').bind(id).first()).tokens_used, 0);
+});
+
+test('llm: without a key or an https endpoint it says so instead of calling out', async () => {
+	const up = fakeUpstream();
+	const { env, call } = await setup();
+	const id = await translating(call, env);
+	Object.assign(env, { LLM_FETCH: up });
+	assert.equal((await call('POST', `/api/runner/jobs/${id}/llm`, chatBody(), { runner: true })).body.code, 'llm_unconfigured');
+	Object.assign(env, llmEnv(up, { AZURE_OPENAI_ENDPOINT: 'http://insecure.example/' }));
+	assert.equal((await call('POST', `/api/runner/jobs/${id}/llm`, chatBody(), { runner: true })).status, 503);
+	assert.equal(up.calls.length, 0);
+});
+
+// ------------------------------------------------------------ local recordings and receipts
+
+test('local recordings: listed by the runner under an opaque id; only a listed one can start a job', async () => {
+	const { call } = await setup();
+	const put = await call('PUT', '/api/runner/recordings', { items: [{ id: LOCAL, name: 'Sunday.mp4', size: 5, modified: '2026-12-13T01:00:00Z', duration: 60 }, { id: '../../etc/passwd', name: 'x' }, { id: 'driveFileId_0123456789', name: 'D.mp4' }] }, { runner: true });
+	assert.equal(put.body.count, 2, 'a path is not an id');
+	const list = (await call('GET', '/api/recordings')).body.items;
+	assert.deepEqual(list.map((i) => [i.id, i.kind]), [[LOCAL, 'local'], ['driveFileId_0123456789', 'drive']]);
+	assert.equal((await call('POST', '/api/jobs', { source: { kind: 'local', id: LOCAL }, title: 'x' })).status, 201);
+	assert.equal((await call('POST', '/api/jobs', { source: { kind: 'local', id: 'local-' + 'f'.repeat(32) }, title: 'x' })).status, 400, 'not listed');
+	assert.equal((await call('POST', '/api/jobs', { source: { kind: 'local', id: '/etc/passwd' }, title: 'x' })).status, 400);
+	assert.equal((await call('POST', '/api/jobs', { source: { kind: 'local', id: 'driveFileId_0123456789' }, title: 'x' })).status, 400, 'a Drive id is not a local id');
+	assert.equal((await call('POST', '/api/jobs', { source: { kind: 'drive', id: LOCAL }, title: 'x' })).status, 400, 'a local id is not a Drive id');
+});
+
+test('the heartbeat reports local delivery and the folders; the pages read them', async () => {
+	const { call, env } = await setup();
+	await call('POST', '/api/runner/heartbeat', { version: '0.4.0', delivers: ['local', 'r2', 'bogus'], local_dir: '/Users/x/Movies/Subtitled Sermons', recordings_dir: '/Users/x/Movies' }, { runner: true });
+	const id = (await call('POST', '/api/jobs', { source: { kind: 'youtube', id: 'abcdefghijk' }, title: 'S' })).body.job.id;
+	const j = (await call('GET', `/api/jobs/${id}`)).body;
+	assert.deepEqual(j.delivers, ['local', 'r2']);
+	assert.equal(j.local_dir, '/Users/x/Movies/Subtitled Sermons');
+	assert.equal((await call('GET', '/api/recordings')).body.folder, '/Users/x/Movies');
+	void env;
+});
+
+test('a local receipt keeps path, size and MD5, fenced like the others', async () => {
+	const { env, call } = await setup();
+	const id = await translating(call, env, 'delivering');
+	const md5 = 'a'.repeat(32);
+	const r = await call('POST', `/api/runner/jobs/${id}/delivery`, { epoch: 3, kind: 'local', key: 'Heartbeat-x.mp4', state: 'done', ref: '/Users/x/Movies/Subtitled Sermons/Heartbeat-x.mp4', size: 123, md5 }, { runner: true });
+	assert.equal(r.status, 200, JSON.stringify(r.body));
+	const d = await env.DB.prepare(`SELECT * FROM deliveries WHERE job = ? AND kind = 'local'`).bind(id).first();
+	assert.equal(d.ref, '/Users/x/Movies/Subtitled Sermons/Heartbeat-x.mp4');
+	assert.equal(d.size, 123);
+	assert.equal(d.md5, md5);
+	assert.equal((await call('POST', `/api/runner/jobs/${id}/delivery`, { epoch: 2, kind: 'local', key: 'x', state: 'done' }, { runner: true })).status, 409);
+	// A bad md5 is dropped, not stored.
+	await call('POST', `/api/runner/jobs/${id}/delivery`, { epoch: 3, kind: 'local', key: 'Heartbeat-x.mp4', state: 'done', size: 'big', md5: 'zz' }, { runner: true });
+	const d2 = await env.DB.prepare(`SELECT * FROM deliveries WHERE job = ? AND kind = 'local'`).bind(id).first();
+	assert.equal(d2.md5, md5);
+});
+
+// ------------------------------------------------------------ installer downloads
+
+test('the installer and the bundle are served behind sign-in, as downloads that are never cached', async () => {
+	const { env, call } = await setup();
+	env.ASSETS = {
+		fetch: async (req) => {
+			const p = new URL(req.url).pathname;
+			if (p === '/video/runner/install.command') return new Response('#!/bin/bash\n', { headers: { 'content-type': 'text/plain', 'cache-control': 'public, max-age=3600' } });
+			if (p === '/video/runner/runner.tar.gz') return new Response('gz', { headers: { 'content-type': 'application/gzip' } });
+			return new Response('nope', { status: 404 });
+		},
+	};
+	const a = await call('GET', '/runner/install.command');
+	assert.equal(a.status, 200);
+	assert.equal(a.headers.get('cache-control'), 'no-store');
+	assert.match(a.headers.get('content-disposition'), /attachment; filename="install.command"/);
+	assert.equal(a.headers.get('x-content-type-options'), 'nosniff');
+	const b = await call('GET', '/runner/runner.tar.gz');
+	assert.match(b.headers.get('content-disposition'), /runner.tar.gz/);
+	assert.equal((await call('GET', '/runner/missing')).status, 404);
+	// Without Access it is 401 (DEV_NO_ACCESS off and no JWT).
+	delete env.DEV_NO_ACCESS;
+	env.ACCESS_TEAM_DOMAIN = 'team.example';
+	env.ACCESS_AUD = 'aud';
+	assert.equal((await call('GET', '/runner/install.command')).status, 401);
+});
+
+test('/api/runner/self tells the installer whether this runner is online', async () => {
+	const { call, now } = await setup();
+	let s = (await call('GET', '/api/runner/self', undefined, { runner: true })).body;
+	assert.equal(s.online, false);
+	await call('POST', '/api/runner/heartbeat', { version: '0.4.0' }, { runner: true });
+	s = (await call('GET', '/api/runner/self', undefined, { runner: true })).body;
+	assert.equal(s.online, true);
+	assert.equal(s.version, '0.4.0');
+	assert.equal(s.min_version, '0.4.0');
+	assert.equal(s.last_seen, now());
+});
+
+// ------------------------------------------------------------ security-check fixes
+
+test('expiry: an R2 failure on one job does not strand its rows or stop the others', async () => {
+	const { env, call, tick } = await setup({ MAX_OPEN_JOBS: '1000' });
+	const a = await call('POST', '/api/uploads', { name: 'a.mp4', size: 5000, title: 'a' });
+	const b = await call('POST', '/api/uploads', { name: 'b.mp4', size: 5000, title: 'b' });
+	assert.equal(a.status, 201);
+	assert.equal(b.status, 201);
+	const realAbort = env.MEDIA.resumeMultipartUpload.bind(env.MEDIA);
+	let failed = 0;
+	env.MEDIA.resumeMultipartUpload = (key, uploadId) => {
+		const up = realAbort(key, uploadId);
+		return {
+			...up,
+			abort: async () => {
+				failed++;
+				throw new Error('R2 is having a bad day');
+			},
+		};
+	};
+	env.MEDIA.delete = async () => {
+		throw new Error('R2 delete failed');
+	};
+	tick(15 * DAY_MS);
+	const hb = await call('POST', '/api/runner/heartbeat', { version: '0.4.0' }, { runner: true });
+	assert.equal(hb.status, 200);
+	assert.ok(failed >= 1);
+	for (const j of [a, b]) {
+		assert.equal((await call('GET', `/api/jobs/${j.body.job_id}`)).body.job.state, 'failed');
+		assert.equal(await env.DB.prepare('SELECT 1 FROM uploads WHERE job = ?').bind(j.body.job_id).first(), null, 'the upload row is gone anyway');
+	}
+});
+
+test('an upload that is still sending parts is not idle: each part bumps updated_at', async () => {
+	const { env, call, tick, now } = await setup();
+	const up = await call('POST', '/api/uploads', { name: 'a.mp4', size: 5000, title: 'a' });
+	const id = up.body.job_id;
+	const before = (await env.DB.prepare('SELECT updated_at FROM jobs WHERE id = ?').bind(id).first()).updated_at;
+	tick(13 * DAY_MS);
+	const req = new Request(`${ORIGIN}/video/api/uploads/${id}/1`, { method: 'PUT', headers: { origin: ORIGIN, 'content-length': '5000' }, body: new Uint8Array(5000) });
+	const res = await route(req, env, {}, now());
+	assert.equal(res.status, 200);
+	const after = (await env.DB.prepare('SELECT updated_at FROM jobs WHERE id = ?').bind(id).first()).updated_at;
+	assert.ok(after > before);
+	tick(2 * DAY_MS); // 15 days after the start, 2 after the last part
+	await call('POST', '/api/runner/heartbeat', { version: '0.4.0' }, { runner: true });
+	assert.equal((await call('GET', `/api/jobs/${id}`)).body.job.state, 'uploading', 'not expired mid-upload');
+	tick(13 * DAY_MS);
+	await call('POST', '/api/runner/heartbeat', { version: '0.4.0' }, { runner: true });
+	assert.equal((await call('GET', `/api/jobs/${id}`)).body.job.state, 'failed', 'still expires once truly abandoned');
+});

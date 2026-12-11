@@ -15,7 +15,11 @@
 		"ACCESS_TEAM_DOMAIN": "",
 		"ACCESS_AUD": "",
 		// Runners older than this are refused work (bump when the runner protocol changes).
-		"MIN_RUNNER_VERSION": "0.3.0",
+		"MIN_RUNNER_VERSION": "0.4.0",
+		// Translation goes through the Worker: it holds the Azure OpenAI key as the secret
+		// AZURE_OPENAI_KEY (deploy.sh --secret), the church computer holds none.
+		"AZURE_OPENAI_ENDPOINT": "https://hb-live-translate-oai.openai.azure.com/",
+		"AZURE_OPENAI_DEPLOYMENT": "gpt-6.2-astra",
 		// Job, spend and storage limits (decided by Opus 5.5; see DESIGN.md "Security review").
 		// Unfinished = not done and not failed.
 		"MAX_OPEN_JOBS": "3",

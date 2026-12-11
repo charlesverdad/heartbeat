@@ -93,3 +93,6 @@ export function checkKey(key) {
 
 export const YOUTUBE_ID = /^[A-Za-z0-9_-]{11}$/;
 export const DRIVE_ID = /^[A-Za-z0-9_-]{10,100}$/;
+
+/** A recording in a folder on the church computer: an opaque id (hash of the file name), never a path. */
+export const LOCAL_ID = /^local-[0-9a-f]{32}$/;

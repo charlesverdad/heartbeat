@@ -6,15 +6,17 @@
 // See DESIGN.md and API.md.
 
 import { verifyAccess } from './access.mjs';
-import { HttpError, json, readJson, randomId, sha256hex, safeEqual, validateStyle, checkKey, YOUTUBE_ID, DRIVE_ID } from './util.mjs';
+import { HttpError, json, readJson, randomId, sha256hex, safeEqual, validateStyle, checkKey, YOUTUBE_ID, DRIVE_ID, LOCAL_ID } from './util.mjs';
 import * as S from './store.mjs';
 import * as D from './delivery.mjs';
 import * as L from './limits.mjs';
+import * as R from './runners.mjs';
+import * as LLM from './llm.mjs';
 
 const BASE = '/video';
 const MAX_UPLOAD = 8 * 1024 ** 3;
 const PART_SIZE = 64 * 1024 ** 2; // under the Worker request-body limit
-const ONLINE_MS = 90_000;
+const ONLINE_MS = R.ONLINE_MS;
 
 export default {
 	async fetch(request, env, ctx) {
@@ -54,12 +56,22 @@ export async function route(request, env, ctx, now = Date.now()) {
 		const assetUrl = new URL(url);
 		if (assetUrl.pathname.endsWith('/')) assetUrl.pathname += 'index.html';
 		const res = await env.ASSETS.fetch(new Request(assetUrl, request));
-		if (res.status !== 404) return res;
+		if (res.status !== 404) return path.startsWith('/runner/') ? downloadOf(res, path) : res;
 	}
 	throw new HttpError(404, 'not found');
 }
 
 const m = (path, re) => path.match(re);
+
+/** The installer and the runner bundle: a download, never cached, never sniffed into something else. */
+function downloadOf(res, path) {
+	const h = new Headers(res.headers);
+	h.set('cache-control', 'no-store');
+	h.set('x-content-type-options', 'nosniff');
+	if (path.endsWith('.command')) h.set('content-type', 'application/octet-stream');
+	if (/\.(command|gz)$/.test(path)) h.set('content-disposition', `attachment; filename="${path.split('/').pop()}"`);
+	return new Response(res.body, { status: res.status, headers: h });
+}
 
 /** Bulky, re-creatable files live under tmp/ (90-day lifecycle rule); the rest is kept. */
 const TMP_KEY = /^(audio-32k\.m4a|frames\/|previews\/|qa\/|source\.)/;
@@ -91,6 +103,7 @@ async function pageApi(request, env, path, who, now) {
 			runner_online: online.length > 0,
 			runner_low_disk: online.length > 0 && online.every((x) => x.low_disk),
 			delivers: deliverTargets(online),
+			local_dir: online.find((x) => x.local_dir)?.local_dir ?? null,
 			video: await D.latestVideo(db, job),
 		});
 	}
@@ -152,26 +165,28 @@ async function pageApi(request, env, path, who, now) {
 		return serveObject(env, r2Key(r[1], key), request);
 	}
 	if (path === '/uploads' && method === 'POST') return startUpload(request, env, who, now);
-	if ((r = m(path, /^\/uploads\/([0-9a-f]{32})\/(\d{1,5})$/)) && method === 'PUT') return putPart(request, env, r[1], Number(r[2]));
+	if ((r = m(path, /^\/uploads\/([0-9a-f]{32})\/(\d{1,5})$/)) && method === 'PUT') return putPart(request, env, r[1], Number(r[2]), now);
 	if ((r = m(path, /^\/uploads\/([0-9a-f]{32})\/complete$/)) && method === 'POST') return completeUpload(request, env, r[1], now);
 	if ((r = m(path, /^\/uploads\/([0-9a-f]{32})$/)) && method === 'DELETE') return abortUpload(env, r[1]);
 	if (path === '/recordings' && method === 'GET') {
 		const row = await db.prepare(`SELECT value, at FROM kv WHERE key = 'recordings'`).first();
-		return json({ items: row ? JSON.parse(row.value) : [], at: row?.at ?? null });
+		const online = await onlineRunners(db, now);
+		return json({ items: row ? JSON.parse(row.value) : [], at: row?.at ?? null, folder: online.find((x) => x.recordings_dir)?.recordings_dir ?? null });
 	}
 	if (path === '/words' && method === 'GET') {
 		const { results } = await db.prepare('SELECT from_text, to_text, added_by, at FROM words ORDER BY at DESC').all();
 		return json({ words: results });
 	}
 	if (path === '/runners' && method === 'GET') {
-		const { results } = await db.prepare('SELECT name, version, git_commit, busy_heavy, disk_free_gb, low_disk, last_seen, revoked FROM runners').all();
-		return json({ runners: results.map((x) => ({ ...x, online: !x.revoked && now - (x.last_seen || 0) < ONLINE_MS })) });
-	}
+		return json(await R.list(env, now));
+		}
+		if (path === '/runners' && method === 'POST') return R.create(request, env, who, now);
+		if ((r = m(path, /^\/runners\/([a-z0-9][a-z0-9-]{0,39})$/)) && method === 'DELETE') return R.revoke(env, r[1]);
 	throw new HttpError(404, 'not found');
 }
 
 async function onlineRunners(db, now) {
-	const { results } = await db.prepare('SELECT name, delivers, low_disk FROM runners WHERE revoked = 0 AND last_seen > ?').bind(now - ONLINE_MS).all();
+	const { results } = await db.prepare('SELECT name, delivers, low_disk, local_dir, recordings_dir FROM runners WHERE revoked = 0 AND last_seen > ?').bind(now - ONLINE_MS).all();
 	return results;
 }
 
@@ -201,12 +216,14 @@ async function createJob(env, body, email, now) {
 		if (!YOUTUBE_ID.test(src.id || '')) throw new HttpError(400, 'not a YouTube video id');
 	} else if (src.kind === 'drive') {
 		// Only recordings the runner listed: the runner is never pointed at an arbitrary file.
-		if (!DRIVE_ID.test(src.id || '')) throw new HttpError(400, 'bad Drive id');
-		const row = await db.prepare(`SELECT value FROM kv WHERE key = 'recordings'`).first();
-		const items = row ? JSON.parse(row.value) : [];
-		if (!items.some((it) => it.id === src.id)) throw new HttpError(400, 'that recording is not in the recordings folder');
-	} else {
-		throw new HttpError(400, 'source.kind must be drive or youtube (uploads go through /uploads)');
+		if (!DRIVE_ID.test(src.id || '') || LOCAL_ID.test(src.id)) throw new HttpError(400, 'bad Drive id');
+		await listedRecording(db, 'drive', src.id);
+		} else if (src.kind === 'local') {
+		// A file in the church computer's recordings folder, by the opaque id the runner listed.
+		if (!LOCAL_ID.test(src.id || '')) throw new HttpError(400, 'bad recording id');
+		await listedRecording(db, 'local', src.id);
+		} else {
+		throw new HttpError(400, 'source.kind must be local, drive or youtube (uploads go through /uploads)');
 	}
 	const id = randomId();
 	// The limits are in the INSERT's WHERE, so counting and inserting cannot be split by a second request.
@@ -219,6 +236,12 @@ async function createJob(env, body, email, now) {
 	]);
 	if (!made.meta.changes) throw (await L.refusal(db, env, email, now)) ?? new HttpError(429, 'Too many videos are being started right now. Try again in a minute.', 'job_limit');
 	return S.getJob(db, id);
+}
+
+async function listedRecording(db, kind, id) {
+	const row = await db.prepare(`SELECT value FROM kv WHERE key = 'recordings'`).first();
+	const items = row ? JSON.parse(row.value) : [];
+	if (!items.some((it) => it.id === id && (it.kind || 'drive') === kind)) throw new HttpError(400, 'that recording is not in the recordings folder');
 }
 
 async function startUpload(request, env, who, now) {
@@ -268,12 +291,14 @@ async function uploadRow(env, job) {
 	return up;
 }
 
-async function putPart(request, env, job, n) {
+async function putPart(request, env, job, n, now) {
 	const up = await uploadRow(env, job);
 	if (n < 1 || n > Math.ceil(up.size / PART_SIZE)) throw new HttpError(400, 'part number');
 	const len = Number(request.headers.get('content-length') || 0);
 	if (!len || len > PART_SIZE) throw new HttpError(413, 'part size');
 	const part = await env.MEDIA.resumeMultipartUpload(up.r2_key, up.upload_id).uploadPart(n, request.body);
+	// An upload that is still sending parts is not idle: keep it from expiring mid-upload.
+	await env.DB.prepare(`UPDATE jobs SET updated_at = ? WHERE id = ? AND state = 'uploading'`).bind(now, job).run();
 	return json({ n, etag: part.etag });
 }
 
@@ -375,16 +400,10 @@ async function runnerAuth(request, env) {
 	return row;
 }
 
-function versionOk(have, min) {
-	if (!min) return true;
-	const p = (v) => String(v || '0').split('.').map((x) => parseInt(x, 10) || 0);
-	const a = p(have);
-	const b = p(min);
-	for (let i = 0; i < Math.max(a.length, b.length); i++) {
-		if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
-	}
-	return true;
-}
+const versionOk = R.versionOk;
+
+/** A folder path the runner reports, for display only. */
+const shortPath = (p) => (typeof p === 'string' && p ? p.replace(/[\u0000-\u001f]/g, '').slice(0, 300) : null);
 
 async function runnerApi(request, env, path, now) {
 	const runner = await runnerAuth(request, env);
@@ -395,8 +414,8 @@ async function runnerApi(request, env, path, now) {
 	if (path === '/heartbeat' && method === 'POST') {
 		const b = await readJson(request);
 		await db
-			.prepare('UPDATE runners SET version = ?, git_commit = ?, busy_heavy = ?, disk_free_gb = ?, low_disk = ?, last_seen = ?, delivers = COALESCE(?, delivers) WHERE name = ?')
-			.bind(String(b.version || '').slice(0, 40), String(b.commit || '').slice(0, 64), b.busy_heavy ? 1 : 0, Number(b.disk_free_gb) || null, b.low_disk ? 1 : 0, now, Array.isArray(b.delivers) ? JSON.stringify(b.delivers.filter((x) => ['r2', 'drive'].includes(x))) : null, runner.name)
+			.prepare('UPDATE runners SET version = ?, git_commit = ?, busy_heavy = ?, disk_free_gb = ?, low_disk = ?, last_seen = ?, delivers = COALESCE(?, delivers), local_dir = ?, recordings_dir = ? WHERE name = ?')
+			.bind(String(b.version || '').slice(0, 40), String(b.commit || '').slice(0, 64), b.busy_heavy ? 1 : 0, Number(b.disk_free_gb) || null, b.low_disk ? 1 : 0, now, Array.isArray(b.delivers) ? JSON.stringify(b.delivers.filter((x) => ['local', 'r2', 'drive'].includes(x))) : null, shortPath(b.local_dir), shortPath(b.recordings_dir), runner.name)
 			.run();
 		try {
 			await L.expireIdle(env, now); // idle unfinished jobs become failed "expired"
@@ -404,6 +423,11 @@ async function runnerApi(request, env, path, now) {
 			console.error('expireIdle', e?.message || e); // never costs the heartbeat
 		}
 		return json({ ok: true, min_version: env.MIN_RUNNER_VERSION || null });
+	}
+	if (path === '/self' && method === 'GET') {
+	// The installer's "is it online yet": the runner's own row, read with its own key.
+	const me = await db.prepare('SELECT name, version, last_seen FROM runners WHERE name = ?').bind(runner.name).first();
+	return json({ name: me.name, version: me.version, last_seen: me.last_seen, now, online: now - (me.last_seen || 0) < ONLINE_MS, min_version: env.MIN_RUNNER_VERSION || null });
 	}
 	if (path === '/expired' && method === 'GET') {
 		// Jobs the Worker expired: the runner deletes their working folders.
@@ -425,7 +449,7 @@ async function runnerApi(request, env, path, now) {
 		if (!Array.isArray(b.items) || b.items.length > 500) throw new HttpError(400, 'items');
 		const items = b.items
 			.filter((it) => DRIVE_ID.test(it.id || ''))
-			.map((it) => ({ id: it.id, name: String(it.name || '').slice(0, 200), size: Number(it.size) || null, duration: Number(it.duration) || null, modified: String(it.modified || '').slice(0, 40) }));
+			.map((it) => ({ kind: LOCAL_ID.test(it.id) ? 'local' : 'drive', id: it.id, name: String(it.name || '').slice(0, 200), size: Number(it.size) || null, duration: Number(it.duration) || null, modified: String(it.modified || '').slice(0, 40) }));
 		await db.prepare(`INSERT INTO kv (key, value, at) VALUES ('recordings', ?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, at = excluded.at`).bind(JSON.stringify(items), now).run();
 		return json({ ok: true, count: items.length });
 	}
@@ -481,7 +505,7 @@ async function runnerApi(request, env, path, now) {
 	if (rest === 'delivery' && method === 'POST') {
 		const b = await readJson(request);
 		const job = await S.fenced(db, id, runner.name, b.epoch);
-		if (!['drive', 'yt'].includes(b.kind) || !['intent', 'done'].includes(b.state)) throw new HttpError(400, 'delivery');
+		if (!['drive', 'yt', 'local'].includes(b.kind) || !['intent', 'done'].includes(b.state)) throw new HttpError(400, 'delivery');
 		const rev = job.render_rev ?? job.rev;
 		const key = String(b.key || '').slice(0, 300);
 		// A Drive file name belongs to one job (unique index): if another job holds it, the
@@ -490,6 +514,9 @@ async function runnerApi(request, env, path, now) {
 			const held = await db.prepare(`SELECT job FROM deliveries WHERE kind = 'drive' AND key = ? AND job != ?`).bind(key, id).first();
 			if (held) throw new HttpError(409, 'that Drive file name belongs to another job', 'name_taken');
 		}
+		// A local receipt says what was saved: the file's size and MD5 (a path is the ref).
+		const size = b.kind === 'local' && Number.isSafeInteger(b.size) && b.size >= 0 ? b.size : null;
+		const md5 = b.kind === 'local' && /^[0-9a-f]{32}$/.test(String(b.md5 || '')) ? String(b.md5) : null;
 		const f = S.fenceSql(job);
 		let r;
 		try {
@@ -497,11 +524,11 @@ async function runnerApi(request, env, path, now) {
 			// (SELECT .. FROM jobs: the row's own revision, and the WHERE is what the fence hangs on.)
 			r = await db
 				.prepare(
-					`INSERT INTO deliveries (job, kind, lang, rev, key, state, ref, at)
-					 SELECT ?, ?, ?, COALESCE(render_rev, rev), ?, ?, ?, ? FROM jobs WHERE id = ? AND ${f.sql}
-					 ON CONFLICT (job, kind, lang, rev) DO UPDATE SET key = excluded.key, state = excluded.state, ref = COALESCE(excluded.ref, deliveries.ref), at = excluded.at`,
+					`INSERT INTO deliveries (job, kind, lang, rev, key, state, ref, at, size, md5)
+					 SELECT ?, ?, ?, COALESCE(render_rev, rev), ?, ?, ?, ?, ?, ? FROM jobs WHERE id = ? AND ${f.sql}
+					 ON CONFLICT (job, kind, lang, rev) DO UPDATE SET key = excluded.key, state = excluded.state, ref = COALESCE(excluded.ref, deliveries.ref), at = excluded.at, size = COALESCE(excluded.size, deliveries.size), md5 = COALESCE(excluded.md5, deliveries.md5)`,
 				)
-				.bind(id, b.kind, String(b.lang || ''), key, b.state, b.ref ? String(b.ref).slice(0, 300) : null, now, id, ...f.args)
+				.bind(id, b.kind, String(b.lang || ''), key, b.state, b.ref ? String(b.ref).slice(0, 300) : null, now, size, md5, id, ...f.args)
 				.run();
 		} catch (e) {
 			if (/UNIQUE constraint failed/i.test(String(e?.message))) throw new HttpError(409, 'that Drive file name belongs to another job', 'name_taken');
@@ -510,6 +537,7 @@ async function runnerApi(request, env, path, now) {
 		if (!r.meta.changes) throw S.staleEpoch();
 		return json({ ok: true, rev });
 	}
+	if (rest === 'llm' && method === 'POST') return LLM.chat(request, env, runner, id);
 	if (rest === 'video' && method === 'POST') return D.startVideo(request, env, runner, id, now);
 	if (rest === 'video/complete' && method === 'POST') return D.completeVideo(request, env, runner, id, now);
 	const vp = /^video\/parts\/(\d{1,5})$/.exec(rest);

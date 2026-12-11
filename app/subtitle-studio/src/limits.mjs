@@ -85,17 +85,27 @@ export async function expireIdle(env, now) {
 		.bind(now, cutoff, now)
 		.all();
 	for (const { id } of results) {
-		const up = await db.prepare('SELECT * FROM uploads WHERE job = ?').bind(id).first();
-		if (!up) continue;
-		if (!up.done) {
-			try {
-				await env.MEDIA.resumeMultipartUpload(up.r2_key, up.upload_id).abort();
-			} catch {
-				// already completed, aborted or expired
+		try {
+			const up = await db.prepare('SELECT * FROM uploads WHERE job = ?').bind(id).first();
+			if (!up) continue;
+			if (!up.done) {
+				try {
+					await env.MEDIA.resumeMultipartUpload(up.r2_key, up.upload_id).abort();
+				} catch {
+					// already completed, aborted or expired
+				}
 			}
+			await env.MEDIA.delete(up.r2_key);
+		} catch (e) {
+			// R2 trouble must not strand the rows or stop the other jobs: the row goes regardless,
+			// and R2's own lifecycle rule on tmp/ removes what could not be deleted now.
+			console.error('expireIdle: R2 cleanup failed', id, e?.message || e);
 		}
-		await env.MEDIA.delete(up.r2_key);
-		await db.prepare('DELETE FROM uploads WHERE job = ?').bind(id).run();
+		try {
+			await db.prepare('DELETE FROM uploads WHERE job = ?').bind(id).run();
+		} catch (e) {
+			console.error('expireIdle: uploads row', id, e?.message || e);
+		}
 	}
 	await db.prepare('DELETE FROM job_starts WHERE at < ?').bind(now - 2 * DAY_MS).run();
 	return results.map((r) => r.id);
