@@ -44,7 +44,7 @@ export async function route(request, env, ctx, now = Date.now()) {
 
 	// The runner area is the exact root and everything under it: runner token or 404, never the
 	// Access JWT path (terraform bypasses Access for this prefix, so a JWT here proves nothing).
-	if (path === '/api/runner' || path.startsWith('/api/runner/')) return runnerApi(request, env, path.slice('/api/runner'.length) || '/', now);
+	if (path === '/api/runner' || path.startsWith('/api/runner/')) return runnerApi(request, env, path.slice('/api/runner'.length) || '/', now, ctx);
 
 	const who = await verifyAccess(request, env);
 	if (!who) throw new HttpError(401, 'sign in through Cloudflare Access');
@@ -115,6 +115,7 @@ async function pageApi(request, env, path, who, now) {
 	}
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/video$/)) && method === 'DELETE') {
 		const job = await S.getJob(db, r[1]);
+		RET.refusePurged(job);
 		if (job.state !== 'done') throw new HttpError(409, 'a video can be deleted once the job is done');
 		return json(await D.deleteVideos(env, job.id, now));
 	}
@@ -416,7 +417,7 @@ const versionOk = R.versionOk;
 /** A folder path the runner reports, for display only. */
 const shortPath = (p) => (typeof p === 'string' && p ? p.replace(/[\u0000-\u001f]/g, '').slice(0, 300) : null);
 
-async function runnerApi(request, env, path, now) {
+async function runnerApi(request, env, path, now, ctx) {
 	const runner = await runnerAuth(request, env);
 	const db = env.DB;
 	const method = request.method;
@@ -429,10 +430,14 @@ async function runnerApi(request, env, path, now) {
 			.bind(String(b.version || '').slice(0, 40), String(b.commit || '').slice(0, 64), b.busy_heavy ? 1 : 0, Number(b.disk_free_gb) || null, b.low_disk ? 1 : 0, now, Array.isArray(b.delivers) ? JSON.stringify(b.delivers.filter((x) => ['local', 'r2', 'drive'].includes(x))) : null, shortPath(b.local_dir), shortPath(b.recordings_dir), runner.name)
 			.run();
 		try {
-			await RET.sweep(env, now, L.expireIdle); // idle jobs expire; finished jobs past 30 days lose their text
+			await L.expireIdle(env, now); // idle unfinished jobs become failed "expired" (awaited: cheap, one UPDATE)
 		} catch (e) {
-			console.error('sweep', e?.message || e); // never costs the heartbeat
+			console.error('expireIdle', e?.message || e); // never costs the heartbeat
 		}
+		// The purge can touch R2 for several jobs: keep it off the heartbeat's latency. Without a ctx (tests) it is awaited.
+		const purge = RET.purgeQuietly(env, now);
+		if (ctx?.waitUntil) ctx.waitUntil(purge);
+		else await purge;
 		return json({ ok: true, min_version: env.MIN_RUNNER_VERSION || null });
 	}
 	if (path === '/self' && method === 'GET') {

@@ -238,10 +238,18 @@ How the purge works (decided by Sonnet-5.5, details):
   fails, the text is already gone and `purge_pending` stays 1: the next sweep finishes it.
 - **Kept (non-sensitive metadata):** id, service date, creation and finish times, state, `failed_stage`, languages, the
   style JSON (fonts, sizes, positions), duration and span, revision numbers, token count, who started it, the source kind,
-  and every delivery receipt (file name, size, MD5; the R2 receipt is marked `deleted`).
+  and every delivery receipt's kind, size, MD5 and state (the R2 receipt is marked `deleted`). The receipt's name and path
+  (`deliveries.key`, `ref`) are scrubbed to `deleted-<job id>` and `deleted`, since a path can carry a meeting's name (the
+  key stays unique per job because Drive receipts have a unique index on it).
 - **Title:** replaced by "Deleted after 30 days" (or "Deleted" after "Delete now"). The title is the most likely
-  place for a private meeting's name, and nothing on a purged job needs it. The file name in the receipt still carries
-  the name of the saved video, because that is how the church finds the file on its computer. Decided by Sonnet-5.5.
+  place for a private meeting's name, and nothing on a purged job needs it. The saved video's name is built by the runner
+  from the service date and languages (`Heartbeat-<date>-sermon-<langs>-1080p.mp4`), not from the title. The file on the
+  Mac mini keeps its name because it is the deliverable; the website forgets it. Decided by Sonnet-5.5.
+- **Word list kept on purpose.** "Change it everywhere" with Remember stores only `(from, to, added_by, at)` in the shared
+  `words` table: church vocabulary (names, terms) meant to persist across jobs. It holds words, not sentences, is not per
+  job, and is not purged. Nothing else per job lives outside the purged tables.
+- **Heartbeat.** Idle expiry stays awaited on the heartbeat (one cheap UPDATE); the purge runs in `ctx.waitUntil`, so it
+  never adds to the heartbeat's latency. The cron handler awaits both.
 - **Refused afterwards:** a purged job answers 409 `purged` to edits, replace, span, advance, retry, restyle and publish
   tracks (also guarded inside each SQL statement). The pages show "Text deleted after 30 days" and nothing to do.
 - **Runner.** `GET /api/runner/expired` also lists jobs purged in the last 60 days. The runner deletes their working

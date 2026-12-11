@@ -4,7 +4,7 @@
 // computer is the deliverable and is never touched. Decided by Charles (2026-12-12); the rest by Sonnet-5.5.
 //
 // What stays (non-sensitive metadata): id, dates, state, languages, style, durations, token counts, who
-// made it, and the delivery receipts (file name, size, MD5). What goes: title, source id, sentences and
+// made it, and the delivery receipts (size, MD5, state; their names and paths are scrubbed). What goes: title, source id, sentences and
 // translations, the edit history, suggestions, QA and any data blob, the error text.
 import { HttpError } from './util.mjs';
 import { DAY_MS } from './limits.mjs';
@@ -80,6 +80,9 @@ export async function purgeJob(env, id, now, dueBefore = null) {
 		db.prepare('DELETE FROM sentences WHERE job = ?').bind(id),
 		db.prepare('DELETE FROM translations WHERE job = ?').bind(id),
 		db.prepare('DELETE FROM edits WHERE job = ?').bind(id),
+		// Receipts keep kind, size, MD5 and state, but not the name or path (a path can carry a meeting's name).
+		// The key is unique per job because Drive receipts have a unique index on it.
+		db.prepare(`UPDATE deliveries SET key = 'deleted-' || job, ref = 'deleted' WHERE job = ?`).bind(id),
 	]);
 	try {
 		await cleanBinary(env, id);
@@ -131,6 +134,16 @@ export async function deleteNow(env, id, now) {
 /** Refuse a change to a purged job, in plain words. */
 export function refusePurged(job) {
 	if (job?.purged_at != null) throw new HttpError(409, 'The text of this video was deleted, so it can no longer be changed.', 'purged');
+}
+
+/** The purge alone, for the heartbeat's waitUntil: never throws. */
+export async function purgeQuietly(env, now) {
+	try {
+		return await purgeDue(env, now);
+	} catch (e) {
+		console.error('purgeDue', e?.message || e);
+		return [];
+	}
 }
 
 /** The hourly Cron Trigger: idle expiry too, so both happen with no runner online. */

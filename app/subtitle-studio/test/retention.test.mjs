@@ -105,9 +105,13 @@ test('only the text goes: metadata, receipts and token counts stay; R2 is emptie
 	// Receipts: the local one is untouched, the R2 one says its copy is gone.
 	const d = (await env.DB.prepare('SELECT kind, key, state, size, md5 FROM deliveries WHERE job = ? ORDER BY kind').bind(id).all()).results;
 	assert.deepEqual(d, [
-		{ kind: 'local', key: 'Private elders meeting.mp4', state: 'done', size: 999, md5: 'd'.repeat(32) },
-		{ kind: 'r2', key: 'out/v-r3.mp4', state: 'deleted', size: 5, md5: 'e'.repeat(32) },
+		{ kind: 'local', key: `deleted-${id}`, state: 'done', size: 999, md5: 'd'.repeat(32) },
+		{ kind: 'r2', key: `deleted-${id}`, state: 'deleted', size: 5, md5: 'e'.repeat(32) },
 	]);
+	// Names and paths are gone from every receipt column.
+	const refs = (await env.DB.prepare('SELECT ref FROM deliveries WHERE job = ?').bind(id).all()).results;
+	assert.ok(refs.every((r) => r.ref === 'deleted'));
+	assert.ok(!JSON.stringify((await env.DB.prepare('SELECT * FROM deliveries WHERE job = ?').bind(id).all()).results).includes('elders'));
 	assert.deepEqual(keysOf(env, id), []);
 	assert.equal(env.MEDIA._uploads.has(mp.uploadId), false);
 	// A job that is not old enough keeps everything.
@@ -310,4 +314,72 @@ test('a job restyled while the sweep runs is left alone (the claim is guarded)',
 	await cron(env, now());
 	assert.equal((await row(env, idOf('a'))).purged_at, null);
 	assert.equal(await count(env, 'sentences', idOf('a')), 1);
+});
+
+test('receipt names and paths are scrubbed for every kind, including Drive (unique key per job)', async () => {
+	const { env, call } = await setup();
+	for (const c of ['a', 'b']) {
+		await seedJob(env, idOf(c));
+		await env.DB.prepare(`INSERT INTO deliveries (job, kind, lang, rev, key, state, ref, at) VALUES (?, 'drive', '', 3, 'Elders-private.mp4', 'done', 'Drive/Elders-private.mp4', 1)`).bind(idOf(c)).run().catch(() => {});
+		await env.DB.prepare(`INSERT INTO deliveries (job, kind, lang, rev, key, state, ref, at) VALUES (?, 'yt', 'fa', 3, 'fa', 'done', 'trackid', 1)`).bind(idOf(c)).run();
+	}
+	// Two jobs cannot share a Drive name, so only 'a' has the Drive receipt; both are purged without a unique clash.
+	assert.equal((await call('POST', `/api/jobs/${idOf('a')}/purge`, {})).status, 200);
+	assert.equal((await call('POST', `/api/jobs/${idOf('b')}/purge`, {})).status, 200);
+	const all = (await env.DB.prepare('SELECT kind, key, ref FROM deliveries').all()).results;
+	assert.ok(all.length >= 6 && all.every((r) => r.key.startsWith('deleted-') && r.ref === 'deleted'), JSON.stringify(all));
+});
+
+test('the heartbeat answers first: the purge goes to ctx.waitUntil, expiry stays awaited', async () => {
+	const { env, tick } = await setup({ MAX_OPEN_JOBS: '1000' });
+	await seedJob(env, idOf('a'));
+	await seedJob(env, idOf('c'), { state: 'check', updated: T0 });
+	tick(31 * DAY_MS);
+	const pending = [];
+	const ctx = { waitUntil: (p) => pending.push(p) };
+	const mk = () => new Request(ORIGIN + '/video/api/runner/heartbeat', { method: 'POST', headers: { authorization: `Bearer mini.${SECRET}`, 'content-type': 'application/json' }, body: JSON.stringify({ version: '0.4.0' }) });
+	const res = await route(mk(), env, ctx, T0 + 31 * DAY_MS);
+	assert.equal(res.status, 200);
+	// Expiry is visible at once; the purge was only handed to waitUntil.
+	assert.equal((await row(env, idOf('c'))).error, 'expired');
+	assert.equal(pending.length, 1);
+	await Promise.all(pending);
+	assert.ok((await row(env, idOf('a'))).purged_at);
+	// An error in the deferred purge is logged, never thrown.
+	const realPrepare = env.DB.prepare;
+	env.DB.prepare = (sql) => {
+		if (/purged_at IS NULL AND/.test(sql)) throw new Error('boom');
+		return realPrepare(sql);
+	};
+	const realErr = console.error;
+	console.error = () => {};
+	try {
+		const p2 = [];
+		await route(mk(), env, { waitUntil: (p) => p2.push(p) }, T0 + 32 * DAY_MS);
+		await Promise.all(p2);
+	} finally {
+		console.error = realErr;
+		env.DB.prepare = realPrepare;
+	}
+});
+
+test('deleting the stored video of a purged job is refused with 409 purged', async () => {
+	const { env, call } = await setup();
+	await seedJob(env, idOf('a'));
+	await call('POST', `/api/jobs/${idOf('a')}/purge`, {});
+	const r = await call('DELETE', `/api/jobs/${idOf('a')}/video`);
+	assert.equal(r.status, 409);
+	assert.equal(r.body.code, 'purged');
+});
+
+test('"remember" stores only words in the shared word list, never a per-job sentence', async () => {
+	const { env, call } = await setup();
+	await seedJob(env, idOf('a'), { state: 'english' });
+	await env.DB.prepare(`UPDATE sentences SET text = 'Wongi spoke', hash = 'hx' WHERE job = ?`).bind(idOf('a')).run();
+	assert.equal((await call('POST', `/api/jobs/${idOf('a')}/replace`, { find: 'Wongi', replace: 'Wonki', remember: true })).status, 200);
+	const w = (await env.DB.prepare('SELECT from_text, to_text FROM words').all()).results;
+	assert.deepEqual(w, [{ from_text: 'Wongi', to_text: 'Wonki' }]);
+	await env.DB.prepare(`UPDATE jobs SET state = 'done' WHERE id = ?`).bind(idOf('a')).run();
+	await call('POST', `/api/jobs/${idOf('a')}/purge`, {});
+	assert.equal((await env.DB.prepare('SELECT COUNT(*) n FROM words').first()).n, 1);
 });
