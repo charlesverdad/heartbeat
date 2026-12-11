@@ -4,3 +4,4 @@ runner/.venv/
 runner/work/
 __pycache__/
 wrangler.deploy.jsonc
+/public/video/runner/

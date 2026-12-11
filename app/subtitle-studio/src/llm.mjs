@@ -64,7 +64,10 @@ function upstreamUrl(env) {
 	} catch {
 		throw new HttpError(503, 'translation is not set up on the website (no AI endpoint)', 'llm_unconfigured');
 	}
-	if (base.protocol !== 'https:' || base.username || base.password) throw new HttpError(503, 'translation endpoint must be https', 'llm_unconfigured');
+	// https only, except a loopback address (a fake upstream in local testing: the deployed Worker
+	// cannot reach anybody's loopback, so this opens nothing in production).
+	const loopback = ['localhost', '127.0.0.1'].includes(base.hostname);
+	if ((base.protocol !== 'https:' && !(base.protocol === 'http:' && loopback)) || base.username || base.password) throw new HttpError(503, 'translation endpoint must be https', 'llm_unconfigured');
 	const dep = String(env.AZURE_OPENAI_DEPLOYMENT || DEFAULT_DEPLOYMENT);
 	if (!/^[A-Za-z0-9._-]{1,64}$/.test(dep)) throw new HttpError(503, 'translation deployment name', 'llm_unconfigured');
 	const ver = String(env.AZURE_OPENAI_API_VERSION || API_VERSION);
