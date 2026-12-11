@@ -27,6 +27,13 @@ pipeline, briefs and glossaries as the skill.
 
 ## Where the video comes from
 
+> **Update 2026-12-11, decided by Charles:** there is **no Google Drive and no R2 delivery by default**.
+> The runner lives on the church's media Mac mini. Recordings are picked up from a **folder on that
+> computer** (or uploaded in the browser, or a YouTube link), and the finished video **stays on that
+> computer** in a local folder. Everything the Mac mini needs is **downloadable from the website**
+> (the installer). See "Local output and the installer" below. Drive and R2 below are still there as
+> opt-ins; read "Drive" in this section as "the recordings folder".
+
 YouTube decides by IP address first. From datacenter IPs (Cloudflare, AWS, Fly)
 yt-dlp gets "Sign in to confirm you're not a bot". Cookies don't reliably help,
 and PO tokens are now bound to each video, so a cloud download needs a
@@ -314,6 +321,20 @@ Logged per job.
 - ☐ **S7:** v1 languages are Farsi and Traditional Chinese, one or both.
 - ☐ **S8:** Nothing is public by default; publishing is a separate, explicit
   step.
+- **D5 (2026-12-11, decided by Charles; supersedes D1's R2 default):** no Drive and no R2 by default.
+  The finished video is saved on the church computer in a local folder (default
+  `~/Movies/Subtitled Sermons`); recordings are picked up from a local folder. R2 and rclone/Drive
+  remain opt-ins in `SUBS_DELIVER_TO`.
+- **D6 (decided by Sonnet-5.5): translation goes through the Worker**, so the Mac mini holds no AI key.
+  `POST /api/runner/jobs/:id/llm`; the Worker holds `AZURE_OPENAI_KEY` (a secret set by `deploy.sh --secret`)
+  and fixes the model. Its token budget is the authority; the runner's check is a pre-check.
+- **D7 (decided by Sonnet-5.5): the installer is one self-contained file** with the runner bundle appended
+  as base64 (see below), not a second authenticated download.
+- **D8 (decided by Sonnet-5.5): runner keys are made on the website**, at most 5 active, name chosen by the
+  person; the old `scripts/add-runner.sh` stays for developers.
+- **D9 (decided by Sonnet-5.5): recordings are chosen by an opaque id** (`local-` + 32 hex of a hash of
+  the file name), never a path. The Worker only passes ids the runner listed, and the runner resolves an id
+  back to a file by listing its own folder.
 - **D1 (2026-12-11, decided by Sonnet-5.5; supersedes the Drive default in S2):**
   R2 is the default delivery target and Drive is opt-in. The user finds giving the
   runner Drive access too sensitive; with R2 the runner needs no Google
@@ -406,3 +427,109 @@ message says so). A job that hits its token budget fails with a plain message; r
 the same way until an admin raises `JOB_TOKEN_BUDGET`. A 5-hour sermon rendered for one language
 pair is far inside 600k tokens; the budget is a runaway guard, not a quota.
 
+
+## Local output and the installer (2026-12-11)
+
+**Decided by Charles:** the finished video stays on the church computer; recordings come from a local
+folder; the website offers everything the Mac mini needs. Details below were decided by Sonnet-5.5.
+
+### Local delivery
+
+- `SUBS_DELIVER_TO` defaults to `local:~/Movies/Subtitled Sermons` (created if missing). `r2` and an
+  rclone path are opt-ins; they can be combined with commas.
+- Written to a dot-named temporary file in the output folder, checked against its MD5, then linked into
+  place (`os.link`, which fails instead of overwriting), so a half-written file never has the final name
+  and an existing file is never replaced. A name collision gets `-2`, `-3`, ...; the same bytes already
+  there count as the same delivery. Free space is checked first.
+- A receipt goes to the Worker with the existing delivery mechanism: `kind: 'local'`, `key` = file name,
+  `ref` = full path, plus `size` and `md5` (stored on the `deliveries` row). The done screen shows "Saved
+  on the church computer" with the folder and file name from the job's `delivered.local`.
+- The heartbeat reports `delivers: ['local', ...]`, `local_dir` and `recordings_dir`, so step 4 shows the
+  local folder as the default destination, and R2/Drive rows only when the runner reports them.
+
+### Local recordings
+
+- `SUBS_RECORDINGS` is a local folder (absolute or `~`) or an rclone path. For a local folder the runner
+  lists video files (`mp4 mov mkv m4v`, newest first, 100 at most) with size, modified time and duration
+  (ffprobe, cached by name/size/mtime), every 60 s. Files touched in the last minute are not offered (still
+  recording). The listing carries ids and names, never paths.
+- Path safety: only files directly inside the folder; dot files, sub-folders and symlinks that resolve
+  outside the folder are ignored; a recording is looked up by id in a fresh listing (a hash, never a path
+  from the network); the job id must be 32 hex before it becomes a folder name; the file is hard-linked (or
+  copied) into the job folder.
+- Job source kind `local`; the Worker accepts only ids the runner listed and keeps `local-…` ids and Drive
+  ids apart.
+
+### Translation through the Worker
+
+- `POST /api/runner/jobs/:id/llm` (runner auth, fenced by job, runner and epoch; only in `resolving` and
+  `translating`). Whitelist: `messages` (1 to 40; roles system/user/assistant; text only; 200 KB in total),
+  `max_completion_tokens` (1 to 16000), `response_format` (`text` or `json_object`). Anything else
+  (`model`, `tools`, `stream`, ...) is a 400, not ignored. The Worker adds the deployment (`AZURE_OPENAI_DEPLOYMENT`,
+  default `gpt-6.2-astra`) and its key, forwards, and charges the response's `usage` to `jobs.tokens_used`, the
+  same total `/usage` reads. A job at or over budget gets 402 `budget_exceeded` before any upstream call.
+- **The budget is a soft cap** (accepted with the GLM check of f7a1432): calls in flight when the last
+  tokens are charged (two batches at a time, plus the resolver) can carry the total a little past
+  `JOB_TOKEN_BUDGET`; the next call is refused. The overshoot is bounded by the calls running at once, not
+  unbounded, and the Worker's count is the authority (the runner's own check is only a pre-check).
+- `SUBS_PROVIDER=worker` (the runner default) uses `WorkerProvider` in `youtube/zh_subs/provider.py`;
+  `azure` and `claude` stay for local use. The Worker's reply is in Azure's shape plus a `budget` object, so
+  the runner does not charge a second time.
+- Endpoint: `AZURE_OPENAI_ENDPOINT` must be https (an `http` loopback address is allowed only so tests can
+  use a fake upstream; the deployed Worker cannot reach anybody's loopback).
+
+### Runner keys from the website
+
+`#/setup` ("Set up the church computer"). `POST /api/runners` makes `<name>.<secret>`, 32 random bytes as
+base64url, shown once in the response; only the SHA-256 of the secret is stored (`runners.token_hash`), the
+same thing `runnerAuth` verifies for keys made by `add-runner.sh`. At most 5 active keys, enforced in the
+`INSERT` (two requests cannot both take the last slot); a revoked key's name can be reused. `DELETE
+/api/runners/:name` revokes at once (the row stays). Mutations are Access user plus Origin check; the runner
+area never takes them.
+
+### The installer
+
+- `scripts/build-runner-bundle.sh` (run by `deploy.sh`) builds `runner.tar.gz` and `install.command` into
+  `public/video/runner/` (git-ignored). The bundle is the runner plus the `youtube/zh_subs` modules it imports
+  (the build fails if an import is missing), `requirements.txt` and `VERSION`.
+- **Bundle download, chosen: embedded.** The installer is one file with the tarball appended as base64 after an
+  `__ARCHIVE__` line and its SHA-256 written in the script. Why: Access protects `/video/runner/*` and a
+  Terminal `curl` has no Access cookie, so a second download would need either a bypass path or a credential
+  typed before the key exists. Embedded needs neither; the person downloads one file in their signed-in
+  browser. `runner.tar.gz` is also served (behind Access) for developers. The alternative, a bundle path
+  under the runner bypass authorised by the key, was rejected: it widens the unauthenticated surface and ties
+  installing to having the key first.
+- `install.command` (bash 3.2 compatible; macOS opens it in Terminal on double-click, or `bash install.command`):
+  checks Apple silicon and macOS 13+; finds Homebrew or offers to install it (asks y/N); installs
+  `python@3.12 ffmpeg yt-dlp deno` after asking (deno is added by Sonnet-5.5: yt-dlp needs a JavaScript runtime
+  for YouTube); venv `~/.heartbeat-subtitles/venv` and `pip install -r requirements.txt` (mlx-whisper,
+  opencc); unpacks into `~/.heartbeat-subtitles/repo` (the same layout as the repository, so the runner's
+  paths need no change); fetches the fonts; pre-fetches the three Whisper models with visible progress; asks
+  for the key with `read -s` and saves it with `security -i` on stdin (service
+  `heartbeat-subtitle-runner`, account = runner name: what the runner already reads); asks the recordings and
+  output folders (defaults `~/Movies` and `~/Movies/Subtitled Sermons`); writes
+  `~/Library/LaunchAgents/au.com.heartbeatchurch.subtitles-runner.plist` (settings only; `SUBS_PROVIDER=worker`,
+  `SUBS_YOUTUBE_TRACKS=0`; run under `caffeinate -i` so the Mac does not idle-sleep); `launchctl bootstrap
+  gui/$UID`; polls `GET /api/runner/self` with the key (curl header from stdin) until the runner is online with
+  this version.
+- Re-running updates in place and keeps the key and folders (`~/.heartbeat-subtitles/settings`, not secret)
+  unless `--replace-key`. `--uninstall` removes the agent, optionally the key, the install and the job
+  folders, never videos or recordings. `--dry-run` changes nothing (tested in a temp HOME).
+- Gatekeeper: a downloaded `.command` is quarantined; right-click, Open, Open (once). A download also loses
+  the executable bit, so the page gives `bash ~/Downloads/install.command` as the fallback. Both are on the
+  setup page and in the script header.
+- The page flags runners older than `MIN_RUNNER_VERSION` ("Download the installer again to update"). The
+  minimum is 0.4.0 (the protocol gained `/llm`, local delivery and `local` sources).
+
+### Security notes for this change
+
+- New page endpoints (`POST/DELETE /api/runners`) are behind Access with the Origin check. New runner
+  endpoints (`/llm`, `/self`) take the runner token only. The installer files are served behind Access as
+  `no-store` attachments with `nosniff`.
+- No secret in argv, files or logs: the key goes through `read -s`, `security -i` stdin and `curl -H @-`;
+  the plist has none; the Worker's AI key is a Wrangler secret piped from `tofu output -raw` without echo;
+  the runner holds no AI key at all.
+- Worker-side whitelisting and caps on the LLM request; upstream errors are summarised (status and the first
+  200 characters of the upstream text), never the request or the key.
+- From the GLM check of f7a1432: `expireIdle` now survives an R2 failure per job (the D1 rows are always
+  removed), and every uploaded part bumps `jobs.updated_at`, so a long upload is not expired mid-way.

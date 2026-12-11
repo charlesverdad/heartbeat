@@ -924,3 +924,12 @@ Decided by Opus 5.5, for Charles's request to "only correct a few" lines:
   `provider.py` (`before_call`/`after_call`), the runner's `stages.guard` wires it to the Worker's per-job D1 total.
   `security -i` exits 0 on a failed command: read stderr. Pass keychain secrets as `-X <hex>` on stdin. A CalledProcessError
   str() contains the whole argv: never log or report it raw (`runner/redact.py`).
+- Local-output change (2026-12-11, Charles: no Drive/R2 by default, video stays on the Mac mini): the runner's AI key
+  is gone (translation via the Worker `/llm`, key = Wrangler secret `AZURE_OPENAI_KEY`, `deploy.sh --secret`). The
+  `WorkerProvider` is `server_metered`: the Worker already charged the usage, so `stages.guard` must not charge again.
+  A Terminal `curl` has no Access cookie, so the installer embeds its bundle (base64 after `__ARCHIVE__`) rather than
+  fetching it; `curl -H @-` and `security -i` keep the key out of argv. A downloaded `.command` loses +x and is
+  quarantined: document right-click > Open and `bash ~/Downloads/install.command`. Never put `EOF` lines inside a
+  `python3 - <<'EOF'` heredoc that edits a file containing `EOF` (the shell runs the rest). Local E2E needs a fake
+  `mlx_whisper` on PYTHONPATH (canned words) and a fake chat server on 127.0.0.1 (the Worker allows an http loopback
+  endpoint only); the recording must be older than 60 s (the runner skips files still being written).

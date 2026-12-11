@@ -42,8 +42,8 @@ state with `lease_until = 0`, so it becomes claimable.
 | Method | Path | Body or query | Returns |
 |---|---|---|---|
 | GET | `/api/jobs` | | `{jobs:[summary]}`, newest first, 50 |
-| POST | `/api/jobs` | `{source:{kind:'drive'\|'upload'\|'youtube', id}, title, date?}` | `{job}` (state `queued`) |
-| GET | `/api/jobs/:id` | | `{job, runner_online, runner_low_disk, delivers, video}`. `runner_low_disk` is true when every online runner reports it is under its disk reserve (heavy stages wait). `delivers` is what the online runners report they can deliver to (`"r2"`, `"drive"`; `[]` when none is online). `video` is the newest stored video, `{rev, key, name, size, md5, at, current}`, or null |
+| POST | `/api/jobs` | `{source:{kind:'local'\|'drive'\|'youtube', id}, title, date?}` | `{job}` (state `queued`). `local` is a recording the runner listed from its recordings folder (an opaque `local-<32 hex>` id); `drive` a Drive recording it listed; uploads go through `/api/uploads` |
+| GET | `/api/jobs/:id` | | `{job, runner_online, runner_low_disk, delivers, video}`. `runner_low_disk` is true when every online runner reports it is under its disk reserve (heavy stages wait). `delivers` is what the online runners report they can deliver to (`"local"`, `"r2"`, `"drive"`; `[]` when none is online); `local_dir` is the folder a runner saves finished videos in, for display (null when none is online). `video` is the newest stored video, `{rev, key, name, size, md5, at, current}`, or null |
 | DELETE | `/api/jobs/:id/video` | | `{deleted, changed}`. Allowed in `done`. Removes the stored videos from R2; the receipts stay, marked `deleted` |
 | GET | `/api/jobs/:id/sentences` | | `{rev, sentences:[{sid, start, end, kind, text, base, hash, suggest?, edited_by?, tr?:{fa?, zh?}}]}` |
 | POST | `/api/jobs/:id/edits` | `{edits:[{sid, field:'en'\|'fa'\|'zh'\|'kind', text, base_hash, en_hash?}]}` | `{rev, applied:[sid], conflicts:[{sid, field, current}]}`. `en_hash` is required for `fa`/`zh` (see below) |
@@ -58,9 +58,15 @@ state with `lease_until = 0`, so it becomes claimable.
 | PUT | `/api/uploads/:job/:part` | bytes, `Content-Length` | `{n, etag}` |
 | POST | `/api/uploads/:job/complete` | `{parts:[{n, etag}]}` | `{job}` (state `fetching`). See Uploads below |
 | DELETE | `/api/uploads/:job` | | `{ok}`. Aborts the R2 upload and deletes the job. Allowed only while `uploading` (409 once complete) |
-| GET | `/api/recordings` | | `{items:[{id, name, size, duration?, modified}]}`, the latest Drive listing the runner reported |
+| GET | `/api/recordings` | | `{items:[{kind:'local'\|'drive', id, name, size, duration?, modified}], at, folder}`, the latest listing the runner reported; `folder` is the runner's recordings folder when it is local |
 | GET | `/api/words` | | `{words:[{from?, to, added_by, at}]}` |
-| GET | `/api/runners` | | `{runners:[{name, version, git_commit, busy_heavy, disk_free_gb, low_disk, last_seen, revoked, online}]}` |
+| GET | `/api/runners` | | `{min_version, max_runners, runners:[{name, version, git_commit, busy_heavy, disk_free_gb, low_disk, last_seen, online, outdated, local_dir, recordings_dir, created_at, created_by}]}`: the keys that are not revoked. `outdated` is a version below `min_version` |
+| POST | `/api/runners` | `{name?}` (lowercase letters, digits, dashes, up to 40; default `church-mini`) | 201 `{name, token}`. **The token (`<name>.<secret>`, 32 random bytes) is shown once**; only its SHA-256 is stored. 409 `name_taken` (an active key has that name) or `runner_limit` (5 active keys). Origin-checked |
+| DELETE | `/api/runners/:name` | | `{ok}`. Revokes: the key stops working at once. 404 if there is no such active key. Origin-checked |
+
+Static downloads (behind Access, `Cache-Control: no-store`, attachments): `GET /video/runner/install.command`
+(the self-contained installer, runner bundle embedded) and `GET /video/runner/runner.tar.gz` (the bundle
+alone). Both are built by `scripts/build-runner-bundle.sh`.
 
 `style` is
 
@@ -81,7 +87,7 @@ language. `langs` is derived from `subs`.
 
 | Method | Path | Body | Returns |
 |---|---|---|---|
-| POST | `/api/runner/heartbeat` | `{version, commit, busy_heavy:bool, disk_free_gb, low_disk:bool, delivers?:['r2'\|'drive']}` | `{ok, min_version}`. `low_disk` is the runner saying it is under `SUBS_MIN_FREE_GB` (default 30) and takes no heavy stage. Each heartbeat also expires idle jobs (below). `delivers` is the runner's configured delivery targets (`SUBS_DELIVER_TO`); the page shows Drive only while an online runner reports it |
+| POST | `/api/runner/heartbeat` | `{version, commit, busy_heavy:bool, disk_free_gb, low_disk:bool, delivers?:['local'\|'r2'\|'drive'], local_dir?, recordings_dir?}` | `{ok, min_version}`. `low_disk` is the runner saying it is under `SUBS_MIN_FREE_GB` (default 30) and takes no heavy stage. Each heartbeat also expires idle jobs (below). `delivers` is the runner's configured delivery targets (`SUBS_DELIVER_TO`); the page shows Drive only while an online runner reports it |
 | POST | `/api/runner/claim` | `{heavy_ok:bool}` | `{job, epoch}` or 204 when there is nothing to claim. With `heavy_ok=false`, only `translating` and `delivering` are claimable |
 | POST | `/api/runner/jobs/:id/usage` | `{epoch, tokens}` | `{used, budget, remaining}`. Adds `tokens` (LLM input + output, an integer 0 to 10 million) to the job's persistent total in D1, fenced by the epoch (409 `stale_epoch`). `tokens: 0` just reads it. The budget is `JOB_TOKEN_BUDGET` (600,000). The runner reads it when a stage starts, checks `remaining > 0` before every paid call (resolver, each translation batch and retry) and reports each call's tokens; when it is used up the stage fails with a plain error. Retrying a job does not reset it |
 | GET | `/api/runner/expired` | | `{ids:[job id]}`: jobs the Worker marked `failed` with `error: 'expired'` in the last 60 days. The runner deletes those jobs' working folders |
@@ -92,8 +98,10 @@ language. `langs` is derived from `subs`.
 | PUT | `/api/runner/jobs/:id/sentences` | `{epoch, sentences:[…]}` | Replaces sentence rows. Allowed only from `transcribing` and `resolving` (`suggest`) |
 | PUT | `/api/runner/jobs/:id/translations` | `{epoch, en_rev, lang, items:[{sid, text}]}` | Stored only for sids whose current `en` revision is ≤ `en_rev` and whose `en` hash matches the one sent in each item |
 | GET | `/api/runner/jobs/:id/export` | | `{job, sentences, translations, edits, style}`, everything the build stage needs |
-| PUT | `/api/runner/recordings` | `{items:[…]}` | Replaces the recordings listing |
-| POST | `/api/runner/jobs/:id/delivery` | `{epoch, kind:'drive'\|'yt', lang?, key, state:'intent'\|'done', ref?}` | `{ok, rev}`. A Drive `key` (file name) belongs to one job: if another job holds it, 409 `name_taken` and the runner retries with a job-id suffix. The same job may repeat its own intent/done |
+| PUT | `/api/runner/recordings` | `{items:[{id, name, size, modified, duration?}]}` | Replaces the recordings listing. An id `local-<32 hex>` is a local recording (`kind: 'local'`), anything else matching a Drive id is `drive` |
+| GET | `/api/runner/self` | | `{name, version, last_seen, now, online, min_version}`: the calling runner's own row (the installer polls it to see "online") |
+| POST | `/api/runner/jobs/:id/llm` | `{epoch, messages:[{role:'system'\|'user'\|'assistant', content}], max_completion_tokens?, response_format?:{type:'text'\|'json_object'}}` | Azure-shaped `{choices:[{message:{content}, finish_reason}], usage:{prompt_tokens, completion_tokens}, budget:{used, budget, remaining}}`. See "Translation through the Worker" below |
+| POST | `/api/runner/jobs/:id/delivery` | `{epoch, kind:'local'\|'drive'\|'yt', lang?, key, state:'intent'\|'done', ref?, size?, md5?}` | `{ok, rev}`. A `local` receipt carries the saved file's name (`key`), full path (`ref`), `size` and `md5`.  A Drive `key` (file name) belongs to one job: if another job holds it, 409 `name_taken` and the runner retries with a job-id suffix. The same job may repeat its own intent/done |
 
 ### Delivering the video to R2
 
@@ -164,3 +172,26 @@ Fetching leaves files on the claiming runner's disk, so claiming `fetching` sets
 `home` to that runner. Every other machine stage is claimable only by the home runner, or by
 anyone once the home runner's `last_seen` is older than 10 minutes (or when `home` is empty).
 `home` is not shown to pages.
+
+### Translation through the Worker
+
+`POST /api/runner/jobs/:id/llm` is the only way a runner reaches the AI service by default (`SUBS_PROVIDER=worker`).
+The Worker holds the key (`AZURE_OPENAI_KEY`, a secret) and sets the model (`AZURE_OPENAI_DEPLOYMENT`, default
+`gpt-6.2-astra`; endpoint `AZURE_OPENAI_ENDPOINT`).
+
+- Fenced like every job write (409 `stale_epoch`), and only while the job is `resolving` or `translating`
+  (409 `wrong_stage`).
+- Request whitelist: `epoch`, `messages`, `max_completion_tokens`, `response_format`. Any other field is 400
+  `bad_llm_request` (so no `model`, `tools`, `functions`, `stream`). `messages`: 1 to 40, text content only,
+  200 KB in total (413 above). `max_completion_tokens`: integer 1 to 16000 (default 16000).
+- Budget: the usage in the upstream response (`prompt_tokens + completion_tokens`; an estimate if the reply
+  has none) is added to the job's `tokens_used`, the same total `/usage` reads. At or over `JOB_TOKEN_BUDGET`
+  the call is refused before any upstream request: 402 `budget_exceeded`. It is a soft cap: calls already in
+  flight can carry the total past the budget by at most what they use.
+- Errors: 503 `llm_unconfigured` (no key or endpoint), 429 / 502 / 400 `llm_upstream` (the upstream's status,
+  with its first 200 characters), 503 `llm_upstream` (no answer). Nothing is charged for a failed call.
+
+### Local delivery and local recordings
+
+See DESIGN.md "Local output and the installer". The receipt for a saved file is `kind:'local'` on the delivery
+endpoint above; the job's `data.delivered.local` holds the full path for the done screen.

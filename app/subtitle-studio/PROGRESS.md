@@ -109,3 +109,35 @@ Fixed before the first production deploy; details and the limit table are in DES
 - To store the YouTube OAuth client from now on: `python3 youtube/captions/yt_captions.py store-client <client_secret.json>`.
 - After deploy, check by hand: `curl -i https://live-translate.heartbeatchurch.com.au/video/api/runner` (expect 401
   "runner token", not an Access page) and a page route without credentials.
+
+## Local output, runner keys and the installer (2026-12-11, Sonnet-5.5; decisions by Charles)
+
+Charles decided: no Drive and no R2 by default, the finished video stays on the church Mac mini, recordings
+come from a local folder, and everything the Mac mini needs is downloadable from the website.
+
+Done (runner 0.4.0, `MIN_RUNNER_VERSION` 0.4.0):
+- [x] Local delivery (`local:<folder>`, default `~/Movies/Subtitled Sermons`): temp name, MD5, atomic link,
+      suffix on collision, `kind:'local'` receipt (path, size, md5). R2 and rclone are opt-ins.
+- [x] Local recordings folder (`SUBS_RECORDINGS`), listed by opaque id with size, mtime, duration; path-safe;
+      job source kind `local`. Pages: "Saved on the church computer", the local folder as the default
+      destination on step 4, "recordings on the church computer" on step 1.
+- [x] Translation through the Worker (`/llm`, `WorkerProvider`, Worker-side whitelist, caps and budget);
+      the Mac mini holds no AI key. `deploy.sh --secret` sets `AZURE_OPENAI_KEY` from `tofu output -raw openai_key`.
+- [x] Runner keys on the website (`#/setup`, `POST/DELETE /api/runners`, 5 active, hashed, shown once).
+- [x] `install.command` (self-contained, bundle embedded, sha256 checked) and `scripts/build-runner-bundle.sh`
+      (run by `deploy.sh`; output git-ignored). `--dry-run`, `--uninstall`, `--replace-key`.
+- [x] Fixes from the GLM check of f7a1432: `expireIdle` survives R2 failures; upload parts bump `updated_at`.
+- [x] Tests: Worker 89 (node), runner 80 (python), pipeline 308 (python). Local E2E (below) passed.
+
+Local E2E (2026-12-11, `wrangler dev --port 8795`, scratch persist dir, fake AI upstream on 127.0.0.1:8796,
+a stand-in `mlx_whisper`, `say` + ffmpeg test video): created a key on the website, ran the real daemon with it,
+the recording was listed from the local folder, the job went through every stage (translation through the Worker,
+3 upstream calls, 450 tokens charged once each by the Worker), the burned video was saved in the output folder
+with no temp file left, the Worker held a `local` receipt (path, size, md5 matching the file), and revoking the
+key stopped the runner. No paid calls.
+
+Still to do (for people, after deploy):
+- [ ] `deploy.sh --secret` once (sets the Worker's AI key), then deploy.
+- [ ] On the Mac mini: make a key on `/video/#/setup`, download and run the installer (steps on that page).
+- [ ] Confirm macOS permissions for the Movies folder on first run (an Allow prompt).
+- [ ] Remove the old `launchd.plist` / `add-runner.sh` path from any developer Mac that had it.
