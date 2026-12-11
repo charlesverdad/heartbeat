@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8" />
+	<meta name="viewport" content="width=device-width, initial-scale=1" />
+	<title>Live translation · Heartbeat</title>
+	<meta name="description" content="Live captions in Vietnamese, Farsi and Traditional Chinese, for people in the room, in a Zoom class, or watching later." />
+	<link rel="icon" href="/brand/favicon.svg" type="image/svg+xml" />
+	<link rel="apple-touch-icon" href="/brand/apple-touch-icon.png" />
+	<link rel="stylesheet" href="/app.css" />
+	<link rel="stylesheet" href="/console.css" />
+</head>
+<body class="home-page">
+	<header class="topbar">
+		<img class="logo" src="/brand/heartbeat-lockup-black.svg" alt="Heartbeat" />
+		<span class="app">Live translation</span>
+		<span class="spacer"></span>
+		<a class="toplink" href="#guides">Guides</a>
+		<a class="button signin" href="/operator">Team sign in</a>
+	</header>
+
+	<main class="home-main">
+		<div class="home-intro">
+			<p class="kicker">Heartbeat Church · captions in your language</p>
+			<h1>What are you translating today?</h1>
+			<p class="lede">Live captions in Vietnamese, Farsi and Traditional Chinese, for people in the room, in a Zoom class, or watching later. Pick what you're doing and you'll only see what that needs.</p>
+		</div>
+
+		<div class="jobs">
+			<a class="job" href="/operator">
+				<span class="ico"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M7 20h10M12 16v4M7 12h6"></path></svg></span>
+				<span class="title">A Sunday service</span>
+				<span class="who">For the media team at the FreeShow computer</span>
+				<span class="what">Captions on the projector and on phones in the room. Check the sound, press Start, and it looks after itself.</span>
+				<span class="grow"></span>
+				<span class="go solid">Set up the service <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"></path></svg></span>
+			</a>
+
+			<a class="job" href="/operator#zoom">
+				<span class="ico"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="6" width="13" height="12" rx="2"></rect><path d="M15.5 10.5 21 7.5v9l-5.5-3"></path></svg></span>
+				<span class="title">A Zoom class</span>
+				<span class="who">For a pastor or teacher running a class online</span>
+				<span class="what">Your webcam with captions written on it. Share that window in Zoom and every student sees them, with nothing to set up on their side.</span>
+				<span class="grow"></span>
+				<span class="go">Start a Zoom class <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"></path></svg></span>
+			</a>
+
+			<a class="job" href="/video">
+				<span class="top">
+					<span class="ico"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="m10 9 5 3-5 3z"></path></svg></span>
+					<span class="tag-new">New</span>
+				</span>
+				<span class="title">A recorded video</span>
+				<span class="who">For subtitling a service after it's streamed</span>
+				<span class="what">Paste a YouTube link. We find the sermon, translate it, let someone check it, and give you a video file with the subtitles burned in.</span>
+				<span class="grow"></span>
+				<span class="go">Subtitle a video <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"></path></svg></span>
+			</a>
+		</div>
+
+		<section class="readalong" aria-labelledby="read">
+			<div>
+				<h2 id="read">In a service and want to read along?</h2>
+				<p>Scan the QR code on the screen, or choose your church. Captions appear on your phone as the pastor speaks.</p>
+				<p class="langs"><span lang="vi">Tiếng Việt</span><span lang="fa">فارسی</span><span lang="zh-Hant">繁體中文</span><span>English</span></p>
+			</div>
+			<nav aria-label="Choose your church" id="churches"></nav>
+		</section>
+
+		<footer class="home-foot" id="guides">
+			<p>Captions are made by AI as people speak, so they can have mistakes. Names and Bible verses are checked against our church word list.</p>
+			<span class="gk2">Guides</span>
+			<a href="/guide">FreeShow</a>
+			<a href="/guide#zoom">Zoom</a>
+			<a href="/guide#roomlinks">Phones</a>
+			<a href="/video">Recorded video</a>
+		</footer>
+	</main>
+	<script type="module" src="/home.js"></script>
+</body>
+</html>

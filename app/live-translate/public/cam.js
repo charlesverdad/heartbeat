@@ -358,6 +358,7 @@ $('hide').onclick = () => panel(false);
 $('open').onclick = () => panel(true);
 const full = () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen());
 $('full').onclick = full;
+$('full2').onclick = full;
 addEventListener('keydown', (e) => {
 	if (e.metaKey || e.ctrlKey || e.altKey) return;
 	const k = e.key.toLowerCase();

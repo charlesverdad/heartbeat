@@ -68,6 +68,8 @@
 		#panel kbd { font: inherit; font-weight: 700; color: #fff; }
 		#quick { position: fixed; top: 12px; left: 12px; z-index: 4; display: flex; gap: 8px; transition: opacity 0.3s; }
 		#quick button { font: inherit; font-weight: 700; color: #fff; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; cursor: pointer; }
+		#quick .caption-on { display: inline-flex; align-items: center; gap: 8px; font-weight: 700; color: #fff; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; }
+		#quick .caption-on i { width: 8px; height: 8px; border-radius: 50%; background: #e5322d; }
 		#quick button[aria-pressed='true'], #panel button[aria-pressed='true'] { background: #b3261e; border-color: #b3261e; }
 		body.idle #quick { opacity: 0; pointer-events: none; }
 	</style>
@@ -87,9 +89,11 @@
 	<div id="msg">Allow the camera to start.</div>
 
 	<div id="quick" hidden>
-		<button id="open">Settings</button>
+		<span class="caption-on"><i aria-hidden="true"></i>Captions on</span>
+		<button id="open" title="Caption look, languages, timing, slides">Caption look</button>
 		<button class="campause" title="P" aria-pressed="false">Pause camera</button>
 		<button class="sharepause" aria-pressed="false" hidden>Pause slides</button>
+		<button id="full2" aria-label="Full screen" title="F">⛶</button>
 	</div>
 	<div id="panel" role="dialog" aria-label="Camera with captions settings">
 		<div class="head"><strong>Camera with captions</strong><button id="hide" title="H or Esc">Minimise</button></div>

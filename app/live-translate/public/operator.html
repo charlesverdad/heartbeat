@@ -7,191 +7,316 @@
 	<link rel="icon" href="/brand/favicon.svg" type="image/svg+xml" />
 	<link rel="apple-touch-icon" href="/brand/apple-touch-icon.png" />
 	<link rel="stylesheet" href="/app.css" />
+	<link rel="stylesheet" href="/console.css" />
 </head>
-<body class="operator">
-	<header class="topbar">
-		<img class="logo" src="/brand/heartbeat-lockup-black.svg" alt="Heartbeat" />
-		<span class="app">Live translation</span>
+<body class="operator" data-mode="sunday">
+	<header class="topbar" id="topbar">
+		<a class="home" href="/" aria-label="Heartbeat, back to home"><img class="logo" src="/brand/heartbeat-lockup-black.svg" alt="Heartbeat" /></a>
+		<span class="app" id="app-title">Sunday service</span>
 		<span class="spacer"></span>
-		<button id="setup-open" class="link" title="Walk through the room, captions, languages, audio and today's details">Set up</button>
-		<button id="adv-toggle" class="link" aria-pressed="false" title="Zoom's own captions, two-way, caption position, speech settings and usage">Advanced</button>
-		<nav><a href="/guide" target="_blank" rel="noopener">FreeShow guide</a></nav>
-		<span id="who" class="small muted"></span>
+		<label class="room-pick" id="room-pick"><span class="dot" aria-hidden="true"></span><select id="room" aria-label="Church"></select></label>
 		<span id="conn" class="pill">offline</span>
+		<a class="toplink" href="/guide" target="_blank" rel="noopener">Guide</a>
+		<div class="menu-wrap">
+			<button id="menu-btn" class="iconbtn" aria-label="More: advanced settings, usage, transcript" aria-haspopup="menu" aria-expanded="false" aria-controls="menu">
+				<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"></circle><circle cx="12" cy="12" r="1.8"></circle><circle cx="19" cy="12" r="1.8"></circle></svg>
+			</button>
+			<div id="menu" class="menu" role="menu" hidden>
+				<button id="menu-adv" role="menuitem">Advanced settings</button>
+				<button id="menu-usage" role="menuitem">Usage and cost</button>
+				<button id="setup-open" role="menuitem" title="Walk through the room, where captions go, languages, audio and today's details">Set up</button>
+				<a role="menuitem" href="/guide" target="_blank" rel="noopener">FreeShow guide</a>
+				<a role="menuitem" href="/" >Home</a>
+				<p class="who">Signed in as <span id="who">…</span></p>
+			</div>
+		</div>
 	</header>
 
-	<section class="hero">
-		<div class="hero-text">
-			<p class="eyebrow">
-				<label class="room-pick">Room <select id="room" aria-label="Room"></select></label>
-				<span id="livepill" class="pill">Not live</span>
-			</p>
-			<h1 id="headline">Ready when you are</h1>
-			<p id="state">Choose the audio input, then press Start.</p>
-		</div>
-		<div class="hero-actions">
-			<button id="force" hidden title="Translate now even though no phone or FreeShow overlay is open">Caption anyway</button>
-			<button id="hide" disabled title="Stop showing captions without stopping translation (e.g. a private prayer time)">Hide from screens</button>
-			<button id="start" class="primary">Start captions</button>
-		</div>
-	</section>
-
-	<div class="layout">
-		<aside class="side">
-			<section class="section">
-				<h2>Audio input</h2>
-				<div id="mic-block">
-				<p class="hint">The desk feed, a microphone, or <strong>another app or tab</strong> such as a Zoom meeting.</p>
-				<label>Input
-					<div class="copyrow"><select id="mic"></select><button id="mic-refresh" class="icon" title="Look for inputs again" aria-label="Look for inputs again">↻</button></div>
-				</label>
-				<div class="meter" aria-label="Input level"><div id="level"></div></div>
-				<p id="mic-note" class="hint"></p>
+	<!-- ============================================================ the console: ready, live, Zoom class -->
+	<main id="view-console" class="page">
+		<section class="hero">
+			<div class="hero-text">
+				<p class="eyebrow"><span id="today-date"></span> <span id="livepill" class="pill">Not live</span></p>
+				<h1 id="headline">Ready when you are</h1>
+				<p id="state">Check the three things below, then press Start when the sermon begins. Starting early is fine: nothing is translated until someone is reading.</p>
+			</div>
+			<div class="hero-actions">
+				<div class="btnrow">
+					<button id="force" hidden title="Translate now even though no phone or FreeShow overlay is open">Caption anyway</button>
+					<button id="hide" disabled title="For a private moment, like prayer ministry: nothing is shown or kept until you show it again">Hide from screens</button>
+					<button id="start" class="primary">Start captions</button>
 				</div>
-				<div id="today-block">
-				<label>Today's passage <span class="muted">(optional, helps Bible quotes)</span>
-					<input id="passage" placeholder="e.g. John 11:28-44" maxlength="120" />
-				</label>
-				<label>Context for the AI <span class="muted">(the occasion, the speaker and the topic)</span>
-					<textarea id="notes" rows="3" maxlength="500" placeholder="e.g. Sunday service. Pastor Josh is preaching on Practicing the Way."></textarea>
-				</label>
-				<label>Names and words <span class="muted">(one per line: people, places, terms that will come up)</span>
-					<textarea id="extra" rows="4" placeholder="e.g. Pastor Josh&#10;Practicing the Way"></textarea>
-				</label>
-				<p class="hint">Both go to the AI straight away. Names also help the speech recogniser from the next Start.</p>
-				</div>
-				<dl class="stats">
-					<div><dt>Delay</dt><dd id="lag50">–</dd></div>
-					<div><dt>Sentences</dt><dd id="segs">0</dd></div>
-					<div><dt>Corrected</dt><dd id="fixed">–</dd></div>
-					<div><dt>Watching</dt><dd id="viewers" title="Phones and FreeShow overlays connected now">–</dd></div>
-				</dl>
-				<p class="hint adv">Reading each language: <span id="langs-watched">–</span>. Only languages someone reads are translated.</p>
-			</section>
+				<p id="ready-note" class="ready-note"></p>
+			</div>
+		</section>
 
-			<section class="section" id="sec-phones">
-				<h2>Phones</h2>
-				<p class="hint">Put this QR code on a welcome slide. The link never changes.</p>
-				<div class="qrrow">
-					<div id="qr" class="qr"></div>
-					<div>
-						<p id="shortlink" class="shortlink"></p>
-						<button data-copy="phone-url" class="link">Copy link</button>
-						<input id="phone-url" type="hidden" />
+		<div class="cols">
+			<div class="col-main" id="col-main">
+				<section class="card step" id="card-sound" aria-labelledby="h-sound">
+					<header class="card-head">
+						<span class="check" id="chk-sound" aria-hidden="true"></span>
+						<h2 id="h-sound"><span class="num" data-n-sunday="1." data-n-zoom="2."></span><span data-t-sunday="Sound" data-t-zoom="Say a few words">Sound</span></h2>
+						<span id="sound-chip" class="chip-status">Checking…</span>
+					</header>
+					<div id="mic-block">
+						<label>Listen to
+							<div class="copyrow"><select id="mic"></select><button id="mic-refresh" class="icon" title="Look for inputs again" aria-label="Look for inputs again">↻</button></div>
+						</label>
+						<div class="meter" aria-label="Input level"><div id="level"></div></div>
+						<p id="mic-note" class="hint">The bar should move when someone speaks into the pulpit mic. The input can also be <strong>another app or tab</strong>, such as a Zoom meeting.</p>
 					</div>
-				</div>
-			</section>
+				</section>
 
-			<section class="section" id="sec-zoom">
-				<h2>Zoom <a class="small muted" href="/guide#zoom" target="_blank" rel="noopener" style="font-weight:400">how to</a></h2>
-				<div class="camcard">
-					<h3>Camera with captions</h3>
-					<p class="hint">The speaker's webcam with the translation burned in. In Zoom, <em>Share Screen</em> → that window, with <em>Optimize for video clip</em> ticked. Viewers see the captions with no delay and no Zoom setting.</p>
-					<p class="camopen"><a id="cam-link" class="button primary" href="#" target="_blank" rel="noopener">Open camera with captions</a></p>
-					<label>Link <span class="muted">(open it on the computer that shares into Zoom)</span>
+				<section class="card step" id="card-where" aria-labelledby="h-where">
+					<header class="card-head">
+						<span class="check" id="chk-where" aria-hidden="true"></span>
+						<h2 id="h-where"><span class="num" data-n-sunday="2."></span>Where captions show</h2>
+						<span id="where-chip" class="chip-status">–</span>
+					</header>
+					<label class="row"><span class="txt"><b>Projector (FreeShow)</b><small>Captions on the big screen through a FreeShow overlay. <a href="/guide" target="_blank" rel="noopener">How to add it</a></small></span><input type="checkbox" class="switch" data-dest="projector" aria-label="Projector" /></label>
+					<label class="row"><span class="txt"><b>Phones in the room</b><small>People scan the QR code on the welcome slide. <a href="#sec-phones" data-goto="sec-phones">Show QR code</a></small></span><input type="checkbox" class="switch" data-dest="phones" aria-label="Phones" /></label>
+					<label class="row"><span class="txt"><b>Livestream</b><small>Write the captions onto the stream picture (OBS or FreeShow output)</small></span><input type="checkbox" class="switch" data-dest="livestream" aria-label="Livestream" /></label>
+					<label class="row"><span class="txt"><b>Zoom meeting</b><small>For people joining the service on Zoom</small></span><input type="checkbox" class="switch" data-dest="zoom" aria-label="Zoom meeting" /></label>
+				</section>
+
+				<section class="card step" id="card-langs" aria-labelledby="h-langs">
+					<header class="card-head">
+						<span class="check" id="chk-langs" aria-hidden="true"></span>
+						<h2 id="h-langs"><span class="num" data-n-sunday="3." data-n-zoom="1."></span><span data-t-sunday="Languages to offer" data-t-zoom="What do your students read?">Languages to offer</span></h2>
+						<span class="chip-status plain" data-t-sunday="Up to three" data-t-zoom="Pick one or two. Two show one above the other.">Up to three</span>
+					</header>
+					<fieldset class="chips" aria-label="Languages">
+						<label class="chip"><input type="checkbox" name="target" value="vi" data-name="Vietnamese" /><span class="tick" aria-hidden="true"></span><span lang="vi" class="n">Tiếng Việt</span><span class="s">Vietnamese</span></label>
+						<label class="chip"><input type="checkbox" name="target" value="fa" data-name="Farsi" /><span class="tick" aria-hidden="true"></span><span lang="fa" class="n">فارسی</span><span class="s">Farsi</span></label>
+						<label class="chip"><input type="checkbox" name="target" value="zh-Hant" data-name="Traditional Chinese" /><span class="tick" aria-hidden="true"></span><span lang="zh-Hant" class="n">繁體中文</span><span class="s">Traditional Chinese</span></label>
+					</fieldset>
+					<label class="row zoom-only" id="zoom-en-row"><span class="txt"><b>English too</b><small>A smaller English line under each translation</small></span><input id="zoom-en" type="checkbox" class="switch" aria-label="English too" /></label>
+					<p class="hint sunday-only">Only languages someone is reading get translated, so offering an extra one costs nothing.</p>
+				</section>
+
+				<section class="card" id="card-today" aria-labelledby="h-today">
+					<header class="card-head"><h2 id="h-today">Today's sermon <span class="muted opt">optional</span></h2></header>
+					<div id="today-block">
+						<p class="hint">A passage and a few names help the Bible quotes and names come out right. Both go to the AI straight away; names also help the speech recogniser from the next Start.</p>
+						<div class="grid2">
+							<label>Bible passage
+								<input id="passage" placeholder="e.g. John 11:28-44" maxlength="120" />
+							</label>
+							<label>What's happening <span class="muted">(the occasion, the speaker, the topic)</span>
+								<textarea id="notes" rows="2" maxlength="500" placeholder="e.g. Sunday service. Pastor Josh is preaching on Practicing the Way."></textarea>
+							</label>
+						</div>
+						<label>Names and words that will come up <span class="muted">(one per line: people, places, terms)</span>
+							<textarea id="extra" rows="3" placeholder="e.g. Pastor Josh&#10;Practicing the Way"></textarea>
+						</label>
+					</div>
+				</section>
+
+				<!-- live only -->
+				<section class="card live-only" id="sec-now" aria-labelledby="h-now">
+					<h2 id="h-now">On the screens now</h2>
+					<div class="now" aria-live="off">
+						<p id="now-tr" lang="vi"></p>
+						<p id="now-en"></p>
+					</div>
+				</section>
+				<form class="fixbar live-only" id="fix-form" autocomplete="off">
+					<label for="fix">A name keeps coming out wrong?<span class="muted"> Add it and the next sentences use it straight away.</span></label>
+					<div class="copyrow"><input id="fix" placeholder="e.g. Mary Magdalene" /><button type="submit">Add</button></div>
+				</form>
+				<section class="card live-only" id="sec-transcript" aria-labelledby="h-tr">
+					<header class="card-head">
+						<h2 id="h-tr"><span class="grow">Transcript <span class="muted opt">newest first</span></span></h2>
+						<button id="download" class="link">Download</button>
+						<button id="clear" class="link" title="Clear what is on the phones and screens now">Clear the screens</button>
+					</header>
+					<ol id="log" class="log"><li class="log-empty">Captions will appear here.</li></ol>
+				</section>
+			</div>
+
+			<aside class="col-side">
+				<section class="card live-only" id="sec-going" aria-labelledby="h-going">
+					<h2 id="h-going">How it's going</h2>
+					<div class="going">
+						<div class="gline"><span class="gk"><b>Sound</b><span id="hw-sound">–</span></span><span class="meter small" aria-hidden="true"><div id="level2"></div></span></div>
+						<div class="gline"><span class="gk"><b>Delay</b><span id="hw-delay">Waiting for the first sentence</span></span><span id="hw-delay-chip" class="chip-status plain"></span></div>
+						<div class="gline"><span class="gk"><b>Internet</b><span id="hw-net">–</span></span><span id="hw-net-chip" class="chip-status plain"></span></div>
+						<div class="gline"><span class="gk"><b>Being read in</b><span id="langs-watched">–</span></span></div>
+					</div>
+					<details class="numbers">
+						<summary>The numbers</summary>
+						<dl class="stats">
+							<div><dt>Delay</dt><dd id="lag50">–</dd></div>
+							<div><dt>Sentences</dt><dd id="segs">0</dd></div>
+							<div><dt>Corrected</dt><dd id="fixed">–</dd></div>
+							<div><dt>Watching</dt><dd id="viewers" title="Phones and FreeShow overlays connected now">–</dd></div>
+						</dl>
+					</details>
+				</section>
+				<section class="card attention live-only" id="attention" aria-labelledby="h-att" hidden>
+					<h2 id="h-att"><span class="dotred" aria-hidden="true"></span><span id="att-title">The sound dropped</span></h2>
+					<p id="att-text"></p>
+					<div class="links"><a href="/guide" target="_blank" rel="noopener">What else to check</a> <button id="att-dismiss" class="link">Dismiss</button></div>
+				</section>
+				<p class="hint pausenote live-only">If nobody is reading for a minute, captions pause by themselves to save cost, and come back when a phone or the projector opens. After <span id="idle-min-note">20</span> quiet minutes they stop.</p>
+
+				<section class="card" id="sec-freeshow" aria-labelledby="fs-title">
+					<header class="card-head"><h2><span id="fs-title">What the projector will show</span></h2><a href="#advanced-look" data-adv="look" class="small">Change look</a></header>
+					<div class="preview" id="preview"><iframe id="preview-frame" title="Overlay preview" tabindex="-1"></iframe></div>
+					<p id="look-summary" class="hint"></p>
+				</section>
+
+				<section class="card" id="sec-phones" aria-labelledby="h-phones">
+					<h2 id="h-phones">Phones · for the welcome slide</h2>
+					<div class="qrrow">
+						<div id="qr" class="qr"></div>
+						<div>
+							<p class="hint nomt">Or type</p>
+							<p id="shortlink" class="shortlink"></p>
+							<p class="hint nomt">Same link every week</p>
+						</div>
+					</div>
+					<div class="btnrow tight">
+						<button data-copy="phone-url" class="link-btn">Copy link</button>
+						<button id="qr-download" class="link-btn">Download QR</button>
+					</div>
+					<input id="phone-url" type="hidden" />
+				</section>
+
+				<section class="card" id="sec-zoom" aria-labelledby="h-zoomcam">
+					<header class="card-head">
+						<span class="check" id="chk-cam" aria-hidden="true"></span>
+						<h2 id="h-zoomcam"><span class="num" data-n-zoom="3."></span><span data-t-sunday="Zoom · camera with captions" data-t-zoom="Open your camera with captions, then share it in Zoom">Zoom · camera with captions</span></h2>
+					</header>
+					<p class="hint" data-t-sunday="The speaker's webcam with the translation written on it. In Zoom, Share Screen, then this window. Viewers see the captions with no delay and no Zoom setting." data-t-zoom="It opens in its own window. Captions start when you start speaking.">The speaker's webcam with the translation written on it. In Zoom, Share Screen, then this window. Viewers see the captions with no delay and no Zoom setting.</p>
+					<p class="camopen"><a id="cam-link" class="button primary big" href="#" target="_blank" rel="noopener">
+						<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="6" width="13" height="12" rx="2"></rect><path d="M15.5 10.5 21 7.5v9l-5.5-3"></path></svg>Open camera with captions</a></p>
+					<ol class="zsteps zoom-only">
+						<li><span>In Zoom</span><span>Click Share Screen</span></li>
+						<li><span>Then</span><span>Choose the window called "Camera with captions"</span></li>
+						<li><span>Before sharing</span><span>Tick "Optimize for video clip"</span></li>
+					</ol>
+					<p class="hint zoom-only">Turn off your normal Zoom camera, so students don't see you twice.</p>
+					<label class="sunday-only">Link <span class="muted">(open it on the computer that shares into Zoom)</span>
 						<div class="copyrow"><input id="cam-url" readonly /><button data-copy="cam-url">Copy</button></div>
 					</label>
-					<p class="hint">Uses the caption look set under <span id="cam-look">Caption look</span>.</p>
-				</div>
-				<div id="zoom-adv" class="adv">
-				<h3 class="sub">Zoom's own captions <span class="muted">(optional)</span></h3>
-				<p class="hint">Captions in Zoom's caption bar, which each viewer turns on. In Zoom: <em>Captions → Set up manual captioner → Copy the API token</em>, and paste it here.</p>
-				<div id="zoom-fields">
-				<label>Zoom caption link
-					<div class="copyrow"><input id="zoom-url" type="text" style="-webkit-text-security: disc" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" placeholder="https://wmcc.zoom.us/closedcaption?id=…" /><button id="zoom-clear" title="Stop sending to Zoom">Clear</button></div>
-				</label>
-				<p id="zoom-note" class="hint"></p>
-				</div>
-				<h3 class="sub">Two-way <span class="muted">(optional)</span></h3>
-				<label class="inline"><input id="two-way" type="checkbox" /> Also caption the people in the meeting (<span id="two-way-pair"></span>)</label>
-				<label class="twoway-mix">The presenter hears Zoom through
-					<select id="two-way-mix">
-						<option value="speakers">Speakers: the microphone hears everyone</option>
-						<option value="headphones">Headphones: also capture the Zoom window</option>
-					</select>
-				</label>
-				<p id="two-way-note" class="hint"></p>
-				</div>
-			</section>
+					<p class="hint">Uses the caption look set under <a href="#advanced-look" data-adv="look" id="cam-look">Caption look</a>. <a href="/guide#zoom" target="_blank" rel="noopener">How to</a></p>
+					<p class="hint zoom-only">Zoom's own caption bar and two-way captions are in <b>⋯ › Advanced settings › Zoom</b>.</p>
+				</section>
+			</aside>
+		</div>
+	</main>
 
-			<section class="section" id="sec-freeshow">
-				<h2><span id="fs-title">FreeShow overlay</span> <a id="fs-howto" class="small muted" href="/guide" target="_blank" rel="noopener" style="font-weight:400">how to</a></h2>
-				<p id="fs-hint" class="hint">Download the overlay file and import it into FreeShow once (Import → More options → Overlay). The link inside stays the same every week.</p>
-				<p id="ls-hint" class="hint" hidden><strong>Livestream:</strong> in your stream software (OBS, or FreeShow's own output), add this link as a <em>Browser source</em> over the picture, 1920 × 1080. The captions are then burned into the stream.</p>
-				<div class="opts">
-					<label>Lines <select id="o-lines"><option>1</option><option selected>2</option><option>3</option></select></label>
-					<label>Text size <select id="o-size"><option value="40">Small</option><option value="54" selected>Medium</option><option value="68">Large</option><option value="84">Huge</option></select></label>
-					<label class="adv">Position <select id="o-pos"><option value="bottom">Bottom</option><option value="top">Top</option></select></label>
-					<label class="adv">Background <select id="o-bg"><option value="0">Outline</option><option value="1">Dark box</option></select></label>
-				</div>
-				<label class="inline" style="margin-top:12px"><input id="o-en" type="checkbox" /> English underneath</label>
-				<label id="overlay-row">Link
-					<div class="copyrow"><input id="overlay-url" readonly /><button data-copy="overlay-url">Copy</button></div>
-				</label>
-				<p id="fs-file-row" style="margin:12px 0 0"><a id="fs-file" class="button primary" download>Download FreeShow overlay</a></p>
-				<div class="preview" id="preview"><iframe id="preview-frame" title="Overlay preview" tabindex="-1"></iframe></div>
-			</section>
-
-			<section class="section" id="sec-more" hidden>
-				<h2>Also send captions to</h2>
-				<p class="hint">Hidden by setup. Add one back here, or use <strong>Set up again</strong>.</p>
-				<div id="more-dests" class="moredests"></div>
-			</section>
-
-
-			<details class="section adv" open>
-				<summary>Speech settings</summary>
-				<label>Speaker's language
-					<select id="source">
-						<option value="en-US">English (US model)</option>
-						<option value="en-AU">English (Australia)</option>
-						<option value="en-GB">English (UK)</option>
-					</select>
-				</label>
-				<fieldset>
-					<legend>Translate into (up to 2)</legend>
-					<label class="inline"><input type="checkbox" name="target" value="vi" /> Vietnamese</label>
-					<label class="inline"><input type="checkbox" name="target" value="fa" /> Farsi</label>
-					<label class="inline"><input type="checkbox" name="target" value="zh-Hant" /> Traditional Chinese</label>
-				</fieldset>
-				<label class="inline" style="margin-top:14px"><input id="correct" type="checkbox" /> AI correction (fixes mishearings, Bible wording and "Ngài"; adds about 1 s)</label>
-				<label>Sentence breaks
-					<select id="strategy">
-						<option value="Time">Pause-based (recommended; uses the two numbers below)</option>
-						<option value="Semantic">Semantic (Azure waits for the end of a thought: long lines with a speaker who never pauses)</option>
-						<option value="Default">Azure default</option>
-					</select>
-				</label>
-				<label>Silence that ends a sentence (ms) <input id="silence" type="number" min="100" max="5000" step="50" /></label>
-				<label>Longest sentence before a forced break (ms, 20000–70000) <input id="maxms" type="number" min="20000" max="70000" step="1000" /></label>
-				<label class="inline" style="margin-top:14px"><input id="stable" type="checkbox" /> Steadier live text (hold back the last few words until they settle)</label>
-				<label class="inline" style="margin-top:14px"><input id="agc" type="checkbox" /> Boost a quiet input (automatic gain; keep on unless the level bar is often red)</label>
-				<label class="inline" style="margin-top:14px"><input id="always" type="checkbox" /> Caption even when nobody is watching (normally it pauses, and costs nothing, until a phone or the FreeShow overlay opens)</label>
-				<label>Stop by itself after (hours) <input id="maxhours" type="number" min="0.5" max="4" step="0.5" /></label>
-				<label>…or after this many minutes with no speech <input id="idlemin" type="number" min="5" max="60" step="5" /></label>
-				<p class="hint">Settings apply the next time you press Start.</p>
-			</details>
-
-			<section class="section adv">
-				<h2>Usage <button id="usage-refresh" class="link">refresh</button></h2>
-				<p id="today" class="hint"></p>
-				<div id="summary"></div>
-				<table class="usage" id="sessions"></table>
-			</section>
-		</aside>
-
-		<main class="main">
-			<section class="now" aria-live="off">
-				<p id="now-tr" lang="vi"></p>
-				<p id="now-en"></p>
-			</section>
-			<div class="log-head section" style="border-bottom:0;padding-bottom:0">
-				<h2><span class="grow">Transcript</span> <button id="download" class="link">download</button> <button id="clear" class="link">clear screens</button></h2>
+	<!-- ============================================================ advanced settings (⋯ menu) -->
+	<main id="view-adv" class="page adv-page" hidden>
+		<section class="hero adv-hero">
+			<div class="hero-text">
+				<h1>Advanced settings</h1>
+				<p>For people who know the system. Every setting has a safe default, so you never need to come here on a Sunday. Changes apply the next time you press Start.</p>
 			</div>
-			<ol id="log" class="log"><li class="log-empty">Captions will appear here.</li></ol>
-		</main>
-	</div>
+			<div class="hero-actions"><div class="btnrow"><button id="adv-back" class="back">← Back to the console</button><button id="reset-all" title="Put every setting on this computer back to its default">Reset everything to defaults</button></div></div>
+		</section>
+		<div class="adv-cols">
+			<nav class="adv-nav" aria-label="Settings sections" id="adv-nav">
+				<a href="#advanced-look" data-adv="look">Caption look</a>
+				<a href="#advanced-speech" data-adv="speech">Speech recognition</a>
+				<a href="#advanced-ai" data-adv="ai">AI correction</a>
+				<a href="#advanced-zoom" data-adv="zoom">Zoom</a>
+				<a href="#advanced-cost" data-adv="cost">Pausing and cost</a>
+				<a href="#advanced-usage" data-adv="usage">Usage</a>
+				<a href="#advanced-links" data-adv="links">Links and FreeShow file</a>
+			</nav>
+			<div class="adv-body">
+				<section class="card" id="adv-look" aria-labelledby="h-look">
+					<h2 id="h-look">Caption look</h2>
+					<p class="sub">On the projector, the livestream and the Zoom camera window.</p>
+					<div class="row"><span class="txt"><b>Lines on screen</b></span>
+						<select id="o-lines" data-seg><option>1</option><option selected>2</option><option>3</option></select></div>
+					<div class="row"><span class="txt"><b>Text size</b></span>
+						<select id="o-size" data-seg><option value="40">Small</option><option value="54" selected>Medium</option><option value="68">Large</option><option value="84">Huge</option></select></div>
+					<div class="row"><span class="txt"><b>Position and background</b></span>
+						<span class="pair"><select id="o-pos" aria-label="Position"><option value="bottom">Bottom</option><option value="top">Top</option></select>
+						<select id="o-bg" aria-label="Background"><option value="0">White with outline</option><option value="1">Dark box</option></select></span></div>
+					<label class="row"><span class="txt"><b>English underneath</b><small>A smaller English line under each translation</small></span><input id="o-en" type="checkbox" class="switch" /></label>
+					<label class="row"><span class="txt"><b>Show words while the sentence is still being spoken</b><small>Off: only finished sentences appear (later, but steadier)</small></span><input id="o-interim" type="checkbox" class="switch" /></label>
+					<label class="row"><span class="txt"><b>Fade out after silence</b><small>0 keeps the last words on screen</small></span><span class="unit"><input id="o-hold" type="number" min="0" max="120" step="1" aria-label="Seconds before fading" /> seconds</span></label>
+				</section>
 
+				<section class="card" id="adv-speech" aria-labelledby="h-speech">
+					<h2 id="h-speech">Speech recognition</h2>
+					<p class="sub">How the speaker's English is heard and split into sentences.</p>
+					<div class="row"><span class="txt"><b>Speaker's accent model</b></span>
+						<select id="source" aria-label="Speaker's accent model">
+							<option value="en-US">English (US)</option>
+							<option value="en-AU">English (Australia)</option>
+							<option value="en-GB">English (UK)</option>
+						</select></div>
+					<div class="row"><span class="txt"><b>Where sentences end</b><small>At a pause suits most speakers. "End of a thought" suits a speaker who rarely pauses, with longer lines.</small></span>
+						<select id="strategy" aria-label="Where sentences end">
+							<option value="Time">At a pause (recommended)</option>
+							<option value="Semantic">At the end of a thought</option>
+							<option value="Default">Service default</option>
+						</select></div>
+					<label class="row"><span class="txt"><b>Pause that ends a sentence</b><small>Used with "At a pause"</small></span><span class="unit"><input id="silence" type="number" min="0.1" max="5" step="0.05" aria-label="Pause in seconds" /> seconds</span></label>
+					<label class="row"><span class="txt"><b>Longest sentence before a forced break</b><small>20 to 70 seconds</small></span><span class="unit"><input id="maxms" type="number" min="20" max="70" step="1" aria-label="Longest sentence in seconds" /> seconds</span></label>
+					<label class="row"><span class="txt"><b>Boost a quiet input</b><small>Automatic gain. Keep on unless the level bar often goes red</small></span><input id="agc" type="checkbox" class="switch" /></label>
+					<label class="row"><span class="txt"><b>Steadier live text</b><small>Holds back the last few words until they settle</small></span><input id="stable" type="checkbox" class="switch" /></label>
+				</section>
+
+				<section class="card" id="adv-ai" aria-labelledby="h-ai">
+					<label class="row"><span class="txt"><h2 id="h-ai">AI correction</h2><small>Fixes misheard words, names and Bible wording using the church word list (and "Ngài" in Vietnamese). Adds about 1 second.</small></span><input id="correct" type="checkbox" class="switch" /></label>
+				</section>
+
+				<section class="card" id="adv-zoom" aria-labelledby="h-zoom">
+					<h2 id="h-zoom">Zoom</h2>
+					<p class="sub">Only when the service also runs on Zoom.</p>
+					<div id="zoom-fields" class="rowblock">
+						<label>Zoom's own caption bar <span class="muted">(optional). In Zoom: Captions › Set up manual captioner › Copy the API token</span>
+							<div class="copyrow"><input id="zoom-url" type="text" style="-webkit-text-security: disc" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" placeholder="Paste the Zoom caption link: https://wmcc.zoom.us/closedcaption?id=…" /><button id="zoom-clear" title="Stop sending to Zoom">Clear</button></div>
+						</label>
+						<p id="zoom-note" class="hint"></p>
+					</div>
+					<label class="row"><span class="txt"><b>Two-way</b><small>Also caption the people in the meeting (<span id="two-way-pair"></span>)</small></span><input id="two-way" type="checkbox" class="switch" /></label>
+					<label class="row twoway-mix"><span class="txt"><b>The presenter hears Zoom through</b></span>
+						<select id="two-way-mix">
+							<option value="speakers">Speakers: the microphone hears everyone</option>
+							<option value="headphones">Headphones: also capture the Zoom window</option>
+						</select></label>
+					<p id="two-way-note" class="hint"></p>
+				</section>
+
+				<section class="card" id="adv-cost" aria-labelledby="h-cost">
+					<h2 id="h-cost">Pausing and cost</h2>
+					<p class="sub">Guardrails so a forgotten console never runs up a bill.</p>
+					<label class="row"><span class="txt"><b>Caption even when nobody is reading</b><small>Normally it pauses, and costs nothing, until a phone or the projector opens</small></span><input id="always" type="checkbox" class="switch" /></label>
+					<div class="row"><span class="txt"><b>Stop by itself after</b></span>
+						<span class="unit"><input id="maxhours" type="number" min="0.5" max="4" step="0.5" aria-label="Hours" /> hours, or <input id="idlemin" type="number" min="5" max="60" step="5" aria-label="Minutes with no speech" /> minutes with no speech</span></div>
+				</section>
+
+				<section class="card" id="adv-usage" aria-labelledby="h-usage">
+					<header class="card-head"><h2 id="h-usage"><span class="grow">Usage</span></h2><button id="usage-refresh" class="link">refresh</button></header>
+					<p id="today" class="sub"></p>
+					<div id="summary"></div>
+					<table class="usage" id="sessions"></table>
+				</section>
+
+				<section class="card" id="adv-links" aria-labelledby="h-links">
+					<h2 id="h-links">Links and FreeShow file</h2>
+					<p id="fs-hint" class="sub">Download the overlay file and import it into FreeShow once (Import → More options → Overlay). The link inside stays the same every week. <a id="fs-howto" href="/guide" target="_blank" rel="noopener">How to</a></p>
+					<p id="ls-hint" class="sub"><strong>Livestream:</strong> in your stream software (OBS, or FreeShow's own output), add the overlay link as a <em>Browser source</em> over the picture, 1920 × 1080. The captions are then burned into the stream.</p>
+					<p id="fs-file-row" class="btnrow wrap"><a id="fs-file" class="button primary" download>Download FreeShow overlay</a>
+						<button data-copy="overlay-url">Copy overlay link</button>
+						<button data-copy="overlay-url" class="alt-copy">Copy livestream link</button>
+						<a id="review-log" class="button" href="/api/lines" target="_blank" rel="noopener" title="Every corrected line, as heard and as fixed, for review">Review log of AI fixes</a></p>
+					<label id="overlay-row">Overlay link <span class="muted">(FreeShow Website item, or a Browser source)</span>
+						<div class="copyrow"><input id="overlay-url" readonly /></div>
+					</label>
+				</section>
+			</div>
+		</div>
+	</main>
+
+	<!-- ============================================================ guided setup (⋯ › Set up) -->
 	<div id="setup" class="setup" role="dialog" aria-modal="true" aria-labelledby="setup-title" hidden>
 		<div class="setup-card">
 			<header class="setup-head">
@@ -208,12 +333,12 @@
 
 				<section class="step" data-step="dest" hidden>
 					<h1 tabindex="-1">Where should captions go?</h1>
-					<p class="lede">Pick every place that needs them. You can change this later with <strong>Set up again</strong>.</p>
+					<p class="lede">Pick every place that needs them. You can change this later in the console.</p>
 					<div id="dest-choices" class="choices" role="group" aria-label="Where captions go"></div>
 					<div id="setup-zoom-slot" class="setup-panel" hidden>
 						<h2>Zoom</h2>
 						<p class="hint">In Zoom: <em>Captions → Set up manual captioner → Copy the API token</em>, and paste it here. Leave it empty if you will only share the camera page.</p>
-						<p class="hint">The <a id="setup-cam" href="#" target="_blank" rel="noopener">camera page</a> shows the webcam with the captions burned in. Share that window in Zoom; it is the first thing under Zoom in the console.</p>
+						<p class="hint">The <a id="setup-cam" href="#" target="_blank" rel="noopener">camera page</a> shows the webcam with the captions burned in. Share that window in Zoom.</p>
 					</div>
 				</section>
 

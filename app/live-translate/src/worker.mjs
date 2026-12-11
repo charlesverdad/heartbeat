@@ -1,6 +1,7 @@
 // Heartbeat live translation: Worker entry.
 //
-//   /operator              operator console (Cloudflare Access)
+//   /                      home: choose what you are doing (public)
+//   /operator              operator console (Cloudflare Access); /operator#zoom is its Zoom-class lens
 //   /api/token             short-lived Azure Speech token for the operator's browser (Access)
 //   /api/config            vocabulary + defaults for the operator page (Access)
 //   /api/correct           LLM correction + translation of one settled sentence (Access)
@@ -36,7 +37,7 @@ const SECURITY_HEADERS = {
 	'Referrer-Policy': 'no-referrer',
 };
 
-const OVERLAY_OPTIONS = { lang: /^(vi|fa|zh-Hant|en)$/, lines: /^[1-6]$/, size: /^(?:[2-9]\d|1[0-5]\d|160)$/, pos: /^(top|bottom)$/, bg: /^[01]$/, en: /^[01]$/, hold: /^\d{1,3}$/ };
+const OVERLAY_OPTIONS = { lang: /^(vi|fa|zh-Hant|en)$/, lines: /^[1-6]$/, size: /^(?:[2-9]\d|1[0-5]\d|160)$/, pos: /^(top|bottom)$/, bg: /^[01]$/, en: /^[01]$/, interim: /^[01]$/, hold: /^\d{1,3}$/ };
 
 /** FreeShow overlay (plain-JSON .fsoverlay): one Website item covering the slide, pointing at /o/<room>. */
 export function freeshowOverlay(url, room) {
@@ -112,10 +113,9 @@ export default {
 		const rooms = parseRooms(env.ROOMS);
 
 		if (path === '/healthz') return json({ ok: true });
-		if (path === '/') return Response.redirect(`${url.origin}/operator`, 302);
-		if (path === '/guide' || path === '/guide/') {
-			// The guide lists each room's fixed links: hand it the room names.
-			const page = await asset(env, request, '/guide.html');
+		if (path === '/guide' || path === '/guide/' || path === '/') {
+			// The home page and the guide list each room's fixed links: hand them the room names.
+			const page = await asset(env, request, path === '/' ? '/home.html' : '/guide.html');
 			return new HTMLRewriter().on('head', { element: (el) => el.append(`<meta name="rooms" content="${rooms.join(',')}">`, { html: true }) }).transform(page);
 		}
 		if (parts.length === 1 && isRoom(parts[0], rooms)) return Response.redirect(`${url.origin}/c/${parts[0]}${url.search}`, 302);
