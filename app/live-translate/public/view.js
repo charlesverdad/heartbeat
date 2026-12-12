@@ -9,7 +9,10 @@ const prefs = JSON.parse(localStorage.getItem('lt.view') || '{}');
 let lang = params.get('lang') || prefs.lang || 'vi';
 // The language is asked once: a saved choice (or ?lang=) goes straight to the captions.
 let chosen = !!(params.get('lang') || prefs.lang);
-let size = prefs.size || 26;
+// A tablet on a stand (an iPad in the room) is read from further away: larger text by default, and a higher ceiling.
+const tablet = matchMedia('(min-width: 700px)');
+const maxSize = () => (tablet.matches ? 80 : 44);
+let size = prefs.size || (tablet.matches ? 40 : 26);
 let showEn = prefs.showEn ?? false;
 let theme = prefs.theme === 'light' ? 'light' : 'dark';
 const cues = new Map(); // id → cue
@@ -82,6 +85,7 @@ function applyChrome() {
 	$('a2hs-how').textContent = msg('how');
 	$('th-dark').setAttribute('aria-checked', String(theme === 'dark'));
 	$('th-light').setAttribute('aria-checked', String(theme === 'light'));
+	$('size').max = maxSize();
 	$('size').value = size;
 	$('show-en').checked = showEn;
 	document.querySelector('meta[name=theme-color]').content = theme === 'light' ? '#ffffff' : '#000000';
@@ -213,13 +217,12 @@ function emptyState(text, moving) {
 	return div;
 }
 
-/** Before the sermon: the mark, a heading, and what to expect. */
+/** Before the sermon: the moving mark, a heading, and what to expect, in the reader's language. */
 function waitingState() {
 	const div = document.createElement('div');
 	div.className = 'empty waiting';
-	const mark = document.createElement('img');
-	mark.src = '/brand/heartbeat-mark-white.svg';
-	mark.alt = '';
+	const mark = spinner;
+	spinner.play();
 	const h = document.createElement('h1');
 	h.textContent = msg('waitingH');
 	const p = document.createElement('p');
@@ -263,7 +266,7 @@ $('aa').onclick = () => sheet(true);
 $('sheet-bg').onclick = $('sheet-done').onclick = () => sheet(false);
 $('sheet-lang').onclick = () => (sheet(false), showPicker(true));
 document.addEventListener('keydown', (e) => e.key === 'Escape' && !$('sheet').hidden && sheet(false));
-const setSize = (n) => ((size = Math.max(16, Math.min(44, n))), ($('size').value = size), savePrefs(), render());
+const setSize = (n) => ((size = Math.max(16, Math.min(maxSize(), n))), ($('size').value = size), savePrefs(), render());
 $('size').oninput = (e) => setSize(+e.target.value);
 $('smaller').onclick = () => setSize(size - 2);
 $('bigger').onclick = () => setSize(size + 2);
