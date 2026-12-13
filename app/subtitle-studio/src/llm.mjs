@@ -118,7 +118,18 @@ function redact(text, key) {
 export async function chat(request, env, runner, id, now = Date.now(), ctx = null) {
 	const b = await readJson(request, 400_000);
 	const job = await S.fenced(env.DB, id, runner.name, b.epoch);
-	if (!STAGES.includes(job.state)) throw new HttpError(409, `job is in ${job.state}: no AI calls now`, 'wrong_stage');
+	const { answer, abort } = await begin(env, job, b, now);
+	return reply(request, answer, abort, ctx);
+}
+
+/**
+ * One AI call for a job whose holder (a runner, or the server itself in 0.6) is `job.runner` at
+ * `job.epoch`: checks the request, reserves the worst case against the budget, and starts the
+ * upstream call. Returns { answer(onTokens) }, which reads and charges the reply. Errors before
+ * the upstream answers are HttpErrors (402 budget, 429 busy, 503/502 upstream, 409 stale).
+ */
+export async function begin(env, job, b, now = Date.now()) {
+	if (!job.fence && !STAGES.includes(job.state)) throw new HttpError(409, `job is in ${job.state}: no AI calls now`, 'wrong_stage');
 	const { out, inputBytes } = validateChat(b);
 	const budget = L.limit(env, 'JOB_TOKEN_BUDGET');
 	const { url, key, model } = upstreamUrl(env);
@@ -186,14 +197,19 @@ export async function chat(request, env, runner, id, now = Date.now(), ctx = nul
 		const prompt = Number.isFinite(pt) && pt >= 0 ? Math.floor(pt) : Math.ceil(inputBytes / 3);
 		const completion = Number.isFinite(ct) && ct >= 0 ? Math.floor(ct) : Math.ceil(content.length / 2);
 		const used = await settle(prompt + completion);
-		// Charged. If the lease was lost meanwhile the runner no longer owns this answer.
-		await S.fenced(env.DB, id, runner.name, b.epoch);
+		// Charged. If the lease was lost meanwhile the holder no longer owns this answer.
+		if (!job.fence) await S.fenced(env.DB, job.id, job.runner, job.epoch);
 		return {
 			choices: [{ message: { role: 'assistant', content }, finish_reason: finish ?? null }],
 			usage: { prompt_tokens: prompt, completion_tokens: completion },
 			budget: { used, budget, remaining: Math.max(0, budget - used) },
 		};
 	};
+	return { answer, abort: () => ac.abort() };
+}
+
+/** The runner's /llm reply: one JSON body, or (0.5.1+) NDJSON progress lines and the answer. */
+async function reply(request, answer, abort, ctx) {
 
 	// A runner from before 0.5.1 wants one JSON reply; a newer one asks for the answer as NDJSON lines:
 	// {"progress":{"tokens":N}} while it comes in, then {"done":{…the JSON reply…}} or {"error":{status,code,message}}.
@@ -209,7 +225,7 @@ export async function chat(request, env, runner, id, now = Date.now(), ctx = nul
 		last = Date.now();
 		w.write(enc.encode(JSON.stringify(o) + '\n')).catch(() => {
 			gone = true; // the runner went away: stop the model too (the reservation is charged in full)
-			ac.abort();
+			abort();
 		});
 	};
 	const alive = setInterval(() => {

@@ -6,6 +6,9 @@
 // See DESIGN.md and API.md.
 
 import * as PAYLOAD from './payload.mjs';
+import * as ENGINE from './server/engine.mjs';
+import * as TASKS from './server/tasks.mjs';
+import * as CHOICES from './server/choices.mjs';
 import { verifyAccess } from './access.mjs';
 import { HttpError, json, readJson, randomId, sha256hex, safeEqual, validateStyle, checkKey, YOUTUBE_ID, DRIVE_ID, LOCAL_ID } from './util.mjs';
 import * as S from './store.mjs';
@@ -38,10 +41,23 @@ export default {
 	// also while no runner is online to send heartbeats.
 	async scheduled(event, env, ctx) {
 		await RET.sweep(env, Date.now(), L.expireIdle);
+		await ENGINE.kick(env, ctx, Date.now(), { max: 20 }); // also restarts a server stage whose instance died
 	},
 };
 
 export async function route(request, env, ctx, now = Date.now()) {
+	const res = await routeOnly(request, env, ctx, now);
+	// 0.6: a request may have moved a job into a server stage (a runner's report, Next, go back,
+	// try again): start it now rather than at the next cron.
+	if (ENGINE.thin(env) && request.method !== 'GET' && request.method !== 'HEAD' && res.status < 400) {
+		const k = ENGINE.kick(env, ctx, now).catch((e) => console.error('kick', e?.message || e));
+		if (ctx?.waitUntil) ctx.waitUntil(k);
+		else await k;
+	}
+	return res;
+}
+
+async function routeOnly(request, env, ctx, now) {
 	const url = new URL(request.url);
 	let path = url.pathname;
 	if (path !== BASE && !path.startsWith(BASE + '/')) throw new HttpError(404, 'not found');
@@ -211,6 +227,13 @@ async function pageApi(request, env, path, who, now) {
 		const confirm = Number.isInteger(body.confirm) ? body.confirm : null;
 		return json(await S.replaceAll(db, r[1], body.find, body.replace, { remember: body.remember === true, confirm, author: who.email, now }));
 	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/options$/)) && method === 'POST') {
+		// 0.6: ready-made translations for a line that needs a look (src/server/choices.mjs).
+		const b = await readJson(request);
+		const job = await S.getJob(db, r[1]);
+		if (typeof b.sid !== 'string' || !/^[A-Za-z0-9_-]{1,32}$/.test(b.sid)) throw new HttpError(400, 'sid');
+		return json(await CHOICES.choices(env, job, { sid: b.sid, lang: String(b.lang), problem: typeof b.problem === 'string' ? b.problem : '' }, now));
+	}
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/replaces$/)) && method === 'GET') {
 		return json({ replaces: await S.listReplaces(db, r[1]) });
 	}
@@ -224,7 +247,7 @@ async function pageApi(request, env, path, who, now) {
 		return json(await S.undoReplace(db, r[1], op, who.email, now));
 	}
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/recheck$/)) && method === 'POST') {
-		return json({ job: S.publicJob(await S.recheck(db, r[1], now), now) });
+		return json({ job: S.publicJob(await S.recheck(db, r[1], now, { thin: ENGINE.thin(env) }), now) });
 	}
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/choices$/)) && method === 'PUT') {
 		const body = await readJson(request);
@@ -560,10 +583,21 @@ async function runnerApi(request, env, path, now, ctx) {
 		const version = String(b.version || runner.version || '').slice(0, 40);
 		if (!versionOk(version, env.MIN_RUNNER_VERSION)) throw new HttpError(426, `runner ${version || '(unknown version)'} is older than ${env.MIN_RUNNER_VERSION}: update it`);
 		await db.prepare('UPDATE runners SET last_seen = ?, version = ? WHERE name = ?').bind(now, version, runner.name).run();
-		const job = await S.claim(db, runner.name, { heavyOk: !!b.heavy_ok, now });
+		const thin = ENGINE.thin(env);
+		const job = await S.claim(db, runner.name, { heavyOk: !!b.heavy_ok, now, thin });
 		if (!job) return new Response(null, { status: 204 });
 		await S.addActivity(db, job.id, job.state, `The church computer (${runner.name}) started ${S.STAGE_WORDS[job.state] || job.state}.`, now);
-		return json({ job: { ...S.publicJob(job), epoch: job.epoch }, epoch: job.epoch });
+		if (thin && job.state === 'rendering') {
+			// The text check and the .ass are the Worker's now; problems go back to the check screen.
+			const qa = await ENGINE.prepareRender(env, job, now);
+			if (qa) {
+				await S.report(db, job.id, runner.name, { epoch: job.epoch, stage: 'rendering', ok: true, goto: 'check', data: { qa: { issues: qa.issues.slice(0, 200), warnings: qa.warnings.slice(0, 200), cues: qa.cues } } }, now, { thin });
+				return new Response(null, { status: 204 });
+			}
+		}
+		// 0.6: what to do, as a task with its inputs (a runner from before 0.6 ignores it and runs the stage).
+		const task = thin ? await TASKS.describe(env, job) : undefined;
+		return json({ job: { ...S.publicJob(job), epoch: job.epoch }, epoch: job.epoch, ...(task ? { task } : {}) });
 	}
 	if (path === '/recordings' && method === 'PUT') {
 		const b = await readJson(request);
@@ -590,7 +624,8 @@ async function runnerApi(request, env, path, now, ctx) {
 	}
 	if (rest === 'report' && method === 'POST') {
 		const b = await readJson(request);
-		const job = await S.report(db, id, runner.name, b, now);
+		if (ENGINE.thin(env)) await TASKS.beforeReport(env, id, runner.name, b, now);
+		const job = await S.report(db, id, runner.name, b, now, { thin: ENGINE.thin(env) });
 		return json({ job: S.publicJob(job) });
 	}
 	if (rest === 'usage' && method === 'POST') {

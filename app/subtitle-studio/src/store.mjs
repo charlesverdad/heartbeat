@@ -28,6 +28,24 @@ export const NEXT = {
 };
 export const LEASE_MS = 90_000;
 
+/**
+ * 0.6 (thin runner): two stages are done in two parts by two holders. A job enters the stage at its
+ * first phase (data.phase unset); a holder's ok:true on any but the last phase moves it to the next
+ * phase of the same stage. resolving: the church computer listens again, then the server asks the AI.
+ * building: the server builds the cues and the .ass, then the church computer makes the test
+ * pictures and clip. Every other machine stage has one holder: translating is the server's.
+ */
+export const PHASES = { resolving: ['listen', 'think'], building: ['think', 'preview'] };
+export const RUNNER_PHASE = { resolving: 'listen', building: 'preview' };
+export const SERVER_ONLY = ['translating'];
+export const phaseOf = (job) => job?.data?.phase ?? PHASES[job?.state]?.[0] ?? null;
+const PHASE_WORDS = { listen: 'listening again to the unsure lines', think: 'the thinking on the website', preview: 'the test pictures' };
+const PH = (col) => `COALESCE(json_extract(${col}, '$.phase'), CASE ${Object.entries(PHASES).map(([st, ph]) => `WHEN state = '${st}' THEN '${ph[0]}'`).join(' ')} END)`;
+/** SQL: a job (alias j) a runner may hold in thin mode. */
+const RUNNER_OK_SQL = `(j.state NOT IN (${SERVER_ONLY.map((x) => `'${x}'`).join(', ')}) AND (j.state NOT IN (${Object.keys(RUNNER_PHASE).map((x) => `'${x}'`).join(', ')}) OR ${PH('j.data').replace(/state =/g, 'j.state =')} = CASE j.state ${Object.entries(RUNNER_PHASE).map(([st, ph]) => `WHEN '${st}' THEN '${ph}'`).join(' ')} END))`;
+/** SQL: a job the server holds in thin mode. */
+export const SERVER_OK_SQL = `(state IN (${SERVER_ONLY.map((x) => `'${x}'`).join(', ')}) OR (state IN (${Object.keys(RUNNER_PHASE).map((x) => `'${x}'`).join(', ')}) AND ${PH('data')} <> CASE state ${Object.entries(RUNNER_PHASE).map(([st, ph]) => `WHEN '${st}' THEN '${ph}'`).join(' ')} END))`;
+
 const inList = (xs) => xs.map(() => '?').join(',');
 
 export function parseJob(row) {
@@ -65,13 +83,15 @@ export const HOME_STALE_MS = 10 * 60_000;
  * Affinity: fetching sets the job's home (the runner whose disk holds the files); later stages
  * go to that runner, or to anyone once it has not been seen for HOME_STALE_MS.
  */
-export async function claim(db, runner, { heavyOk, now }) {
+export async function claim(db, runner, { heavyOk, now, thin = false }) {
 	const states = heavyOk ? MACHINE : MACHINE.filter((s) => !HEAVY.includes(s));
+	// thin (0.6): the server's stages and phases (src/server/engine.mjs) are never handed to a runner.
+	const only = thin ? ` AND ${RUNNER_OK_SQL}` : '';
 	const row = await db
 		.prepare(
 			`UPDATE jobs SET runner = ?, epoch = epoch + 1, lease_until = ?, updated_at = ?,
 			   home = CASE WHEN state = 'fetching' THEN ? ELSE home END
-			 WHERE id = (SELECT j.id FROM jobs j WHERE j.state IN (${inList(states)}) AND j.lease_until < ?
+			 WHERE id = (SELECT j.id FROM jobs j WHERE j.state IN (${inList(states)}) AND j.lease_until < ?${only}
 			     AND (j.state = 'fetching' OR j.home IS NULL OR j.home = ?
 			          OR NOT EXISTS (SELECT 1 FROM runners r WHERE r.name = j.home AND r.revoked = 0 AND r.last_seen > ?))
 			   ORDER BY j.created_at LIMIT 1)
@@ -83,10 +103,10 @@ export async function claim(db, runner, { heavyOk, now }) {
 	return parseJob(row);
 }
 
-export async function renew(db, id, runner, epoch, now) {
+export async function renew(db, id, runner, epoch, now, ms = LEASE_MS) {
 	const r = await db
 		.prepare(`UPDATE jobs SET lease_until = ? WHERE id = ? AND runner = ? AND epoch = ? AND state IN (${inList(MACHINE)})`)
-		.bind(now + LEASE_MS, id, runner, epoch, ...MACHINE)
+		.bind(now + ms, id, runner, epoch, ...MACHINE)
 		.run();
 	if (!r.meta.changes) throw new HttpError(409, 'lease lost', 'stale_epoch');
 }
@@ -165,7 +185,8 @@ export async function sweepLlm(db, jobId, now) {
  */
 export async function reserveLlm(db, job, tokens, budget, now) {
 	await sweepLlm(db, job.id, now);
-	const f = fenceSql(job);
+	// job.fence: a call a person asked for from a page (0.6 translation choices), held by no runner.
+	const f = job.fence || fenceSql(job);
 	const live = now - LLM_RESERVATION_TTL_MS;
 	const row = await db
 		.prepare(
@@ -181,7 +202,7 @@ export async function reserveLlm(db, job, tokens, budget, now) {
 	if (row) return { id: row.id };
 	// Refused: say why (these reads only choose the message; the INSERT above was the decision).
 	const cur = await db.prepare(`SELECT runner, epoch, state, tokens_used FROM jobs WHERE id = ?`).bind(job.id).first();
-	if (!cur || cur.runner !== job.runner || cur.epoch !== job.epoch || !MACHINE.includes(cur.state)) return { refused: 'stale' };
+	if (!cur || (!job.fence && (cur.runner !== job.runner || cur.epoch !== job.epoch || !MACHINE.includes(cur.state)))) return { refused: 'stale' };
 	const n = (await db.prepare(`SELECT COUNT(*) n FROM llm_reservations WHERE job = ? AND created_at > ?`).bind(job.id, live).first()).n;
 	return n >= LLM_MAX_INFLIGHT ? { refused: 'busy' } : { refused: 'budget', used: cur.tokens_used };
 }
@@ -207,7 +228,7 @@ const DATA_MAX = 32_000;
 const GOTO = { rendering: 'check', delivering: 'rendering' };
 
 /** A runner's stage report: progress, done (advance), or failed. */
-export async function report(db, id, runner, { epoch, stage, ok, progress, error, data, goto, activity }, now) {
+export async function report(db, id, runner, { epoch, stage, ok, progress, error, data, goto, activity }, now, { thin = false } = {}) {
 	if (goto !== undefined && (ok !== true || GOTO[stage] !== goto)) throw new HttpError(400, 'goto');
 	const job = await fenced(db, id, runner, epoch);
 	if (stage !== job.state) throw new HttpError(409, `job is in ${job.state}, not ${stage}`, 'wrong_stage');
@@ -230,11 +251,24 @@ export async function report(db, id, runner, { epoch, stage, ok, progress, error
 			delete merged.return_to;
 		}
 	}
+	// Thin mode: the end of a first phase hands the same stage to its other holder.
+	let phaseDone = null;
+	if (ok === true && goto === undefined) {
+		const ph = PHASES[stage];
+		const cur = merged.phase ?? ph?.[0];
+		if (thin && ph && ph.indexOf(cur) < ph.length - 1) {
+			phaseDone = cur;
+			merged.phase = ph[ph.indexOf(cur) + 1];
+		} else delete merged.phase;
+	}
 	const mergedText = JSON.stringify(merged);
 	if (mergedText.length > DATA_MAX) throw new HttpError(413, 'data too large');
 
 	let sql, args;
-	if (ok === false) {
+	if (phaseDone) {
+		sql = `UPDATE jobs SET runner = NULL, lease_until = 0, progress = NULL, data = ?, updated_at = ?`;
+		args = [mergedText, now];
+	} else if (ok === false) {
 		sql = `UPDATE jobs SET state = 'failed', failed_stage = ?, error = ?, runner = NULL, lease_until = 0, progress = NULL, data = ?, updated_at = ?`;
 		args = [stage, String(error || 'failed').slice(0, 2000), mergedText, now];
 	} else if (ok === true) {
@@ -266,7 +300,7 @@ export async function report(db, id, runner, { epoch, stage, ok, progress, error
 	// that lost its lease writes neither. (After an ok/failed update the job has no runner, so the
 	// lines must be written first.)
 	const lines = activityLines(activity);
-	if (ok === true) lines.push(`Finished: ${STAGE_WORDS[stage] || stage}.`);
+	if (ok === true) lines.push(phaseDone ? `Finished ${PHASE_WORDS[phaseDone] || phaseDone}.` : `Finished: ${STAGE_WORDS[stage] || stage}.`);
 	if (ok === false) lines.push(`Stopped while ${STAGE_WORDS[stage] || stage}.`);
 	const fence = [id, runner, Number(epoch), stage];
 	const stmts = lines.map((text) =>
@@ -438,12 +472,13 @@ export async function putSuggestions(db, job, items, now = Date.now(), fixes = [
  * bumps the epoch). What a person changed stays, and the runner leaves those lines alone (their text
  * is no longer their base). Suggestions on untouched lines are dropped: the new check replaces them.
  */
-export async function recheck(db, id, now) {
+export async function recheck(db, id, now, { thin = false } = {}) {
 	const job = await getJob(db, id);
 	refusePurged(job);
 	if (job.state !== 'english') throw new HttpError(409, job.state === 'style' ? 'go back to the English check first' : `the AI check can only run again during the English check (the video is ${job.state})`, 'wrong_state');
 	const rs = await db.batch([
-		db.prepare(`UPDATE jobs SET state = 'resolving', runner = NULL, lease_until = 0, rev = rev + 1, updated_at = ? WHERE id = ? AND state = 'english'`).bind(now, id),
+		// Thin mode: the second listen is kept from the first time; only the AI part runs again.
+		db.prepare(`UPDATE jobs SET state = 'resolving', runner = NULL, lease_until = 0, rev = rev + 1, updated_at = ?, data = ${thin ? `json_set(COALESCE(data, '{}'), '$.phase', 'think')` : `json_remove(COALESCE(data, '{}'), '$.phase')`} WHERE id = ? AND state = 'english'`).bind(now, id),
 		db.prepare(`UPDATE sentences SET suggest = NULL WHERE job = ? AND text = base AND kind = 'speech' AND EXISTS (SELECT 1 FROM jobs WHERE id = ? AND state = 'resolving' AND runner IS NULL)`).bind(id, id),
 	]);
 	if (!rs[0].meta.changes) throw new HttpError(409, 'state changed', 'wrong_state');

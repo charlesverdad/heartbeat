@@ -216,52 +216,63 @@ const uniq = (list) => [...new Set(list)];
  * heard is added when the model gave fewer than 2).
  */
 export async function resolve(complete, lines, vocab, { onPart, checked, chunk = RESOLVE_CHUNK, context = RESOLVE_CONTEXT } = {}) {
-	const base = B.RESOLVER_BRIEF + (vocab && vocab.length ? '\n\n## Known names (asr_vocab.txt)\n\n' + vocab.join('\n') : '') + RESOLVER_RUNTIME;
 	const starts = [];
 	for (let i = 0; i < lines.length; i += chunk) starts.push(i);
 	const out = {};
 	let k = 0;
 	for (const lo of starts) {
 		k++;
-		const hi = Math.min(lo + chunk, lines.length);
-		const part = lines.slice(lo, hi);
-		const bySid = new Map(part.map((ln) => [ln.sid, ln.text]));
-		const before = lines.slice(Math.max(0, lo - context), lo), after = lines.slice(hi, hi + context);
-		let user = resolverRows(part).join('\n');
-		if (before.length) user = 'Context only (before):\n' + resolverRows(before).join('\n') + '\n\nLines to check:\n' + user;
-		if (after.length) user += '\n\nContext only (after):\n' + resolverRows(after).join('\n');
-		const system = base + (starts.length > 1 ? resolverPart(k, starts.length) : '');
-		let obj;
+		let got;
 		try {
-			obj = tryJson(await complete(system, user, { kind: KIND_RESOLVE, max_tokens: MAX_TOKENS })) || {};
+			got = await resolvePart(complete, lines, vocab, lo, Math.min(lo + chunk, lines.length), { k, n: starts.length, context });
 		} catch (e) {
 			if (e && e.fatal) throw e;
 			if (onPart) onPart(k, starts.length, e);
 			continue;
 		}
-		if (checked) for (const sid of bySid.keys()) checked.add(sid);
-		for (const f of Array.isArray(obj.fixes) ? obj.fixes : []) {
-			const sid = isObj(f) ? f.id : null;
-			if (typeof sid !== 'string' || !bySid.has(sid)) continue;
-			const text = bySid.get(sid);
-			const d = decide(f, text);
-			if (d === 'keep') continue;
-			let en = typeof f.en === 'string' ? f.en.trim() : '';
-			let opts = (Array.isArray(f.options) ? f.options : []).filter((o) => typeof o === 'string' && o.trim()).map((o) => o.trim());
-			if (en === text.trim()) en = '';
-			if (!en && !opts.length) continue;
-			const confidence = f.confidence ?? 'low';
-			if (d === 'ask' || !FIX_CONFIDENCE.includes(String(confidence).toLowerCase())) {
-				opts = uniq([...(en ? [en] : []), ...opts]);
-				if (opts.length < 2 && !opts.includes(text.trim())) opts.push(text.trim());
-			}
-			const why = String(f.why ?? '').slice(0, 200);
-			out[sid] = { suggest: en || null, why, reason: why, confidence, options: uniq(opts).slice(0, MAX_OPTIONS),
-				decision: d, meaning_changes: f.meaning_changes === true };
-		}
+		if (checked) for (const sid of got.checked) checked.add(sid);
+		Object.assign(out, got.out);
 		if (onPart) onPart(k, starts.length, null);
 	}
 	return out;
+}
+
+/**
+ * One part of the AI check: asks about lines[lo, hi) with `context` lines either side shown as
+ * context only. k of n numbers the part in the prompt. Returns {out, checked}; a failed call throws
+ * (the server runs each part as its own step, so parts run side by side and retry on their own).
+ */
+export async function resolvePart(complete, lines, vocab, lo, hi, { k = 1, n = 1, context = RESOLVE_CONTEXT } = {}) {
+	const base = B.RESOLVER_BRIEF + (vocab && vocab.length ? '\n\n## Known names (asr_vocab.txt)\n\n' + vocab.join('\n') : '') + RESOLVER_RUNTIME;
+	const part = lines.slice(lo, hi);
+	const bySid = new Map(part.map((ln) => [ln.sid, ln.text]));
+	const before = lines.slice(Math.max(0, lo - context), lo), after = lines.slice(hi, hi + context);
+	let user = resolverRows(part).join('\n');
+	if (before.length) user = 'Context only (before):\n' + resolverRows(before).join('\n') + '\n\nLines to check:\n' + user;
+	if (after.length) user += '\n\nContext only (after):\n' + resolverRows(after).join('\n');
+	const system = base + (n > 1 ? resolverPart(k, n) : '');
+	const obj = tryJson(await complete(system, user, { kind: KIND_RESOLVE, max_tokens: MAX_TOKENS })) || {};
+	const out = {};
+	for (const f of Array.isArray(obj.fixes) ? obj.fixes : []) {
+		const sid = isObj(f) ? f.id : null;
+		if (typeof sid !== 'string' || !bySid.has(sid)) continue;
+		const text = bySid.get(sid);
+		const d = decide(f, text);
+		if (d === 'keep') continue;
+		let en = typeof f.en === 'string' ? f.en.trim() : '';
+		let opts = (Array.isArray(f.options) ? f.options : []).filter((o) => typeof o === 'string' && o.trim()).map((o) => o.trim());
+		if (en === text.trim()) en = '';
+		if (!en && !opts.length) continue;
+		const confidence = f.confidence ?? 'low';
+		if (d === 'ask' || !FIX_CONFIDENCE.includes(String(confidence).toLowerCase())) {
+			opts = uniq([...(en ? [en] : []), ...opts]);
+			if (opts.length < 2 && !opts.includes(text.trim())) opts.push(text.trim());
+		}
+		const why = String(f.why ?? '').slice(0, 200);
+		out[sid] = { suggest: en || null, why, reason: why, confidence, options: uniq(opts).slice(0, MAX_OPTIONS),
+			decision: d, meaning_changes: f.meaning_changes === true };
+	}
+	return { out, checked: [...bySid.keys()] };
 }
 
 // ---------------------------------------------------------------- translation choices
