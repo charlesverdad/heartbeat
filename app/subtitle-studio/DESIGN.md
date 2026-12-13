@@ -845,3 +845,19 @@ The server writes the stage's progress and activity lines.
 4. Payload self-update.
 5. The choices UI and prompts.
 6. Docs and the PR.
+
+### 0.6 as built (decided by Opus-5.5, 2026-12-13; for Charles to acknowledge)
+
+- **A switch, not two protocols at once.** `THIN_RUNNER` ("0" by default) moves the thinking to the Worker. It is turned on together with `MIN_RUNNER_VERSION` 0.6.0. With it off, everything works as it does in 0.5.2, and the tests cover both modes.
+- **Phases instead of new states.** The pages and the progress bar keep their stages. `resolving` and `building` each have two holders, recorded in `data.phase` (`store.PHASES`):
+  - `resolving`: the church computer listens again (`listen`), then the Worker asks the AI (`think`).
+  - `building`: the Worker builds the cues, the QA and the `.ass` (`think`), then the church computer makes the test pictures (`preview`).
+  - When a holder reports done on the first phase, the stage passes to the other holder.
+  - "Run the AI check again" starts at `think`, because the second listen is kept from the first time. Going back clears the phase.
+- **The server is a holder like any runner.** It holds the job as `runner = 'server'` with a new epoch and a 20-minute lease that it renews at every step. All its writes go through the same fenced store functions. `kick()` claims server work after any write request and from the hourly cron. The cron also restarts a stage whose Workflow instance died, which it detects by the lease running out.
+- **Who builds what.**
+  - The sentences are built from `asr_en.json` when the runner reports transcribing done. The Worker also keeps `sentences.json`, with the word probabilities, for the second listen.
+  - The render `.ass` is written, after the text check, when a runner claims the burn. If the check finds problems, the job goes back to the check screen.
+- **s2tw.** The JS uses opencc-js 1.4.2, which is OpenCC 1.1's dictionaries. It differs from the Python runner's `opencc-python-reimplemented` on 0.37% of 17,214 corpus lines. Every difference is a single newer-OpenCC character choice: 象/像, 周/週, 里/裡, 髮/發, 託/托, 只/隻, 黴/霉 and 伙/夥. It also fixes a Python mistake (不斷髮生). The parity test allows exactly these pairs.
+- **Translation choices are asked for on demand.** `POST /jobs/:id/options` is fenced by the job still being in the check state at the same revision. Each answer is kept in R2 keyed by (line, language, English hash, translation hash), so opening the same item again costs nothing.
+- **Runner payload.** The runner code is published as `runner-payload/<version>.tar.gz` plus `manifest.json` in R2, using the two commands that `runner/make_payload.py` prints. To release runner code, bump `daemon.VERSION`, build, and publish. Runners take the new code between tasks.

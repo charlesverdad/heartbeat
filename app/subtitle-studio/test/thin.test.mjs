@@ -75,7 +75,7 @@ async function setup(extra = {}) {
 	return { env, call };
 }
 
-const claim = (call) => call('POST', '/api/runner/claim', { heavy_ok: true, version: '0.6.0' }, { runner: true });
+const claim = (call) => call('POST', '/api/runner/claim', { heavy_ok: true, version: '0.6.0', protocol: 2 }, { runner: true });
 const put = (call, id, epoch, key, value) => call('PUT', `/api/runner/jobs/${id}/artifact/${key}`, undefined, { runner: true, raw: typeof value === 'string' ? value : JSON.stringify(value), headers: { 'x-epoch': String(epoch) } });
 const report = (call, id, epoch, stage, data = {}, extra = {}) => call('POST', `/api/runner/jobs/${id}/report`, { epoch, stage, ok: true, data, ...extra }, { runner: true });
 const job = async (call, id) => (await call('GET', `/api/jobs/${id}`)).body.job;
@@ -203,6 +203,13 @@ test('thin: the hourly cron restarts a server stage whose instance died (its lea
 	const again = await ENGINE.kick(env, {}, 1_000_000 + ENGINE.SERVER_LEASE_MS + 120_000);
 	assert.equal(again.length, 1);
 	assert.equal(again[0].epoch, created[0].params.epoch + 1);
+});
+
+test('thin: a runner from before 0.6 is refused work, not handed a task it would ignore', async () => {
+	const { call } = await setup();
+	const r = await call('POST', '/api/runner/claim', { heavy_ok: true, version: '0.5.2' }, { runner: true });
+	assert.equal(r.status, 426);
+	assert.equal(r.body.code, 'protocol');
 });
 
 test('thin off: runners from before 0.6 get the old stages and no task', async () => {

@@ -584,6 +584,8 @@ async function runnerApi(request, env, path, now, ctx) {
 		if (!versionOk(version, env.MIN_RUNNER_VERSION)) throw new HttpError(426, `runner ${version || '(unknown version)'} is older than ${env.MIN_RUNNER_VERSION}: update it`);
 		await db.prepare('UPDATE runners SET last_seen = ?, version = ? WHERE name = ?').bind(now, version, runner.name).run();
 		const thin = ENGINE.thin(env);
+		// A runner from before 0.6 would do the thinking itself next to the server: no work for it.
+		if (thin && b.protocol !== 2) throw new HttpError(426, 'this website hands out tasks (0.6): update the Subtitle Studio app', 'protocol');
 		const job = await S.claim(db, runner.name, { heavyOk: !!b.heavy_ok, now, thin });
 		if (!job) return new Response(null, { status: 204 });
 		await S.addActivity(db, job.id, job.state, `The church computer (${runner.name}) started ${S.STAGE_WORDS[job.state] || job.state}.`, now);
