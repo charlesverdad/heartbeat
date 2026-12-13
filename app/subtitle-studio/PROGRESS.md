@@ -186,7 +186,7 @@ Deploy: `deploy.sh` (applies `0009`). Runners update by downloading again.
 - [x] The runner keeps `status.json` per job (title, stage, overall, live line) and the daemon writes `runner-status.json` every
       2 s and pauses on SIGUSR1 / resumes on SIGUSR2, for the menu-bar app.
 
-## Subtitle Studio.app and Azure transcription (2026-12-13, Opus-5.5; pending Charles's ack)
+## Subtitle Studio.app and Azure transcription (2026-12-13, Opus-5.5; Whisper default decided by Charles)
 
 Charles: "i prefer a single dmg package that has everything we need. transcription can also be via azure api if needed" and
 "background service can be installed too, but make it visible, like adding a toolbar icon in the top bar."
@@ -209,3 +209,14 @@ Charles: "i prefer a single dmg package that has everything we need. transcripti
       job end to end from the app.
 
 Deploy (Charles's OK): `deploy.sh --secret` (sets AZURE_SPEECH_KEY), then `scripts/build-mac-app.sh && scripts/publish-mac-app.sh`.
+
+### Changes from Charles (2026-12-13)
+
+- [x] Whisper on the Mac is the app's default again (menu › Transcription; Azure stays an option). mlx-whisper 0.4.3 is
+      bundled; the models download on first use into the app's folder with % on the job page. The runner without
+      `SUBS_ASR` uses Whisper when it is installed. .dmg now 432 MB (torch removed: unused at run time); rebuilt, launched,
+      stopped.
+- [x] Production bug: resolving failed on a 503 timeout (whole sermon in one AI call). Now 120-line parts with context,
+      one retry, and a failed part is skipped with an activity line; the job goes on. Translation calls 200 -> 80 lines.
+- [x] The .dmg is published to R2 in 200 MB parts and served as one file.
+- [x] Tests: Worker 134, runner 110, pipeline 313.

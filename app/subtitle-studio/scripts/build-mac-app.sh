@@ -9,7 +9,8 @@
 # Open Anyway). Apple silicon only, as the runner is.
 #
 # Inside the app (Contents/Resources):
-#   python/   python-build-standalone (relocatable CPython) with yt-dlp and opencc installed
+#   python/   python-build-standalone (relocatable CPython) with yt-dlp, opencc and mlx-whisper installed
+#             (the Whisper models are not in the app: the runner fetches them on first use)
 #   bin/      ffmpeg, ffprobe (static arm64, with libass), deno (yt-dlp's JavaScript), yt-dlp (a wrapper)
 #   app/      the runner bundle (scripts/build-runner-bundle.sh) and the burn fonts
 # Decided by Opus-5.5 (DESIGN.md "The Mac app"). To update a pinned tool: change its URL and SHA-256 here.
@@ -36,6 +37,7 @@ DENO_URL="https://github.com/denoland/deno/releases/download/v2.9.9/deno-aarch64
 DENO_SHA=09a92f9c78ae8f6215631156dd5585f038aa81f9e20d185d6f8a7dcfe925e17f
 YTDLP_VER=2026.12.12
 OPENCC_VER=0.1.7
+MLX_WHISPER_VER=0.4.3   # Whisper on this Mac, the default (decided by Charles 2026-12-13); models download on first use
 
 [[ "$(uname -s)" == Darwin ]] || { echo "build the Mac app on a Mac" >&2; exit 1; }
 # A nix shell sets DEVELOPER_DIR to its own old SDK: use Xcode unless XCODE_DEVELOPER_DIR says otherwise.
@@ -80,7 +82,10 @@ mkdir -p "$C/MacOS" "$R/bin" "$R/app"
 tar -xzf "$PY_TGZ" -C "$R"   # -> Resources/python
 PY="$R/python/bin/python3"
 "$PY" -I -m pip install --quiet --no-cache-dir --disable-pip-version-check --no-warn-script-location \
-	"yt-dlp[default]==$YTDLP_VER" "opencc-python-reimplemented==$OPENCC_VER" certifi
+	"yt-dlp[default]==$YTDLP_VER" "opencc-python-reimplemented==$OPENCC_VER" "mlx-whisper==$MLX_WHISPER_VER" certifi
+# mlx-whisper lists torch, but only its model converter (torch_whisper.py) uses it: 630 MB the runner never loads.
+"$PY" -I -m pip uninstall --quiet -y torch sympy mpmath networkx
+"$PY" -I -c "import mlx_whisper, mlx_whisper.transcribe, mlx_whisper.timing, mlx_whisper.audio, huggingface_hub, yt_dlp, opencc"
 rm -rf "$R/python/share" "$R/python/lib/python3.13/test" "$R/python/lib/python3.13/idlelib" "$R/python/lib/python3.13/tkinter" "$R/python/lib/tcl"* "$R/python/lib/tk"*
 
 # Tools. pip's console scripts hold this build machine's path, so yt-dlp gets a wrapper of its own.

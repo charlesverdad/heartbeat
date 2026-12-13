@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Upload dist/Subtitle Studio.dmg (scripts/build-mac-app.sh) to R2, where the setup page's
 # "Download Subtitle Studio" button serves it from (/video/runner/SubtitleStudio.dmg, behind Access).
-# It is too big for the Worker's static assets (25 MiB a file). Run after a build; it changes production.
+# It is too big for the Worker's static assets (25 MiB a file) and for one `wrangler r2 object put`
+# (about 300 MB), so it goes up in 200 MB parts (app/SubtitleStudio.dmg.part000, 001, …) that the
+# Worker streams back as one file. Run after a build; it changes production.
 #
 #   scripts/publish-mac-app.sh
 set -euo pipefail
@@ -10,6 +12,18 @@ cd "$(dirname "$0")/.."
 DMG="dist/Subtitle Studio.dmg"
 [[ -f "$DMG" ]] || { echo "no $DMG: run scripts/build-mac-app.sh first" >&2; exit 1; }
 hdiutil verify -quiet "$DMG"
-npx --yes wrangler@4.171.1 r2 object put "hb-subtitle-studio/app/SubtitleStudio.dmg" --remote \
-	--file "$DMG" --content-type application/x-apple-diskimage
-echo "published $(shasum -a 256 "$DMG" | cut -d' ' -f1)"
+W="npx --yes wrangler@4.171.1"
+PARTS="$(mktemp -d)"
+trap 'rm -rf "$PARTS"' EXIT
+split -b 200m -a 3 -d "$DMG" "$PARTS/part" 2>/dev/null || split -b 200m -a 3 "$DMG" "$PARTS/part"
+n=0
+for f in "$PARTS"/part*; do
+	key="app/SubtitleStudio.dmg.part$(printf '%03d' "$n")"
+	$W r2 object put "hb-subtitle-studio/$key" --remote --file "$f" --content-type application/octet-stream
+	n=$((n + 1))
+done
+# Parts left over from a bigger earlier build would be served after this one's: remove them.
+for i in $(seq "$n" 9); do
+	$W r2 object delete "hb-subtitle-studio/app/SubtitleStudio.dmg.part$(printf '%03d' "$i")" --remote >/dev/null 2>&1 || true
+done
+echo "published $n parts, $(shasum -a 256 "$DMG" | cut -d' ' -f1)"

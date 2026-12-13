@@ -668,13 +668,29 @@ hidden service. The church has no Apple developer account.
 - **Status.** The runner writes `~/Library/Application Support/Subtitle Studio/runner-status.json` every 2 s (online, paused,
   problem, and per job: title, stage, the website's whole-job `overall`, the live line). The menu shows it; the icon shows the
   % while a job runs. Show log… tails `~/Library/Logs/Subtitle Studio/runner.log` (rotated at 5 MB).
-- **Speech to text: Azure through the Worker, by default.** The app ships no Whisper (mlx and its models are several GB and
-  tie the app to one Python). `POST /api/runner/jobs/:id/transcribe` sends the 32 kbps sound already in R2 to Azure AI Speech
-  fast transcription with the Worker's key and the church word list as a phrase list; the answer is turned into asr.py's
-  segments so nothing downstream changes. Costs: Azure's per-hour speech price for about 1.5 h a week; at most 3 calls a
-  job. Trade-off: Azure gives a confidence per phrase, not per word, and nothing re-hears unsure lines, so the English check
-  has fewer pointers to likely mistakes; the AI resolver still runs. `SUBS_ASR=local` (what install.command sets) keeps Whisper.
-  Unverified until the first real run: fast transcription in australiaeast, and how long a 90-minute file takes (the Worker
-  waits up to 15 minutes).
-- **Download.** 232 MB is over the Worker's 25 MiB asset limit, so the .dmg lives in R2 (`app/SubtitleStudio.dmg`, no lifecycle
-  rule) and `/video/runner/SubtitleStudio.dmg` serves it behind Access. `scripts/publish-mac-app.sh` uploads it.
+- **Speech to text: Whisper on this Mac, by default (decided by Charles, 2026-12-13).** The app bundles mlx-whisper
+  0.4.3 (and mlx, numba, scipy) but not the models: on first use the runner downloads
+  `mlx-community/whisper-large-v3-turbo` (transcribing) and `whisper-large-v3-mlx` (the second listen) into
+  `~/Library/Application Support/Subtitle Studio/models` (`HF_HOME`), with "Downloading the speech model …: 0.8 of 1.6 GB
+  (50%), first time only" on the job page and in the log. Whisper's per-word confidence and the second listen to unsure
+  lines stay. torch, which mlx-whisper lists but only its model converter uses, is removed from the bundle (630 MB).
+- **Azure, as an option** (menu › Transcription › Azure). `POST /api/runner/jobs/:id/transcribe` sends the 32 kbps sound
+  already in R2 to Azure AI Speech fast transcription with the Worker's key and the church word list as a phrase list;
+  the answer becomes asr.py's segments. At most 3 calls a job. Trade-off: a confidence per phrase, not per word, so fewer
+  pointers for the English check. Unverified until the first real run: fast transcription in australiaeast, and how long a
+  90-minute file takes (the Worker waits up to 15 minutes). (Opus-5.5 had first made Azure the default; Charles changed it.)
+- **Download.** 432 MB is over the Worker's 25 MiB asset limit and wrangler's ~300 MB upload limit, so the .dmg lives in
+  R2 in 200 MB parts (`app/SubtitleStudio.dmg.part000`…, no lifecycle rule) and `/video/runner/SubtitleStudio.dmg` streams
+  them back as one file behind Access. `scripts/publish-mac-app.sh` uploads them.
+
+## The resolver in parts (2026-12-13, production failure; fixed by Opus-5.5)
+
+A live job failed at resolving: "worker returned HTTP 503: the AI service did not answer in time". The resolver sent the
+whole sermon in one `/llm` call (up to 16,000 tokens out), which outran the Worker's 110 s upstream limit. Now:
+`provider.resolve` asks about 120 speech lines a call, with 6 lines either side as context only, one call at a time, each
+retried once on 429/5xx. Resolving is only suggestions, so a part that still fails is skipped with a plain line in the
+activity list ("AI suggestions skipped for part 3 of 8: the AI service timed out") and the suspects stand; a used-up budget
+stops the suggestions, never the job. Cost: the model no longer sees the whole sermon at once ("a name spelled right on
+line 300 fixes it on line 12" now only works within a part and through the known-names list). Translation calls went from
+200 to 80 lines for the same limit (they must succeed, so they keep three tries). The runner's `/llm` timeout (180 s) is
+above the Worker's 110 s.

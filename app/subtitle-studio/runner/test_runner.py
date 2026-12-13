@@ -1569,14 +1569,55 @@ class AzureTranscription(unittest.TestCase):
     SEGS = [{"start": 0.96, "end": 1.6, "text": "Good morning.", "words": [
         {"w": " Good", "s": 0.96, "e": 1.2, "p": 0.93}, {"w": " morning.", "s": 1.2, "e": 1.6, "p": 0.93}]}]
 
-    def test_azure_is_the_default_and_local_must_be_asked_for(self):
+    def test_whisper_is_the_default_when_installed_and_azure_can_be_chosen(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("SUBS_ASR", None)
-            self.assertEqual(stages.asr_engine(), "azure")
+            with mock.patch.object(stages, "have_local_whisper", lambda: True):
+                self.assertEqual(stages.asr_engine(), "local")
+            with mock.patch.object(stages, "have_local_whisper", lambda: False):
+                self.assertEqual(stages.asr_engine(), "azure")
+            os.environ["SUBS_ASR"] = "azure"
+            with mock.patch.object(stages, "have_local_whisper", lambda: True):
+                self.assertEqual(stages.asr_engine(), "azure")
             os.environ["SUBS_ASR"] = "local"
             self.assertEqual(stages.asr_engine(), "local")
-            os.environ["SUBS_ASR"] = "nonsense"
-            self.assertEqual(stages.asr_engine(), "azure")
+
+    def test_a_missing_model_is_downloaded_once_with_its_progress_shown(self):
+        import types, activity
+        calls = []
+        with tempfile.TemporaryDirectory() as d:
+            cache = pathlib.Path(d)
+            target = cache / "models--org--tiny"
+
+            def snapshot_download(repo, local_files_only=False):
+                calls.append(local_files_only)
+                if local_files_only:
+                    if (target / "done").exists():
+                        return str(target)
+                    raise OSError("not cached")
+                target.mkdir(parents=True, exist_ok=True)
+                (target / "blob").write_bytes(b"x" * 600)
+                time.sleep(0.15)
+                (target / "done").write_text("")
+                return str(target)
+
+            class Api:
+                def model_info(self, repo, files_metadata=False):
+                    return types.SimpleNamespace(siblings=[types.SimpleNamespace(size=1000)])
+            hub = types.SimpleNamespace(snapshot_download=snapshot_download, HfApi=Api,
+                                        constants=types.SimpleNamespace(HF_HUB_CACHE=str(cache)))
+            jc = FakeJob()
+            act = activity.Activity(jc, "transcribing", out=lambda *a, **k: None, clock=lambda: time.monotonic() * 1000)
+            with mock.patch.dict(sys.modules, {"huggingface_hub": hub}), mock.patch.object(stages, "ACT", act):
+                self.assertEqual(stages.ensure_model("org/tiny", every=0.05), str(target))
+                act.flush()
+                self.assertEqual(stages.ensure_model("org/tiny"), str(target))   # cached now: no download
+            self.assertEqual(calls, [True, False, True])
+            lines = [a for _, kw in jc.reports for a in (kw.get("activity") or [])]
+            texts = [a if isinstance(a, str) else a.get("text") for a in lines]
+            self.assertTrue(any("Downloading the speech model tiny (1 KB): first time only" in t for t in texts)
+                            and any("0.6 of 1.0 KB (60%)" in t for t in texts), texts)
+            self.assertTrue(any("The speech model tiny is ready" in t for t in texts), texts)
 
     def test_the_websites_answer_becomes_asr_en_json_that_sentences_read(self):
         import sentences

@@ -65,15 +65,7 @@ export async function route(request, env, ctx, now = Date.now()) {
 	}
 	// The Mac app (scripts/build-mac-app.sh, uploaded by scripts/publish-mac-app.sh): too big for static
 	// assets (25 MiB a file), so it lives in R2 under app/, which no retention rule touches.
-	if (path === '/runner/SubtitleStudio.dmg' && (request.method === 'GET' || request.method === 'HEAD')) {
-		const res = await serveObject(env, MAC_APP_KEY, request);
-		const h = new Headers(res.headers);
-		h.set('content-type', 'application/x-apple-diskimage');
-		h.set('content-disposition', 'attachment; filename="Subtitle Studio.dmg"');
-		h.set('cache-control', 'no-store');
-		h.set('x-content-type-options', 'nosniff');
-		return new Response(request.method === 'HEAD' ? null : res.body, { status: res.status, headers: h });
-	}
+	if (path === '/runner/SubtitleStudio.dmg' && (request.method === 'GET' || request.method === 'HEAD')) return serveMacApp(env, request);
 	if (env.ASSETS) {
 		// Pages: /video/ -> /video/index.html etc. Assets live under public/video/.
 		const assetUrl = new URL(url);
@@ -86,7 +78,41 @@ export async function route(request, env, ctx, now = Date.now()) {
 
 const m = (path, re) => path.match(re);
 
-export const MAC_APP_KEY = 'app/SubtitleStudio.dmg';
+/** The .dmg is stored in parts (wrangler uploads at most ~300 MB an object): app/SubtitleStudio.dmg.part000, 001, … */
+export const MAC_APP_PREFIX = 'app/SubtitleStudio.dmg.part';
+
+/** The Mac app as one download: its parts, in order, streamed back to back. Whole file only (no ranges). */
+async function serveMacApp(env, request) {
+	const parts = [];
+	let cursor;
+	do {
+		const page = await env.MEDIA.list({ prefix: MAC_APP_PREFIX, cursor });
+		parts.push(...page.objects.filter((o) => /\.part\d{3}$/.test(o.key)));
+		cursor = page.truncated ? page.cursor : undefined;
+	} while (cursor);
+	if (!parts.length) throw new HttpError(404, 'the Mac app has not been published yet');
+	parts.sort((a, b) => (a.key < b.key ? -1 : 1));
+	const length = parts.reduce((n, o) => n + o.size, 0);
+	const headers = {
+		'content-type': 'application/x-apple-diskimage',
+		'content-disposition': 'attachment; filename="Subtitle Studio.dmg"',
+		'content-length': String(length),
+		'cache-control': 'no-store',
+		'x-content-type-options': 'nosniff',
+	};
+	if (request.method === 'HEAD') return new Response(null, { headers });
+	// eslint-disable-next-line no-undef
+	const { readable, writable } = typeof FixedLengthStream === 'function' ? new FixedLengthStream(length) : new TransformStream();
+	(async () => {
+		for (const p of parts) {
+			const obj = await env.MEDIA.get(p.key);
+			if (!obj) throw new Error('a part of the Mac app went missing');
+			await obj.body.pipeTo(writable, { preventClose: true });
+		}
+		await writable.close();
+	})().catch((e) => writable.abort(e).catch(() => {}));
+	return new Response(readable, { headers });
+}
 
 /** The installer and the runner bundle: a download, never cached, never sniffed into something else. */
 function downloadOf(res, path) {

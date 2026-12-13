@@ -542,10 +542,66 @@ def have_local_whisper():
 
 
 def asr_engine():
-    """SUBS_ASR: 'azure' (through the website, the default: decided by Opus-5.5, pending Charles's ack)
-    or 'local' (Whisper on this Mac, needs mlx-whisper and its models)."""
-    v = os.environ.get("SUBS_ASR", "azure").strip().lower()
-    return v if v in ("azure", "local") else "azure"
+    """SUBS_ASR: 'local' (Whisper on this Mac: the default, decided by Charles 2026-12-13) or 'azure'
+    (Azure fast transcription through the website). Unset: local when mlx-whisper is installed."""
+    v = os.environ.get("SUBS_ASR", "").strip().lower()
+    if v in ("azure", "local"):
+        return v
+    return "local" if have_local_whisper() else "azure"
+
+
+WHISPER_MODEL = "mlx-community/whisper-large-v3-turbo"         # transcribing (asr.DEFAULT_MLX)
+REHEAR_MODELS = ("mlx-community/whisper-large-v3-mlx", WHISPER_MODEL)   # the second listen (asr_suspects)
+
+
+def _dir_bytes(path):
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(root, f)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def ensure_model(repo, every=4.0):
+    """A Whisper model in the Hugging Face cache (HF_HOME; the Mac app points it at its Application
+    Support folder), downloaded on first use with its progress on the job page. Returns its folder."""
+    from huggingface_hub import snapshot_download
+    try:
+        return snapshot_download(repo, local_files_only=True)
+    except Exception:
+        pass
+    from huggingface_hub import HfApi, constants
+    try:
+        total = sum(s.size or 0 for s in HfApi().model_info(repo, files_metadata=True).siblings)
+    except Exception:
+        total = 0
+    where = pathlib.Path(constants.HF_HUB_CACHE) / ("models--" + repo.replace("/", "--"))
+    short = repo.split("/")[-1]
+    ACT.step(f"Downloading the speech model {short}" + (f" ({A.fmt_bytes(total)})" if total else "")
+             + ": first time only")
+    got = {}
+
+    def fetch():
+        try:
+            got["path"] = snapshot_download(repo)
+        except Exception as e:   # noqa: BLE001 (reported below)
+            got["error"] = e
+    th = threading.Thread(target=fetch, daemon=True)
+    th.start()
+    while th.is_alive():
+        th.join(every)
+        if th.is_alive():
+            have = _dir_bytes(where)
+            pct = f" ({min(99, int(have * 100 / total))}%)" if total else ""
+            ACT.status(f"Downloading the speech model {short}: "
+                       + (A.fmt_of(have, total) if total else A.fmt_bytes(have)) + pct + ", first time only", None)
+    if "error" in got:
+        raise RuntimeError(f"could not download the speech model {short}: {redact(str(got['error']))[:200]}")
+    ACT.step(f"The speech model {short} is ready")
+    return got["path"]
 
 
 def transcribe_azure(jc, work, audio, vs):
@@ -584,6 +640,9 @@ def stage_transcribing(jc, job, work):
             ACT.step("Azure speech to text is not set up on the website: using Whisper on this computer")
             engine = "local"
     if not (work / "asr_en.json").exists():
+        if not have_local_whisper():
+            raise RuntimeError("Whisper is not installed on this computer: choose Azure in the app's Transcription menu")
+        ensure_model(WHISPER_MODEL)
         ACT.step(f"Listening to {A.fmt_secs(audio)} of sound and writing out the English (Whisper, on this computer)")
     with whisper_progress(audio), ticker(lambda s: (f"Writing out the English: {A.fmt_secs(s)} so far", None), every=60):
         service.transcribe(work, vs)
@@ -621,6 +680,13 @@ def stage_resolving(jc, job, work):
     vs = vocab(jc)
     ensure_asr(job, work, jc)
     rehear = have_local_whisper()
+    if rehear and not (work / "asr_suspects.json").exists():
+        try:
+            for m in REHEAR_MODELS:
+                ensure_model(m)
+        except RuntimeError as e:   # the second listen is a help, not a must
+            ACT.step(f"Not listening again: {e}")
+            rehear = False
     if rehear:
         ensure_audio(job, work, jc)   # the suspects pass re-hears the audio
         ACT.step("Listening again to the lines we were unsure of (names and Bible words)")

@@ -80,10 +80,10 @@ def preflight(workdir):
             problems.append("rclone is not installed (SUBS_DELIVER_TO or SUBS_RECORDINGS names a Drive path)")
     if not shutil.which("yt-dlp"):
         log.warning("yt-dlp is not installed: YouTube links will fail (Drive and uploads still work)")
-    if os.environ.get("SUBS_ASR", "azure").strip().lower() == "local":
+    if os.environ.get("SUBS_ASR", "").strip().lower() == "local":
         import importlib.util
         if importlib.util.find_spec("mlx_whisper") is None:
-            problems.append("SUBS_ASR=local but mlx-whisper is not installed (leave SUBS_ASR unset to use Azure)")
+            problems.append("SUBS_ASR=local but mlx-whisper is not installed (set SUBS_ASR=azure to use Azure)")
     fonts =HERE.parent.parent.parent / "youtube" / "zh_subs" / "fonts"
     if not fonts.is_dir() or not any(fonts.iterdir()):
         problems.append(f"no burn fonts in {fonts}: run youtube/zh_subs/fetch_fonts.py")

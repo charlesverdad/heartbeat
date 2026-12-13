@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { route, MAC_APP_KEY } from '../src/worker.mjs';
+import { route, MAC_APP_PREFIX } from '../src/worker.mjs';
 import { HttpError } from '../src/util.mjs';
 import { env as makeEnv, ORIGIN } from './fakes.mjs';
 
@@ -19,10 +19,15 @@ async function get(env, path, method = 'GET') {
 test('the .dmg is served from R2 as a download, not cached, and 404s until it is published', async () => {
 	const env = makeEnv();
 	assert.equal((await get(env, '/runner/SubtitleStudio.dmg')).status, 404);
-	await env.MEDIA.put(MAC_APP_KEY, new Uint8Array([1, 2, 3]));
+	// Stored in parts (wrangler's upload limit); served as one file, in order.
+	await env.MEDIA.put(MAC_APP_PREFIX + '001', new Uint8Array([4, 5]));
+	await env.MEDIA.put(MAC_APP_PREFIX + '000', new Uint8Array([1, 2, 3]));
+	await env.MEDIA.put(MAC_APP_PREFIX + '002', new Uint8Array([6]));
+	await env.MEDIA.put(MAC_APP_PREFIX + '002.tmp', new Uint8Array([9])); // not a part
 	const r = await get(env, '/runner/SubtitleStudio.dmg');
 	assert.equal(r.status, 200);
-	assert.deepEqual([...r.bytes], [1, 2, 3]);
+	assert.deepEqual([...r.bytes], [1, 2, 3, 4, 5, 6]);
+	assert.equal(r.headers.get('content-length'), '6');
 	assert.equal(r.headers.get('content-type'), 'application/x-apple-diskimage');
 	assert.match(r.headers.get('content-disposition'), /attachment; filename="Subtitle Studio.dmg"/);
 	assert.equal(r.headers.get('cache-control'), 'no-store');

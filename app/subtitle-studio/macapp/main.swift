@@ -43,6 +43,11 @@ enum Settings {
         get { d.bool(forKey: "paused") }
         set { d.set(newValue, forKey: "paused") }
     }
+    /// "local" (Whisper on this Mac, the default: decided by Charles 2026-12-13) or "azure" (through the website).
+    static var asr: String {
+        get { d.string(forKey: "asr") == "azure" ? "azure" : "local" }
+        set { d.set(newValue, forKey: "asr") }
+    }
 }
 
 /// What the runner last wrote to runner-status.json (every 2 s).
@@ -125,7 +130,10 @@ final class Runner {
             "SUBS_RECORDINGS": Settings.recordings,
             "SUBS_DELIVER_TO": "local:" + Settings.output,
             "SUBS_PROVIDER": "worker",
-            "SUBS_ASR": "azure",
+            "SUBS_ASR": Settings.asr,
+            // Whisper models are fetched on first use into the app's own folder, not into the .dmg.
+            "HF_HOME": Paths.support.appendingPathComponent("models").path,
+            "HF_HUB_DISABLE_TELEMETRY": "1",
             "SUBS_YOUTUBE_TRACKS": "0",
             "SUBS_STATUS_FILE": Paths.status.path,
             "SUBS_PARENT_PID": String(ProcessInfo.processInfo.processIdentifier),
@@ -335,6 +343,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(menu, "Recordings folder: \((Settings.recordings as NSString).lastPathComponent)…", #selector(chooseRecordings))
         add(menu, "Finished videos folder: \((Settings.output as NSString).lastPathComponent)…", #selector(chooseOutput))
         add(menu, Settings.name.map { "Set runner key… (now: \($0))" } ?? "Set runner key…", #selector(setKey))
+        let asr = NSMenuItem(title: "Transcription", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        let local = add(sub, "Whisper on this Mac (the model downloads the first time)", #selector(useWhisper))
+        local.state = Settings.asr == "local" ? .on : .off
+        let azure = add(sub, "Azure, through the website", #selector(useAzure))
+        azure.state = Settings.asr == "azure" ? .on : .off
+        asr.submenu = sub
+        menu.addItem(asr)
         let login = add(menu, "Start at login", #selector(toggleLogin))
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(.separator())
@@ -429,6 +445,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func togglePause() { runner.setPaused(!Settings.paused) }
+
+    /// Restarts the runner: a stage in progress stops and is picked up again with the new choice.
+    @objc func useWhisper() { setAsr("local") }
+    @objc func useAzure() { setAsr("azure") }
+    func setAsr(_ v: String) {
+        guard Settings.asr != v else { return }
+        Settings.asr = v
+        runner.restart()
+    }
 
     @objc func quit() { NSApp.terminate(nil) }
 }
