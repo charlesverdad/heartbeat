@@ -1626,5 +1626,57 @@ class AzureTranscription(unittest.TestCase):
             self.assertIn("{?Hebrews?}", (work / "asr_review.md").read_text())
 
 
+class ResolverNeverFailsTheJob(unittest.TestCase):
+    """2026-12-13: the whole sermon in one /llm call timed out (503) and failed the job at resolving."""
+
+    def run_stage(self, http):
+        import provider as P, service, activity
+
+        class Prov(P.Provider):
+            name = "worker"
+            def _request(self, system, user, max_tokens): return ("u", {}, {})
+            def _parse(self, obj): return obj["choices"][0]["message"]["content"]
+
+        class J(FakeJob):
+            def put_suggestions(self, items): self.suggestions = items
+        jc = J()
+        lines = []
+        out = []
+        sents = [{"sid": f"s{i:04d}", "start": i, "end": i + 1, "kind": "speech", "text": f"line {i}"} for i in range(1, 301)]
+        act = activity.Activity(jc, "resolving", out=lambda *a, **k: out.append(a))
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(stages, "ACT", act), \
+                mock.patch.object(stages, "vocab", lambda jc: []), \
+                mock.patch.object(stages, "ensure_asr", lambda *a: None), \
+                mock.patch.object(stages, "have_local_whisper", lambda: False), \
+                mock.patch.object(stages, "guard", lambda p, jc: p), \
+                mock.patch.object(stages, "provider", lambda jc: Prov(http=http, sleep=lambda s: None)), \
+                mock.patch.object(service, "suspects", lambda *a, **k: {"s0002": {"words": ["line"]}}), \
+                mock.patch.object(service, "make_sentences", lambda w: sents):
+            stages.stage_resolving(jc, {}, pathlib.Path(d))
+        return jc, act
+
+    def test_a_timed_out_part_is_skipped_with_a_plain_line_and_the_stage_finishes(self):
+        calls = []
+
+        def http(url, headers, body):
+            calls.append(1)
+            if len(calls) in (2, 3):   # part 2, and its one retry
+                return 503, b"the AI service did not answer in time: try again"
+            return 200, _json.dumps({"choices": [{"message": {"content": '{"fixes": []}'}}]}).encode()
+        jc, act = self.run_stage(http)
+        self.assertEqual(len(calls), 4, "3 parts of at most 120 lines; part 2 tried twice")
+        self.assertEqual(jc.reports[-1][0], "resolving")
+        self.assertTrue(jc.reports[-1][1].get("ok"))
+        lines = [a if isinstance(a, str) else a.get("text") for _, kw in jc.reports for a in (kw.get("activity") or [])]
+        self.assertIn("AI suggestions skipped for part 2 of 3: the AI service timed out", lines)
+        self.assertEqual(jc.suggestions, [{"sid": "s0002", "suggest": {"words": ["line"]}}])
+
+    def test_every_part_failing_still_keeps_the_suspects(self):
+        jc, _ = self.run_stage(lambda u, h, b: (503, b"the website could not be reached"))
+        self.assertTrue(jc.reports[-1][1].get("ok"))
+        self.assertEqual(len(jc.suggestions), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -26,7 +26,8 @@ from redact import redact, safe_message, safe_traceback  # noqa: E402
 # What this stage is doing, told to the job page (activity.py). main() swaps in the real one.
 ACT = A.Null()
 
-BATCH = 200          # sentences per translation batch, as make_batches.py
+BATCH = 80           # sentences per translation call: 200 (make_batches.py) risks outrunning the Worker's 110 s
+                     # upstream limit (the 2026-12-13 resolver failure); 80 lines of zh/fa is ~4k tokens out
 CONTEXT = 3          # untranslated neighbours carried across each seam
 PARALLEL = 2         # batches in flight per language
 VIDEO_EXT = (".mp4", ".mov", ".mkv", ".m4v", ".webm")
@@ -601,6 +602,20 @@ def stage_transcribing(jc, job, work):
 
 # ---------------------------------------------------------------- resolving
 
+def resolver_reason(err):
+    """A ProviderError in plain words, for the activity list."""
+    t = str(err)
+    if "did not answer in time" in t or "timed out" in t.lower():
+        return "the AI service timed out"
+    if "could not be reached" in t:
+        return "the website could not be reached"
+    if " 429" in t or "busy" in t:
+        return "the AI service was busy"
+    if " 402" in t or "budget" in t:
+        return "this video's AI budget is used up"
+    return redact(t)[:160]
+
+
 def stage_resolving(jc, job, work):
     import service, provider as P
     vs = vocab(jc)
@@ -631,9 +646,21 @@ def stage_resolving(jc, job, work):
             toks = [t.strip(".,!?;:\"'").lower() for t in s["text"].split()]
             low = [[k, w, 0.0] for k, w in enumerate(s["text"].split()) if toks[k] in {x.lower() for x in v.get("words", [])}]
             lines.append({"sid": s["sid"], "start": s["start"], "text": s["text"], "low": low, "alts": v.get("alts") or {}})
-        ACT.step("Asking the AI for likely fixes")
-        with ticker(lambda s: (f"Asking the AI for likely fixes: {A.fmt_secs(s)} so far", None), every=20):
-            fixes = P.resolve(prov, lines, vs)
+        nparts = max(1, -(-len(lines) // P.RESOLVE_CHUNK))
+        ACT.step(f"Asking the AI for likely fixes ({len(lines):,} lines in {nparts} part{'s' if nparts > 1 else ''})")
+
+        def on_part(i, n, err):
+            # Only suggestions: a part the AI could not do is skipped, never the job.
+            if err is not None:
+                ACT.step(f"AI suggestions skipped for part {i} of {n}: {resolver_reason(err)}")
+            ACT.status(f"Asking the AI for likely fixes: {i} of {n} parts done", i / n * 0.95)
+
+        try:
+            with ticker(lambda s: (f"Asking the AI for likely fixes: {A.fmt_secs(s)} so far", None), every=20):
+                fixes = P.resolve(prov, lines, vs, on_part=on_part)
+        except BudgetExceeded:
+            ACT.step("AI suggestions stopped: this video's AI budget is used up (the unsure words are still marked)")
+            fixes = {}
         for sid, fix in fixes.items():
             suggestions.setdefault(sid, {}).update(fix)
     ACT.flush()

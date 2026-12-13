@@ -69,14 +69,15 @@ class Provider:
     def _parse(self, obj):
         raise NotImplementedError
 
-    def complete(self, system, user, max_tokens=16000):
+    def complete(self, system, user, max_tokens=16000, retries=None):
         url, headers, body = self._request(system, user, max_tokens)
-        for attempt in range(self.retries):
+        tries = self.retries if retries is None else max(1, int(retries))
+        for attempt in range(tries):
             if self.before_call:
                 self.before_call()
             self._tl.last = 0
             status, raw = self.http(url, headers, json.dumps(body).encode("utf-8"))
-            if status in (429, 500, 502, 503, 529) and attempt + 1 < self.retries:
+            if status in (429, 500, 502, 503, 529) and attempt + 1 < tries:
                 self.sleep(2 ** attempt * 5)
                 continue
             if status != 200:
@@ -284,20 +285,18 @@ style) with ids that are strings like `s0042`. Reply with ONLY the JSON object
 described under Output, no prose and no code fence; `id` is the string id exactly
 as given. List only lines you change or doubt."""
 
-def resolve(provider, lines, vocab=None):
-    """Ask the model to fix mishearings -> {sid: {suggest, why, confidence, options}}.
+RESOLVE_CHUNK = 120    # speech lines asked about per call: one call for a whole sermon outran the Worker's 110 s
+RESOLVE_CONTEXT = 6    # lines either side, shown as context only
 
-    `lines` is every speech line in order: {sid, start, text, low?:[[k,word,p]],
-    alts?:{decoder: text}}. Lines with low-confidence words or alternative
-    hearings are marked like asr_suspects.py marks them. The answer is never
-    applied here: these are suggestions for a person. A `suggest` identical to
-    the line's own text is dropped, as are ids that were not asked about."""
-    brief = (HERE / "ASR_RESOLVER_BRIEF.md").read_text(encoding="utf-8")
-    system = brief + ("\n\n## Known names (asr_vocab.txt)\n\n" + "\n".join(vocab) if vocab else "") \
-        + RESOLVER_RUNTIME
-    by_sid, rows = {}, []
+RESOLVER_PART = """
+
+This is part {i} of {n} of the sermon. Lines under "Context only" are there so you can read
+across the cut: do not list fixes for them."""
+
+
+def _resolver_rows(lines):
+    rows = []
     for ln in lines:
-        by_sid[ln["sid"]] = ln["text"]
         toks = ln["text"].split()
         low = ln.get("low") or []
         for k, _w, _p in low:
@@ -308,15 +307,51 @@ def resolve(provider, lines, vocab=None):
         for name, t in (ln.get("alts") or {}).items():
             if t and t.lower().strip(" .,") != ln["text"].lower().strip(" .,"):
                 rows.append(f"    alt {name}: {t}")
-    try:
-        obj = _json_object(provider.complete(system, "\n".join(rows)))
-    except ValueError:
-        return {}
+    return rows
+
+
+def resolve(provider, lines, vocab=None, chunk=RESOLVE_CHUNK, context=RESOLVE_CONTEXT, on_part=None, retries=2):
+    """Ask the model to fix mishearings -> {sid: {suggest, why, confidence, options}}.
+
+    `lines` is every speech line in order: {sid, start, text, low?:[[k,word,p]],
+    alts?:{decoder: text}}. Lines with low-confidence words or alternative
+    hearings are marked like asr_suspects.py marks them. The answer is never
+    applied here: these are suggestions for a person. A `suggest` identical to
+    the line's own text is dropped, as are ids that were not asked about.
+
+    The sermon goes in parts of `chunk` lines (with `context` lines either side, context only),
+    one call at a time. These are only suggestions, so a part whose call fails (ProviderError,
+    after one retry on 429/5xx) is skipped, not fatal: on_part(i, n, error_or_None) hears about
+    every part. A lost lease (StaleEpoch) is not a ProviderError and still stops the stage."""
+    brief = (HERE / "ASR_RESOLVER_BRIEF.md").read_text(encoding="utf-8")
+    base = brief + ("\n\n## Known names (asr_vocab.txt)\n\n" + "\n".join(vocab) if vocab else "") \
+        + RESOLVER_RUNTIME
+    parts = [(i, min(i + chunk, len(lines))) for i in range(0, len(lines), chunk)]
     out = {}
-    for f in obj.get("fixes") or []:
-        sid, en = f.get("id"), f.get("en")
-        if sid in by_sid and isinstance(en, str) and en.strip() and en.strip() != by_sid[sid].strip():
-            out[sid] = {"suggest": en.strip(), "why": str(f.get("why", ""))[:200],
-                        "confidence": f.get("confidence", "low"),
-                        "options": [o for o in f.get("options", []) if isinstance(o, str)]}
+    for k, (lo, hi) in enumerate(parts, 1):
+        part = lines[lo:hi]
+        by_sid = {ln["sid"]: ln["text"] for ln in part}
+        before, after = lines[max(0, lo - context):lo], lines[hi:hi + context]
+        user = "\n".join(_resolver_rows(part))
+        if before:
+            user = "Context only (before):\n" + "\n".join(_resolver_rows(before)) + "\n\nLines to check:\n" + user
+        if after:
+            user += "\n\nContext only (after):\n" + "\n".join(_resolver_rows(after))
+        system = base + (RESOLVER_PART.format(i=k, n=len(parts)) if len(parts) > 1 else "")
+        try:
+            obj = _json_object(provider.complete(system, user, retries=retries))
+        except ProviderError as e:
+            if on_part:
+                on_part(k, len(parts), e)
+            continue
+        except ValueError:
+            obj = {}
+        for f in obj.get("fixes") or []:
+            sid, en = f.get("id"), f.get("en")
+            if sid in by_sid and isinstance(en, str) and en.strip() and en.strip() != by_sid[sid].strip():
+                out[sid] = {"suggest": en.strip(), "why": str(f.get("why", ""))[:200],
+                            "confidence": f.get("confidence", "low"),
+                            "options": [o for o in f.get("options", []) if isinstance(o, str)]}
+        if on_part:
+            on_part(k, len(parts), None)
     return out

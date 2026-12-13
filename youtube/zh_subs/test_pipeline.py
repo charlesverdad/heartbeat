@@ -1470,7 +1470,7 @@ def test_provider():
             {"id": "s0002", "en": "We open the book.", "confidence": "low", "why": "unchanged"},
             {"id": "s7777", "en": "nope", "confidence": "high", "why": "unknown id"}]})
         class One(P.Provider):
-            def complete(self, system, user, max_tokens=0):
+            def complete(self, system, user, max_tokens=0, retries=None):
                 self.seen = (system, user); return reply
         o = One()
         res = P.resolve(o, lines, vocab=["Heartbeat Church"])
@@ -1483,6 +1483,45 @@ def test_provider():
         class Junk(P.Provider):
             def complete(self, *a, **k): return "sorry, I cannot"
         check("an unparseable resolver reply yields no suggestions, not a crash", P.resolve(Junk(), lines) == {})
+
+        # --- resolve in parts: one call for a whole sermon outran the Worker's 110 s (2026-12-13)
+        many = [{"sid": f"s{i:04d}", "start": i, "text": f"line {i} word"} for i in range(1, 251)]
+        class Parts(P.Provider):
+            def __init__(self, fail=()):
+                super().__init__(); self.users, self.fail, self.tries = [], set(fail), []
+            def complete(self, system, user, max_tokens=0, retries=None):
+                self.users.append(user); self.tries.append(retries)
+                if len(self.users) in self.fail:
+                    raise P.ProviderError("worker returned HTTP 503: the AI service did not answer in time: try again")
+                asked = [ln.split()[0] for ln in user.split("Lines to check:")[-1].split("Context only (after)")[0].splitlines()
+                         if ln.startswith("s")]
+                # the model also "fixes" a context-only line: that must be ignored
+                ctx = "s0121" if len(self.users) == 1 else asked[0]
+                return json.dumps({"fixes": [{"id": sid, "en": "fixed " + sid} for sid in asked + [ctx]]})
+        pp, seen = Parts(), []
+        res = P.resolve(pp, many, chunk=120, context=6, on_part=lambda i, n, e: seen.append((i, n, e)))
+        check("resolve: 250 lines go as 3 parts of at most 120, one call each, retrying once",
+              len(pp.users) == 3 and pp.tries == [2, 2, 2] and [s[:2] for s in seen] == [(1, 3), (2, 3), (3, 3)], seen)
+        check("resolve: each part carries 6 context lines either side, marked context only",
+              "Context only (after):\ns0121" in pp.users[0] and "Context only (before):\ns0115" in pp.users[1]
+              and "s0127" not in pp.users[0], pp.users[0][-300:])
+        check("resolve: fixes from every part are merged; fixes for context-only lines are not taken from that part",
+              len(res) == 250 and res["s0121"]["suggest"] == "fixed s0121", len(res))
+        pp, seen = Parts(fail={2}), []
+        res = P.resolve(pp, many, chunk=120, on_part=lambda i, n, e: seen.append((i, n, e)))
+        check("resolve: a part whose call fails is skipped and reported; the rest still count",
+              len(pp.users) == 3 and isinstance(seen[1][2], P.ProviderError) and seen[0][2] is None
+              and "s0001" in res and "s0130" not in res and "s0241" in res, (seen, len(res)))
+        calls = []
+        class Flaky(P.Provider):
+            name = "worker"
+            def _request(self, system, user, max_tokens): return ("u", {}, {})
+            def _parse(self, obj): return json.dumps({"fixes": []})
+        fl = Flaky(http=lambda u, h, b: (calls.append(1), (503, b"timeout"))[1], sleep=lambda s: None)
+        seen = []
+        P.resolve(fl, many[:10], on_part=lambda i, n, e: seen.append(e))
+        check("resolve: a 503 is retried once (2 calls) and then skipped, not raised",
+              len(calls) == 2 and isinstance(seen[0], P.ProviderError), (len(calls), seen))
     finally:
         for k, v in old.items():
             if v is None: os.environ.pop(k, None)
