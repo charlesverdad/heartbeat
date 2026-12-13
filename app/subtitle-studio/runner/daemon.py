@@ -34,8 +34,9 @@ sys.path.insert(0, str(HERE))
 import localfiles  # noqa: E402
 from client import Client, StaleEpoch, ApiError, delivery_targets, keychain_token  # noqa: E402
 from redact import redact, safe_traceback  # noqa: E402
+import stagecache  # noqa: E402
 
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 # Idle: each slot asks for work every POLL_S (two slots, so about one cheap claim every 5 s per computer).
 # "Check for work now" (SIGHUP, from the menu-bar app) and Resume wake both slots at once.
 POLL_S = 10
@@ -47,6 +48,8 @@ CANARY_S = 24 * 3600
 EXPIRED_S = 3600
 KEEP_FREE_GB = 30          # default of SUBS_MIN_FREE_GB
 JOB_ID = re.compile(r"[0-9a-f]{32}")
+# The Mac app's "Cached jobs: … Clear…" leaves this file in the working folder; the daemon clears and deletes it.
+CLEAR_REQUEST = "clear-cache.request"
 
 log = logging.getLogger("runner")
 
@@ -194,6 +197,7 @@ class Runner:
         self.problem = None        # a short problem the menu-bar app shows (e.g. "the website wants a newer runner")
         self.busy_heavy = False
         self.active = set()
+        self._cache_info = None
         self.children = set()   # pids of running stage processes (each leads its own group)
         self.lock = threading.Lock()
 
@@ -217,6 +221,44 @@ class Runner:
                 shutil.rmtree(d, ignore_errors=True)
                 n += 1
         return n
+
+    def job_folders(self):
+        """The job folders in the working folder (named like a job id, real folders only)."""
+        try:
+            return [d for d in self.workdir.iterdir() if JOB_ID.fullmatch(d.name) and d.is_dir() and not d.is_symlink()]
+        except OSError:
+            return []
+
+    def cache_info(self, max_age=60):
+        """{bytes, jobs}: what the job folders (the stage cache) hold, for the app's menu. Walked at
+        most once a minute, or at once after a clear."""
+        now = time.time()
+        if getattr(self, "_cache_info", None) is None or now - self._cache_info[0] > max_age:
+            folders = self.job_folders()
+            self._cache_info = (now, {"bytes": sum(stagecache.folder_bytes(d) for d in folders), "jobs": len(folders)})
+        return self._cache_info[1]
+
+    def clear_cache(self):
+        """The app's "Cached jobs: … Clear…": delete every job folder no stage is running in. A job
+        that runs again later gets its video and English from the website (or its source) again."""
+        n = 0
+        for d in self.job_folders():
+            with self.lock:
+                if d.name in self.active:
+                    continue
+            kill_stale_stage(d)
+            log.info("clearing the cache: deleting the working folder of job %s", d.name[:8])
+            shutil.rmtree(d, ignore_errors=True)
+            n += 1
+        self._cache_info = None
+        return n
+
+    def clear_requested(self):
+        """The app asks for a clear by leaving CLEAR_REQUEST in the working folder."""
+        req = self.workdir / CLEAR_REQUEST
+        if req.exists():
+            req.unlink(missing_ok=True)
+            log.info("cache cleared: %d job folders", self.clear_cache())
 
     def cleanup_loop(self):
         while not self.stop.is_set():
@@ -439,12 +481,17 @@ class Runner:
                 jobs.append({"job": jid})
         online = self.last_ok is not None and time.time() - self.last_ok < 3 * HEARTBEAT_S
         return {"version": VERSION, "name": self.args.name, "online": online, "paused": self.paused.is_set(),
-                "problem": self.problem, "jobs": jobs, "low_disk": self.low_disk(), "at": time.time()}
+                "problem": self.problem, "jobs": jobs, "low_disk": self.low_disk(), "cache": self.cache_info(),
+                "at": time.time()}
 
     def status_loop(self):
         """runner-status.json, every 2 s (SUBS_STATUS_FILE, default next to the job folders)."""
         path = pathlib.Path(os.environ.get("SUBS_STATUS_FILE") or self.workdir / "runner-status.json").expanduser()
         while not self.stop.is_set():
+            try:
+                self.clear_requested()
+            except Exception as e:
+                log.warning("clearing the cache: %s", redact(e))
             try:
                 tmp = path.with_name("tmp-" + path.name)
                 tmp.write_text(json.dumps(self.status()), encoding="utf-8")

@@ -17,6 +17,9 @@ enum Paths {
     static let support = home.appendingPathComponent("Library/Application Support/Subtitle Studio")
     static let logs = home.appendingPathComponent("Library/Logs/Subtitle Studio")
     static let status = support.appendingPathComponent("runner-status.json")
+    /// The job folders: each stage's outputs, kept for going back (the runner's stage cache). The runner's
+    /// own default, named here so the menu can measure and clear it.
+    static let work = home.appendingPathComponent("Library/Application Support/heartbeat-subtitles")
     static let log = logs.appendingPathComponent("runner.log")
     static let res = Bundle.main.resourceURL!
     static let python = res.appendingPathComponent("python/bin/python3")
@@ -81,12 +84,42 @@ enum Folders {
     }
 }
 
+/// The stage cache on this Mac: one folder per job, named by its id (DESIGN.md "0.5.2: the stage cache").
+enum JobCache {
+    static func folders() -> [URL] {
+        let names = (try? Paths.fm.contentsOfDirectory(atPath: Paths.work.path)) ?? []
+        return names.filter { $0.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil }
+            .map { Paths.work.appendingPathComponent($0) }
+            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])).map { $0.isDirectory == true && $0.isSymbolicLink != true } ?? false }
+    }
+
+    /// (bytes, jobs), measured here when the runner is not running to say it.
+    static func measure() -> (Int64, Int) {
+        var total: Int64 = 0
+        let dirs = folders()
+        for d in dirs {
+            let e = Paths.fm.enumerator(at: d, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey])
+            while let f = e?.nextObject() as? URL {
+                if let v = try? f.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]), v.isRegularFile == true {
+                    total += Int64(v.fileSize ?? 0)
+                }
+            }
+        }
+        return (total, dirs.count)
+    }
+
+    static func words(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}
+
 /// What the runner last wrote to runner-status.json (every 2 s).
 struct RunnerStatus {
     var online = false, paused = false, lowDisk = false
     var problem: String?
     var jobs: [[String: Any]] = []
     var at: Double = 0
+    var cacheBytes: Int64?, cacheJobs: Int?
 
     static func read() -> RunnerStatus? {
         guard let data = try? Data(contentsOf: Paths.status),
@@ -98,6 +131,10 @@ struct RunnerStatus {
         s.problem = o["problem"] as? String
         s.jobs = o["jobs"] as? [[String: Any]] ?? []
         s.at = o["at"] as? Double ?? 0
+        if let c = o["cache"] as? [String: Any] {
+            s.cacheBytes = (c["bytes"] as? NSNumber)?.int64Value
+            s.cacheJobs = (c["jobs"] as? NSNumber)?.intValue
+        }
         return s
     }
 }
@@ -171,6 +208,7 @@ final class Runner {
             "HF_HUB_DISABLE_TELEMETRY": "1",
             "SUBS_YOUTUBE_TRACKS": "0",
             "SUBS_STATUS_FILE": Paths.status.path,
+            "SUBS_WORKDIR": Paths.work.path,   // the runner's default, said out loud: the menu measures and clears it
             "SUBS_PARENT_PID": String(ProcessInfo.processInfo.processIdentifier),
             "SUBS_START_PAUSED": Settings.paused ? "1" : "0",
             "SSL_CERT_FILE": Paths.res.appendingPathComponent("python/lib/python3.13/site-packages/certifi/cacert.pem").path,
@@ -395,6 +433,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(.separator())
         }
         add(menu, "Check for work now", #selector(checkNow))
+        let (bytes, jobs) = cacheNow()
+        let cache = add(menu, "Cached jobs: \(JobCache.words(bytes)) — Clear…", #selector(clearCache))
+        cache.isEnabled = jobs > 0
+        cache.toolTip = "The videos, sound and English kept on this Mac for \(jobs) job\(jobs == 1 ? "" : "s"), so going back to an earlier step does not download or transcribe again."
         add(menu, "Show log…", #selector(showLog))
         add(menu, "Open Subtitle Studio website", #selector(openSite))
         menu.addItem(.separator())
@@ -443,6 +485,30 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func checkNow() { runner.checkNow() }
+
+    /// What the stage cache holds: from the runner while it runs (it measures once a minute), else measured here.
+    func cacheNow() -> (Int64, Int) {
+        if runner.running, let s = RunnerStatus.read(), Date().timeIntervalSince1970 - s.at < 15,
+           let b = s.cacheBytes, let n = s.cacheJobs { return (b, n) }
+        return JobCache.measure()
+    }
+
+    @objc func clearCache() {
+        let (bytes, jobs) = cacheNow()
+        let a = NSAlert()
+        a.messageText = "Clear the cached jobs?"
+        a.informativeText = "This deletes what this Mac kept for \(jobs) job\(jobs == 1 ? "" : "s") (\(JobCache.words(bytes))): the videos, the sound, the English and the finished videos' working copies. Nothing on the website is deleted, and the finished videos folder is not touched.\n\nA job that is being worked on right now is kept. If you go back to an earlier step of a cleared job, this Mac gets its video again first, which can take a while."
+        a.addButton(withTitle: "Clear")
+        a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        if runner.running {
+            // The runner knows which job is running: it clears the rest within 2 s.
+            Paths.fm.createFile(atPath: Paths.work.appendingPathComponent("clear-cache.request").path, contents: nil)
+        } else {
+            for d in JobCache.folders() { try? Paths.fm.removeItem(at: d) }
+        }
+    }
 
     @objc func chooseRecordings() {
         guard let f = chooseFolder("Choose the folder the service recordings are saved in", Settings.recordings) else { return }

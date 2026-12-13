@@ -1825,5 +1825,169 @@ class ResolverNeverFailsTheJob(unittest.TestCase):
         self.assertEqual(jc.reports[-1][1]["data"]["ai_fixed"], len(jc.fixes))
 
 
+# ---------------------------------------------------------------- 0.5.2: the stage cache
+
+import stagecache  # noqa: E402
+
+JOB = {"source_kind": "drive", "source_id": "fileA", "data": {}}
+
+
+def touch(work, *names):
+    for n in names:
+        p = pathlib.Path(work) / n
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(n)
+
+
+class StageCache(unittest.TestCase):
+    def test_hit_miss_and_a_folder_from_before_the_cache_is_adopted(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            c = stagecache.Cache(work)
+            self.assertFalse(c.hit("asr", "k1", ["asr_en.json"]), "no file: a miss")
+            touch(work, "asr_en.json")
+            self.assertTrue(c.hit("asr", "k1", ["asr_en.json"]), "a file with no record is adopted")
+            self.assertTrue(stagecache.Cache(work).m["asr"]["adopted"])
+            self.assertTrue(stagecache.Cache(work).hit("asr", "k1", ["asr_en.json"]), "the record is kept on disk")
+            self.assertFalse(stagecache.Cache(work).hit("asr", "k2", ["asr_en.json"]), "other inputs: a miss")
+
+    def test_dropping_a_group_drops_what_was_made_from_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            touch(work, "source.mp4", "sermon16k.wav", "audio-32k.m4a", "meta.json", "frames/01.jpg",
+                  "asr_en.json", "sentences.json", "asr_suspects.json", "render-r3.mp4", "notes.log")
+            c = stagecache.Cache(work)
+            c.drop("asr")
+            self.assertFalse((work / "asr_en.json").exists() or (work / "sentences.json").exists() or (work / "asr_suspects.json").exists())
+            self.assertTrue((work / "sermon16k.wav").exists() and (work / "source.mp4").exists())
+            c.drop("source")
+            left = sorted(str(p.relative_to(work)) for p in work.rglob("*") if p.is_file())
+            self.assertEqual(left, ["cache.json", "notes.log", "render-r3.mp4"])
+
+    def test_fetching_reuses_this_computers_copy_unless_asked_or_the_source_changed(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            got = []
+
+            def download(job, w, jc):
+                got.append(job["source_id"])
+                touch(w, "source.mp4")
+                return w / "source.mp4", None
+            with mock.patch.object(stages, "download_source", download):
+                stages.fetch_source(JOB, work, None)
+                touch(work, "sermon16k.wav", "asr_en.json")
+                stages.fetch_source(JOB, work, None)
+                self.assertEqual(got, ["fileA"], "the second time is a cache hit")
+                self.assertTrue((work / "asr_en.json").exists())
+                stages.fetch_source(JOB, work, None, redo=True)
+                self.assertEqual(got, ["fileA", "fileA"], "download again bypasses the cache")
+                self.assertFalse((work / "sermon16k.wav").exists() or (work / "asr_en.json").exists(), "and what came from the old copy goes")
+                stages.fetch_source({**JOB, "source_id": "fileB"}, work, None)
+                self.assertEqual(got, ["fileA", "fileA", "fileB"], "another source: a miss")
+
+    def test_a_legacy_folder_keeps_its_video_and_audio(self):
+        import service
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            touch(work, "source.mp4", "sermon16k.wav", "audio-32k.m4a", "meta.json")
+            with mock.patch.object(stages, "download_source", side_effect=AssertionError("downloaded")), \
+                    mock.patch.object(service, "extract_audio", side_effect=AssertionError("extracted")):
+                stages.ensure_audio(JOB, work, None)
+                self.assertEqual(stages.ensure_source(JOB, work, None).name, "source.mp4")
+
+    def test_audio_is_made_again_after_a_new_download(self):
+        import service
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            made = []
+
+            def extract(src, w):
+                made.append(1)
+                touch(w, "sermon16k.wav", "audio-32k.m4a", "meta.json")
+
+            def download(job, w, jc):
+                touch(w, "source.mp4")
+                return w / "source.mp4", None
+            with mock.patch.object(stages, "download_source", download), mock.patch.object(service, "extract_audio", extract):
+                stages.ensure_audio(JOB, work, None)
+                stages.ensure_audio(JOB, work, None)
+                self.assertEqual(len(made), 1)
+                stages.fetch_source(JOB, work, None, redo=True)
+                stages.ensure_audio(JOB, work, None)
+                self.assertEqual(len(made), 2)
+
+    def test_the_english_here_is_used_only_while_it_is_the_websites(self):
+        class Jc:
+            fetched = 0
+
+            def get_file(self, key, dest):
+                Jc.fetched += 1
+                pathlib.Path(dest).write_text('{"segments": "website"}')
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            touch(work, "asr_en.json", "sentences.json")
+            mine = stagecache.file_sha(work / "asr_en.json")
+            stages.ensure_asr({"data": {"asr_sha": mine}}, work, Jc())
+            stages.ensure_asr({"data": {}}, work, Jc())   # a job from before 0.5.2
+            self.assertEqual(Jc.fetched, 0)
+            stages.ensure_asr({"data": {"asr_sha": "another computer's"}}, work, Jc())
+            self.assertEqual(Jc.fetched, 1)
+            self.assertIn("website", (work / "asr_en.json").read_text())
+            self.assertFalse((work / "sentences.json").exists(), "the sentences made from the old English go too")
+
+    def test_a_burn_with_the_same_text_and_look_is_reused_and_burn_again_bypasses_it(self):
+        import types
+        burns = []
+        fake = types.ModuleType("bilingual_ass")
+        fake.ass = lambda cues, start, style=None: "ass"
+
+        def burn(src, ass, tmp, start, end, **kw):
+            burns.append(tmp.name)
+            pathlib.Path(tmp).write_bytes(b"video")
+        fake.burn = burn
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(sys.modules, {"bilingual_ass": fake}), \
+                mock.patch.object(stages, "text_qa", lambda cues: ([], [])), \
+                mock.patch.object(stages, "current_cues", lambda ex: [{"t": "hello"}]), \
+                mock.patch.object(stages, "probe_duration", lambda f: 10.0), \
+                mock.patch.object(stages, "ensure_source", lambda job, work, jc: work / "source.mp4"):
+            work = pathlib.Path(d)
+
+            def render(rev, redo=False, style=None):
+                job = {**JOB, "langs": ["fa"], "span_start": 0, "span_end": 10, "render_rev": rev, "style": style or {"a": 1},
+                       "data": {"redo": {"rendering": 1}} if redo else {}}
+                jc = FakeJob({"job": job, "sentences": [], "translations": []})
+                stages.stage_rendering(jc, job, work)
+                return jc.reports[-1][1]
+            render(1)
+            self.assertEqual(len(burns), 1)
+            self.assertEqual(render(2)["data"]["render"]["rev"], 2)
+            self.assertEqual(len(burns), 1, "went back, changed nothing, sent again: the burn is reused")
+            self.assertTrue((work / "render-r2.mp4").exists() and (work / "render-r2.done").exists())
+            render(3, redo=True)
+            self.assertEqual(len(burns), 2, "burn again bypasses the cache")
+            render(4, style={"a": 2})
+            self.assertEqual(len(burns), 3, "a new look is a new burn")
+
+
+class CacheMenu(unittest.TestCase):
+    def test_cache_size_and_clear_leave_running_jobs_and_other_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d)
+            r = bare_runner(d)
+            idle, busy = "a" * 32, "b" * 32
+            for j in (idle, busy):
+                (p / j).mkdir()
+                (p / j / "source.mp4").write_bytes(b"x" * 1000)
+            (p / "runner.log").write_text("keep")
+            r.active.add(busy)
+            self.assertEqual(r.cache_info(), {"bytes": 2000, "jobs": 2})
+            (p / daemon.CLEAR_REQUEST).write_text("")
+            r.clear_requested()
+            self.assertFalse((p / idle).exists())
+            self.assertTrue((p / busy).exists() and (p / "runner.log").exists())
+            self.assertFalse((p / daemon.CLEAR_REQUEST).exists())
+            self.assertEqual(r.cache_info(), {"bytes": 1000, "jobs": 1})
+
+
 if __name__ == "__main__":
     unittest.main()

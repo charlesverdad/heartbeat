@@ -13,9 +13,11 @@ import { mountEnglish } from './english.js';
 import { mountLook } from './look.js';
 import { mountSend } from './send.js';
 import { currentUpload, onUpload, dismissUpload } from './upload.js';
+import { rewindPanel } from './rewind.js';
 
 const app = document.getElementById('app');
 const stepsEl = document.getElementById('steps');
+const rewind = rewindPanel(document.getElementById('rewind'));
 const STEPS = [
 	['video', '1 Video', 'Video'],
 	['english', '2 Check the English', 'Check the English'],
@@ -105,6 +107,7 @@ function apply(job, online, more) {
 	if (more) (ctx.delivers = more.delivers || []), (ctx.localDir = more.local_dir || null), (ctx.video = more.video || null), (ctx.lowDisk = !!more.runner_low_disk), takeActivity(more);
 	if (prev.state !== job.state || prev.failed_stage !== job.failed_stage || !!prev.purged_at !== !!job.purged_at) handle();
 	else view?.mod?.update?.(ctx);
+	rewind.update(ctx);
 }
 
 let gen = 0; // each route change takes a number; an older one that is still awaiting must give up
@@ -122,6 +125,7 @@ async function handle() {
 		view?.mod?.destroy?.();
 		view = null;
 		ctx.job = null;
+		rewind.update(ctx);
 		stepsEl.replaceChildren(h('span', { 'aria-current': 'page' }, 'Set up the church computer'));
 		const root = h('div');
 		app.replaceChildren(root);
@@ -134,6 +138,7 @@ async function handle() {
 		view?.mod?.destroy?.();
 		view = null;
 		ctx.job = null;
+		rewind.update(ctx);
 		renderSteps('video', null);
 		const root = h('div');
 		app.replaceChildren(root);
@@ -152,6 +157,7 @@ async function handle() {
 			view?.mod?.destroy?.();
 			view = null;
 			ctx.job = null;
+		rewind.update(ctx);
 			renderSteps('video', null);
 			app.replaceChildren(h('div', { class: 'intro' }, h('h1', { text: "Can't open that video" }), h('p', { text: say(e) }), h('a', { href: '#/' }, 'Back to the start')));
 			return;
@@ -181,6 +187,7 @@ async function handle() {
 		if (superseded()) return mod?.destroy?.();
 		view = { key, mod };
 	}
+	rewind.update(ctx);
 	schedulePoll();
 }
 

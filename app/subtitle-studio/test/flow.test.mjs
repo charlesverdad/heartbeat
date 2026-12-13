@@ -726,3 +726,172 @@ test('languages and look can be chosen while the machine stages run, without dis
 	assert.deepEqual(c.body.job.langs, ['zh'], 'translating reads the last choice');
 	assert.equal((await call('PUT', `/api/jobs/${id}/choices`, { style: STYLE })).status, 409, 'fixed once translating starts');
 });
+
+// ---------------------------------------------------------------- 0.5.2: going back, doing a step again
+
+async function toDone(call) {
+	const { id, epoch } = await toRendering(call);
+	await call('POST', `/api/runner/jobs/${id}/report`, { epoch, stage: 'rendering', ok: true }, { runner: 'mini' });
+	const d = await call('POST', '/api/runner/claim', { heavy_ok: false }, { runner: 'mini' });
+	assert.equal(d.body.job.state, 'delivering');
+	await call('POST', `/api/runner/jobs/${id}/report`, { epoch: d.body.epoch, stage: 'delivering', ok: true }, { runner: 'mini' });
+	assert.equal((await call('GET', `/api/jobs/${id}`)).body.job.state, 'done');
+	return id;
+}
+
+test('going back to the English from done keeps every edit and re-translates only the lines whose English changes', async () => {
+	const { env, call } = await setup();
+	const id = await toDone(call);
+	let j = (await call('GET', `/api/jobs/${id}`)).body.job;
+	assert.deepEqual(j.rewind, { back: ['english', 'style', 'check'], redo: ['download', 'english', 'translate', 'burn'] });
+	const rev = j.rev;
+	const back = await call('POST', `/api/jobs/${id}/back`, { to: 'english' });
+	assert.equal(back.status, 200, JSON.stringify(back.body));
+	j = back.body.job;
+	assert.equal(j.state, 'english');
+	assert.equal(j.render_rev, null);
+	assert.equal(j.rev, rev + 1, 'a new revision: a new render is a new delivery');
+	assert.deepEqual(j.langs, ['fa', 'zh'], 'the languages and look are kept');
+	let s = (await call('GET', `/api/jobs/${id}/sentences`)).body.sentences;
+	assert.equal(s[0].tr.fa.text, 'fa:s0001', 'translations are kept');
+	// Change one line, then on through languages & style.
+	const line = s.find((x) => x.sid === 's0003');
+	assert.deepEqual((await call('POST', `/api/jobs/${id}/edits`, { edits: [{ sid: 's0003', field: 'en', text: 'Jesus loved Lazarus.', base_hash: line.hash }] })).body.applied, ['s0003']);
+	assert.equal((await call('POST', `/api/jobs/${id}/advance`, { from: 'english' })).status, 200);
+	assert.equal((await call('POST', `/api/jobs/${id}/advance`, { from: 'style', style: STYLE })).status, 200);
+	const c = await call('POST', '/api/runner/claim', { heavy_ok: false }, { runner: 'mini' });
+	const ex = await call('GET', `/api/runner/jobs/${id}/export`, undefined, { runner: 'mini', headers: { 'x-epoch': String(c.body.epoch) } });
+	assert.deepEqual(ex.body.todo, { fa: ['s0003'], zh: ['s0003'] });
+	const { results } = await env.DB.prepare('SELECT text FROM job_activity WHERE job = ?').bind(id).all();
+	assert.ok(results.some((r) => r.text.startsWith('Went back to the English check (from done)')), JSON.stringify(results));
+});
+
+test('going back stops a running stage: its lease is gone and its writes are refused', async () => {
+	const { call } = await setup();
+	const { id, epoch } = await toRendering(call);
+	const back = await call('POST', `/api/jobs/${id}/back`, { to: 'check' });
+	assert.equal(back.body.job.state, 'check');
+	assert.equal((await call('POST', `/api/runner/jobs/${id}/renew`, { epoch }, { runner: 'mini' })).status, 409);
+	assert.equal((await call('POST', `/api/runner/jobs/${id}/report`, { epoch, stage: 'rendering', ok: true }, { runner: 'mini' })).status, 409);
+	assert.equal((await call('GET', `/api/jobs/${id}`)).body.job.state, 'check');
+	// Back to style, on to translating, and back again mid-translation: the late translations are refused.
+	assert.equal((await call('POST', `/api/jobs/${id}/back`, { to: 'style' })).body.job.state, 'style');
+	assert.equal((await call('POST', `/api/jobs/${id}/advance`, { from: 'style', style: STYLE })).status, 200);
+	const t = await call('POST', '/api/runner/claim', { heavy_ok: false }, { runner: 'mini' });
+	assert.equal(t.body.job.state, 'translating');
+	assert.equal((await call('POST', `/api/jobs/${id}/back`, { to: 'english' })).body.job.state, 'english');
+	const late = await call('PUT', `/api/runner/jobs/${id}/translations`, { epoch: t.body.epoch, lang: 'fa', items: [] }, { runner: 'mini' });
+	assert.equal(late.status, 409);
+});
+
+test('going back is only to an earlier step', async () => {
+	const { call } = await setup();
+	const id = await toEnglish(call);
+	assert.deepEqual((await call('GET', `/api/jobs/${id}`)).body.job.rewind, { back: [], redo: ['download', 'english'] });
+	assert.equal((await call('POST', `/api/jobs/${id}/back`, { to: 'english' })).status, 409);
+	assert.equal((await call('POST', `/api/jobs/${id}/back`, { to: 'nowhere' })).status, 400);
+	await call('POST', `/api/jobs/${id}/advance`, { from: 'english' });
+	assert.equal((await call('POST', `/api/jobs/${id}/back`, { to: 'check' })).status, 409);
+	assert.equal((await call('POST', `/api/jobs/${id}/back`, { to: 'english' })).body.job.state, 'english');
+	assert.equal((await call('POST', `/api/jobs/${id}/redo`, { what: 'burn' })).status, 409);
+});
+
+test('a job made before 0.5.2 that is past the English check can go back', async () => {
+	const { env, call } = await setup();
+	const id = await toCheck(call);
+	// As 0.5.1 left it: no rewind data anywhere, a failed delivery.
+	await env.DB.prepare(`UPDATE jobs SET state = 'failed', failed_stage = 'delivering', data = '{"duration":30}' WHERE id = ?`).bind(id).run();
+	const j = (await call('GET', `/api/jobs/${id}`)).body.job;
+	assert.deepEqual(j.rewind.back, ['english', 'style', 'check']);
+	const b = await call('POST', `/api/jobs/${id}/back`, { to: 'english' });
+	assert.equal(b.status, 200);
+	assert.equal(b.body.job.state, 'english');
+	assert.equal(b.body.job.failed_stage, null);
+});
+
+test('download again: fetching bypasses the cache, then the job comes back to the step it was at', async () => {
+	const { call } = await setup();
+	const id = await toCheck(call);
+	const r = await call('POST', `/api/jobs/${id}/redo`, { what: 'download' });
+	assert.equal(r.body.job.state, 'fetching');
+	assert.equal(r.body.job.data.return_to, 'check');
+	assert.ok(r.body.job.data.redo.fetching);
+	const c = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+	assert.ok(c.body.job.data.redo.fetching, 'the runner sees the bypass');
+	const done = await call('POST', `/api/runner/jobs/${id}/report`, { epoch: c.body.epoch, stage: 'fetching', ok: true }, { runner: 'mini' });
+	assert.equal(done.body.job.state, 'check');
+	assert.equal(done.body.job.data.redo, undefined);
+	assert.equal(done.body.job.data.return_to, undefined);
+	const s = (await call('GET', `/api/jobs/${id}/sentences`)).body.sentences;
+	assert.equal(s[0].tr.fa.text, 'fa:s0001', 'the English and translations are untouched');
+});
+
+test("write the English again: replaces the English; keep-my-edits puts a person's edit back where the line still matches", async () => {
+	const { env, call } = await setup();
+	const id = await toCheck(call);
+	await call('POST', `/api/jobs/${id}/back`, { to: 'english' });
+	let s = (await call('GET', `/api/jobs/${id}/sentences`)).body.sentences;
+	// Two person edits: s0001 will still match, s0004 will be gone from the new pass.
+	for (const [sid, text] of [['s0001', 'Hello, church!'], ['s0004', 'Amen and amen.']]) {
+		const line = s.find((x) => x.sid === sid);
+		assert.deepEqual((await call('POST', `/api/jobs/${id}/edits`, { edits: [{ sid, field: 'en', text, base_hash: line.hash }] })).body.applied, [sid]);
+	}
+	const r = await call('POST', `/api/jobs/${id}/redo`, { what: 'english', keep_edits: true });
+	assert.equal(r.body.job.state, 'transcribing');
+	assert.equal(r.body.job.data.keep_edits, true);
+	const c = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+	assert.equal(c.body.job.state, 'transcribing');
+	const put = await call('PUT', `/api/runner/jobs/${id}/sentences`, { epoch: c.body.epoch, sentences: sentences(['Hello church', 'La la la.', 'Jesus loved Lazarus.']) }, { runner: 'mini' });
+	assert.deepEqual(put.body, { count: 3, kept: 1, lost: 1 });
+	await call('POST', `/api/runner/jobs/${id}/report`, { epoch: c.body.epoch, stage: 'transcribing', ok: true }, { runner: 'mini' });
+	const j = (await call('GET', `/api/jobs/${id}`)).body.job;
+	assert.equal(j.state, 'resolving', 'then the AI check, on the new English');
+	assert.equal(j.data.keep_edits, undefined);
+	s = (await call('GET', `/api/jobs/${id}/sentences`)).body.sentences;
+	assert.equal(s[0].text, 'Hello, church!');
+	assert.equal(s[0].base, 'Hello church');
+	// Without keep_edits the new English replaces everything.
+	await env.DB.prepare(`UPDATE jobs SET state = 'english', runner = NULL WHERE id = ?`).bind(id).run();
+	await call('POST', `/api/jobs/${id}/redo`, { what: 'english' });
+	const c2 = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+	const put2 = await call('PUT', `/api/runner/jobs/${id}/sentences`, { epoch: c2.body.epoch, sentences: sentences(['Hello church', 'La la la.']) }, { runner: 'mini' });
+	assert.deepEqual(put2.body, { count: 2, kept: 0, lost: 0 });
+	assert.equal((await call('GET', `/api/jobs/${id}/sentences`)).body.sentences[0].text, 'Hello church');
+});
+
+test("translate again: only the untouched lines keeps a person's translation; all lines does not", async () => {
+	const { call } = await setup();
+	const id = await toCheck(call);
+	const s = (await call('GET', `/api/jobs/${id}/sentences`)).body.sentences;
+	await call('POST', `/api/jobs/${id}/edits`, { edits: [{ sid: 's0001', field: 'fa', text: 'human fa', base_hash: s[0].tr.fa.hash, en_hash: s[0].hash }] });
+	const todo = async () => {
+		const c = await call('POST', '/api/runner/claim', { heavy_ok: false }, { runner: 'mini' });
+		assert.equal(c.body.job.state, 'translating');
+		const ex = await call('GET', `/api/runner/jobs/${id}/export`, undefined, { runner: 'mini', headers: { 'x-epoch': String(c.body.epoch) } });
+		return { todo: ex.body.todo, epoch: c.body.epoch };
+	};
+	assert.equal((await call('POST', `/api/jobs/${id}/redo`, { what: 'translate', lines: 'untouched' })).body.job.state, 'translating');
+	let t = await todo();
+	assert.deepEqual(t.todo, { fa: ['s0003'], zh: ['s0001', 's0003'] });
+	await call('POST', `/api/runner/jobs/${id}/report`, { epoch: t.epoch, stage: 'translating', ok: true }, { runner: 'mini' });
+	const b = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+	await call('POST', `/api/runner/jobs/${id}/report`, { epoch: b.body.epoch, stage: 'building', ok: true }, { runner: 'mini' });
+	assert.equal((await call('POST', `/api/jobs/${id}/redo`, { what: 'translate', lines: 'all' })).status, 200);
+	t = await todo();
+	assert.deepEqual(t.todo, { fa: ['s0001', 's0003'], zh: ['s0001', 's0003'] });
+});
+
+test('burn again: a new revision for rendering, the render cache bypassed, the same text', async () => {
+	const { call } = await setup();
+	const id = await toDone(call);
+	const before = (await call('GET', `/api/jobs/${id}`)).body.job;
+	const r = await call('POST', `/api/jobs/${id}/redo`, { what: 'burn' });
+	assert.equal(r.body.job.state, 'rendering');
+	assert.equal(r.body.job.render_rev, before.rev + 1);
+	assert.equal(r.body.job.rev, before.rev + 1);
+	assert.ok(r.body.job.data.redo.rendering);
+	const c = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+	const done = await call('POST', `/api/runner/jobs/${id}/report`, { epoch: c.body.epoch, stage: 'rendering', ok: true }, { runner: 'mini' });
+	assert.equal(done.body.job.state, 'delivering');
+	assert.equal(done.body.job.data.redo, undefined);
+});

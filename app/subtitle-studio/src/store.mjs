@@ -9,6 +9,7 @@
 import { HttpError, textHash } from './util.mjs';
 import { refusePurged } from './retention.mjs';
 import { overall, waitingOn, held } from './progress.mjs';
+import { rewindOptions } from './steps.mjs';
 
 export const MACHINE = ['fetching', 'transcribing', 'resolving', 'translating', 'building', 'rendering', 'delivering', 'publishing'];
 /** Stages that load the runner's CPU/GPU; a runner runs one of these at a time. */
@@ -43,7 +44,7 @@ export function publicJob(job, now = Date.now()) {
 	const { epoch, lease_until, home, ...rest } = job;
 	// overall: the whole job's bar, 0..1 (src/progress.mjs); waiting_on: 'person', 'computer' or null.
 	// A runner whose lease ran out no longer holds the job, even though its name is still on it.
-	return { ...rest, runner: held(job, now) ? job.runner : null, waiting_for_runner: MACHINE.includes(job.state) && !held(job, now), overall: overall(job), waiting_on: waitingOn(job, now) };
+	return { ...rest, runner: held(job, now) ? job.runner : null, waiting_for_runner: MACHINE.includes(job.state) && !held(job, now), overall: overall(job), waiting_on: waitingOn(job, now), rewind: rewindOptions(job) };
 }
 
 export async function getJob(db, id) {
@@ -212,6 +213,21 @@ export async function report(db, id, runner, { epoch, stage, ok, progress, error
 	// data.now is the live line under the bar ("Downloading: 45%"); it ends with the stage.
 	if (ok !== undefined) delete merged.now;
 	else if (merged.now !== undefined) merged.now = activityLines(merged.now)[0] ?? null;
+	// A stage asked to run again (src/rewind.mjs) has used up its cache bypass when it finishes. After
+	// getting the video again, the job returns to the person step it came from.
+	let returnTo = null;
+	if (ok === true) {
+		if (merged.redo && typeof merged.redo === 'object') {
+			const { [stage]: _done, ...rest } = merged.redo;
+			if (Object.keys(rest).length) merged.redo = rest;
+			else delete merged.redo;
+		}
+		if (stage === 'transcribing') delete merged.keep_edits;
+		if (stage === 'fetching' && merged.return_to !== undefined) {
+			if (HUMAN.includes(merged.return_to)) returnTo = merged.return_to;
+			delete merged.return_to;
+		}
+	}
 	const mergedText = JSON.stringify(merged);
 	if (mergedText.length > DATA_MAX) throw new HttpError(413, 'data too large');
 
@@ -220,7 +236,7 @@ export async function report(db, id, runner, { epoch, stage, ok, progress, error
 		sql = `UPDATE jobs SET state = 'failed', failed_stage = ?, error = ?, runner = NULL, lease_until = 0, progress = NULL, data = ?, updated_at = ?`;
 		args = [stage, String(error || 'failed').slice(0, 2000), mergedText, now];
 	} else if (ok === true) {
-		const next = goto ?? NEXT[stage];
+		const next = goto ?? returnTo ?? NEXT[stage];
 		const extra = [];
 		const extraArgs = [];
 		// Back to checking: the render no longer stands for any revision. (Back to rendering keeps it.)
@@ -300,6 +316,9 @@ export async function recentActivity(db, id) {
 	return results.reverse();
 }
 
+/** How far (seconds) a line may move and still count as the same line for keeping an edit. */
+export const KEEP_EDIT_SECONDS = 3;
+
 /** Replace the job's sentences (transcribing only). Each needs a stable sid. */
 export async function putSentences(db, job, sentences, now = Date.now()) {
 	if (job.state !== 'transcribing') throw new HttpError(409, 'sentences are set while transcribing');
@@ -312,6 +331,25 @@ export async function putSentences(db, job, sentences, now = Date.now()) {
 		const text = String(s.text ?? '');
 		const kind = ['speech', 'song', 'halluc'].includes(s.kind) ? s.kind : 'song'; // unknown kinds are not translated
 		rows.push([job.id, s.sid, i, Number(s.start), Number(s.end), kind, text, text, await textHash(text), s.suggest ? JSON.stringify(s.suggest) : null]);
+	}
+	// "Write the English again, keeping my edits": a person's edit goes back on the new line with the
+	// same id when that line starts at about the same time; the new Whisper text becomes its base.
+	let kept = 0;
+	let lost = 0;
+	if (job.data?.keep_edits) {
+		const { results: edited } = await db.prepare('SELECT sid, start, text FROM sentences WHERE job = ? AND text != base').bind(job.id).all();
+		const { results: last } = await db.prepare(`SELECT sid, author FROM edits WHERE job = ? AND field = 'en' ORDER BY rev, at, rowid`).bind(job.id).all();
+		const author = new Map(last.map((e) => [e.sid, e.author]));
+		const bySid = new Map(rows.map((r) => [r[1], r]));
+		for (const e of edited) {
+			if (author.get(e.sid) === AI_AUTHOR) continue; // the AI check runs again on the new English
+			const r = bySid.get(e.sid);
+			if (r && Math.abs(r[3] - e.start) <= KEEP_EDIT_SECONDS) {
+				r[7] = e.text;
+				r[8] = await textHash(e.text);
+				kept++;
+			} else lost++;
+		}
 	}
 	// Every statement carries the fence, so a runner that lost its lease mid-way writes nothing more.
 	const chunks = [];
@@ -329,7 +367,7 @@ export async function putSentences(db, job, sentences, now = Date.now()) {
 		]);
 	}
 	await fencedBatches(db, job, ['transcribing'], now, chunks);
-	return sentences.length;
+	return { count: sentences.length, kept, lost };
 }
 
 /** Who the edits audit names for a fix the AI check applied itself (DESIGN.md "The AI check decides"). */

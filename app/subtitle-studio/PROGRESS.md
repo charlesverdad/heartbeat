@@ -220,6 +220,19 @@ Deploy (Charles's OK): `deploy.sh --secret` (sets AZURE_SPEECH_KEY), then `scrip
       one retry, and a failed part is skipped with an activity line; the job goes on. Translation calls 200 -> 80 lines.
 - [x] The .dmg is published to R2 in 200 MB parts and served as one file.
 
+### 0.5.2: go back, do a step again, the stage cache (2026-12-13, Opus-5.5; asked for by Charles)
+
+- [x] Go back to the English check, languages and style, or the translation check from any later state, failed
+      included (`POST /jobs/:id/back`). Edits kept; only lines whose English changes are translated again; the render
+      and delivery are invalidated; a running stage is fenced (epoch) and stopped.
+- [x] Do again: download the video, write the English (keep my edits where the lines match), translate (untouched
+      lines / all lines), burn (`POST /jobs/:id/redo`). The panel "Go back, or do a step again" under every job
+      screen says what each keeps and redoes.
+- [x] Stage cache on the church computer (`runner/stagecache.py`, DESIGN.md "0.5.2"): source, audio, frames, ASR,
+      second listen and renders keyed by their inputs, reused by default, bypassed only by a redo. Jobs from
+      0.5.0/0.5.1 adopt their existing files. Mac menu: "Cached jobs: … — Clear…".
+- [x] Tests: Worker 159, runner 122.
+
 ### 0.5.1: after the first install at church (2026-12-13, Opus-5.5; asked for by Charles)
 
 - [x] A revoked runner holds nothing: revoking frees its leases, and home affinity treats a revoked home as gone at once

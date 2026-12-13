@@ -8,6 +8,7 @@
 import { verifyAccess } from './access.mjs';
 import { HttpError, json, readJson, randomId, sha256hex, safeEqual, validateStyle, checkKey, YOUTUBE_ID, DRIVE_ID, LOCAL_ID } from './util.mjs';
 import * as S from './store.mjs';
+import * as RW from './rewind.mjs';
 import * as D from './delivery.mjs';
 import * as L from './limits.mjs';
 import * as R from './runners.mjs';
@@ -223,6 +224,15 @@ async function pageApi(request, env, path, who, now) {
 		const clean = { publish_tracks: !!body.publish_tracks };
 		if (body.from === 'style') clean.style = validateStyle(body.style);
 		return json({ job: S.publicJob(await S.advance(db, r[1], String(body.from), clean, now)) });
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/back$/)) && method === 'POST') {
+		const body = await readJson(request);
+		return json({ job: S.publicJob(await RW.goBack(db, r[1], String(body.to), now), now) });
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/redo$/)) && method === 'POST') {
+		const body = await readJson(request);
+		const opts = { keep_edits: body.keep_edits === true, lines: body.lines === 'all' ? 'all' : 'untouched' };
+		return json({ job: S.publicJob(await RW.redo(db, r[1], String(body.what), opts, now), now) });
 	}
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/retry$/)) && method === 'POST') {
 		return json({ job: S.publicJob(await S.retry(db, r[1], now)) });
@@ -574,7 +584,7 @@ async function runnerApi(request, env, path, now, ctx) {
 	if (rest === 'sentences' && method === 'PUT') {
 		const b = await readJson(request, 20_000_000);
 		const job = await S.fenced(db, id, runner.name, b.epoch);
-		return json({ count: await S.putSentences(db, job, b.sentences, now) });
+		return json(await S.putSentences(db, job, b.sentences, now));
 	}
 	if (rest === 'suggestions' && method === 'PUT') {
 		const b = await readJson(request, 20_000_000);

@@ -22,6 +22,7 @@ import localfiles  # noqa: E402
 import activity as A  # noqa: E402
 from client import ApiError, Client, StaleEpoch, delivery_targets, keychain_token  # noqa: E402
 from redact import redact, safe_message, safe_traceback  # noqa: E402
+from stagecache import Cache, ckey, file_sha, group_files  # noqa: E402
 
 # What this stage is doing, told to the job page (activity.py). main() swaps in the real one.
 ACT = A.Null()
@@ -379,29 +380,63 @@ def vocab(jc):
 
 # ---------------------------------------------------------------- inputs
 
+def redo_of(job, stage):
+    """A person asked for this stage to be done again (src/rewind.mjs): its cache is bypassed."""
+    return bool(((job.get("data") or {}).get("redo") or {}).get(stage))
+
+
+def source_key(job):
+    return ckey("source", job["source_kind"], job["source_id"])
+
+
+def source_gen(cache):
+    """Which download of the source the outputs came from: 0 for a copy adopted from before 0.5.2."""
+    return (cache.m.get("source") or {}).get("gen", 0)
+
+
 def ensure_source(job, work, jc):
     """The recording, fetched again if this machine no longer has it (another runner
     ran the earlier stages, or the sweep emptied the folder)."""
     return fetch_source(job, work, jc)[0]
 
 
-def ensure_audio(job, work, jc):
-    """sermon16k.wav and meta.json, re-extracted from the source when missing."""
+def make_audio(job, work, src):
+    """sermon16k.wav, audio-32k.m4a and meta.json from this download of the source (cached)."""
     import service
-    if not (work / "sermon16k.wav").exists() or not (work / "meta.json").exists():
-        service.extract_audio(ensure_source(job, work, jc), work)
+    cache = Cache(work)
+    k = ckey("audio", source_key(job), source_gen(cache))
+    files = group_files(work, "audio")
+    if not cache.hit("audio", k, files):
+        cache.drop("audio")
+        service.extract_audio(src, work)
+        cache.put("audio", k, files)
+
+
+def ensure_audio(job, work, jc):
+    """sermon16k.wav and meta.json, re-extracted from the source when missing or made from
+    another download of it."""
+    cache = Cache(work)
+    if not cache.hit("audio", ckey("audio", source_key(job), source_gen(cache)), group_files(work, "audio")):
+        make_audio(job, work, ensure_source(job, work, jc))
     return work / "sermon16k.wav"
 
 
 def ensure_asr(job, work, jc):
-    """asr_en.json, from the artifact the transcribing stage uploaded, else re-run Whisper."""
+    """asr_en.json: this computer's copy when it is the English the website has (data.asr_sha, from
+    the last transcribing), else the artifact the transcribing stage uploaded, else Whisper again."""
     f = work / "asr_en.json"
+    want = (job.get("data") or {}).get("asr_sha")
     if f.exists():
-        return f
+        if not want or file_sha(f) == want:
+            return f
+        # Another computer wrote out the English again since: this copy and what came from it go.
+        ACT.step("The English on this computer is older than the website's: using the website's")
+        Cache(work).drop("asr")
     tmp = work / "tmp-asr_en.json"
     try:
         jc.get_file("asr_en.json", tmp)
         tmp.replace(f)
+        Cache(work).put("asr", ckey("asr", "website", want), [f])
     except Exception as e:   # an older job never uploaded it: transcribe again
         print(f"asr_en.json not downloadable ({e}); transcribing again")
         import service
@@ -412,13 +447,28 @@ def ensure_asr(job, work, jc):
 
 # ---------------------------------------------------------------- fetching
 
-def fetch_source(job, work, jc):
-    """Get the recording into work/source.<ext>. Returns (path, expected_duration or None)."""
+def fetch_source(job, work, jc, redo=False):
+    """Get the recording into work/source.<ext>, reusing this computer's copy of the same source
+    unless a person asked for it again (redo). Returns (path, expected_duration or None)."""
+    cache = Cache(work)
+    k = source_key(job)
+    if redo:
+        ACT.step("Getting the video again, as asked: the copy on this computer and what was made from it are deleted")
+        cache.drop("source")
     have = find_source(work)
-    kind, sid = job["source_kind"], job["source_id"]
     if have:
-        ACT.step(f"The video is already on this computer ({A.fmt_bytes(have.stat().st_size)})")
-        return have, None
+        if cache.hit("source", k, [have]):
+            ACT.step(f"The video is already on this computer ({A.fmt_bytes(have.stat().st_size)})")
+            return have, None
+        ACT.step("The video on this computer came from another source: getting this one")
+        cache.drop("source")
+    dest, expected = download_source(job, work, jc)
+    cache.put("source", k, [dest], gen=time.time_ns())
+    return dest, expected
+
+
+def download_source(job, work, jc):
+    kind, sid = job["source_kind"], job["source_id"]
     if kind == "drive":
         ACT.step("Copying the recording from Google Drive")
         remote = os.environ.get("SUBS_DRIVE_REMOTE", "gdrive:")
@@ -512,7 +562,7 @@ def fetch_source(job, work, jc):
 
 def stage_fetching(jc, job, work):
     import service
-    src, expected = fetch_source(job, work, jc)
+    src, expected = fetch_source(job, work, jc, redo=redo_of(job, "fetching"))
     ACT.step(f"Got the video ({A.fmt_bytes(src.stat().st_size)}). Checking it is complete and has sound")
     ACT.status("Checking the video", 0.86)
     with ticker(lambda s: (f"Checking the sound: {A.fmt_secs(s)} so far", None)):
@@ -521,11 +571,18 @@ def stage_fetching(jc, job, work):
     ACT.step("Taking out the sound")
     ACT.status("Taking out the sound", 0.88)
     with ticker(lambda s: (f"Taking out the sound: {A.fmt_secs(s)} so far", 0.88)):
-        a = service.extract_audio(src, work)
+        make_audio(job, work, src)
+    a = {"m4a": work / "audio-32k.m4a"}
     ACT.status("Sending the sound to the website", 0.9)
     jc.put_file("audio-32k.m4a", a["m4a"], "audio/mp4")
     ACT.step("Taking still pictures for the style preview")
-    for i, f in enumerate(service.frames(src, work)):
+    cache = Cache(work)
+    fk = ckey("frames", source_key(job), source_gen(cache))
+    if not cache.hit("frames", fk, group_files(work, "frames")):
+        cache.drop("frames")
+    shots = service.frames(src, work)
+    cache.put("frames", fk, shots)
+    for i, f in enumerate(shots):
         jc.put_file(f"frames/{i + 1:02d}.jpg", f, "image/jpeg")
         ACT.status(f"Still pictures: {i + 1} of 12 sent", 0.9 + 0.09 * (i + 1) / 12)
     ACT.flush()
@@ -626,11 +683,21 @@ def transcribe_azure(jc, work, audio, vs):
 
 def stage_transcribing(jc, job, work):
     import service
+    cache = Cache(work)
+    if redo_of(job, "transcribing"):
+        ACT.step("Writing out the English again, as asked: the English on this computer is deleted")
+        cache.drop("asr")
     ensure_audio(job, work, jc)
     meta = json.loads((work / "meta.json").read_text())
     audio = meta.get("audio_sec") or 0
     vs = vocab(jc)
     engine = asr_engine()
+    ak = ckey("asr", engine, WHISPER_MODEL if engine != "azure" else "azure", sorted(vs))
+    if (work / "asr_en.json").exists():
+        if cache.hit("asr", ak, [work / "asr_en.json"]):
+            ACT.step("The English was already written out on this computer: using it")
+        else:
+            cache.drop("asr")
     if engine == "azure" and not (work / "asr_en.json").exists():
         try:
             transcribe_azure(jc, work, audio, vs)
@@ -646,17 +713,21 @@ def stage_transcribing(jc, job, work):
         ACT.step(f"Listening to {A.fmt_secs(audio)} of sound and writing out the English (Whisper, on this computer)")
     with whisper_progress(audio), ticker(lambda s: (f"Writing out the English: {A.fmt_secs(s)} so far", None), every=60):
         service.transcribe(work, vs)
+    cache.put("asr", ak, [work / "asr_en.json"])
     ACT.step("Sending the English to the website")
     jc.put_file("asr_en.json", work / "asr_en.json", "application/json")   # so another runner can resolve
     sents = service.make_sentences(work)
     span = service.guess_span(sents)
-    jc.put_sentences([{"sid": s["sid"], "start": s["start"], "end": s["end"], "kind": s["kind"], "text": s["text"]}
-                      for s in sents])
+    got = jc.put_sentences([{"sid": s["sid"], "start": s["start"], "end": s["end"], "kind": s["kind"], "text": s["text"]}
+                            for s in sents])
     ACT.step(f"{len(sents)} sentences. The sermon looks like {A.fmt_secs(span[0])} to {A.fmt_secs(span[1])} (you can change this)")
+    if isinstance(got, dict) and (got.get("kept") or got.get("lost")):
+        ACT.step(f"Kept {got.get('kept', 0)} of your edits"
+                 + (f"; {got['lost']} were on lines that changed too much to keep (they are in the edit history)" if got.get("lost") else ""))
     ACT.flush()
     dur = meta["audio_sec"]
     jc.report("transcribing", ok=True, data={"duration": dur, "span_guess": [round(span[0], 2), round(span[1], 2)],
-                                             "sentences": len(sents)})
+                                             "sentences": len(sents), "asr_sha": file_sha(work / "asr_en.json")})
 
 
 # ---------------------------------------------------------------- resolving
@@ -680,6 +751,14 @@ def stage_resolving(jc, job, work):
     vs = vocab(jc)
     ensure_asr(job, work, jc)
     rehear = have_local_whisper()
+    cache = Cache(work)
+    asr_f = work / "asr_en.json"
+    sk = ckey("suspects", file_sha(asr_f) if asr_f.exists() else None, rehear, REHEAR_MODELS)
+    if (work / "asr_suspects.json").exists():
+        if cache.hit("suspects", sk, [work / "asr_suspects.json"]):
+            ACT.step("The second listen was already done on this computer: using it")
+        else:
+            cache.drop("suspects")
     if rehear and not (work / "asr_suspects.json").exists():
         try:
             for m in REHEAR_MODELS:
@@ -694,6 +773,7 @@ def stage_resolving(jc, job, work):
         ACT.step("Marking the words we were unsure of (no Whisper on this computer to listen again)")
     with ticker(lambda s: (f"Listening again: {A.fmt_secs(s)} so far", None), every=30):
         sus = service.suspects(work, vs, rehear=rehear)
+    cache.put("suspects", sk, [work / "asr_suspects.json"])
     ACT.step(f"{len(sus)} lines may have a misheard word")
     sents = service.make_sentences(work)
     # "Run the AI check again": a line a person already changed (or left out) is theirs: not asked
@@ -947,13 +1027,31 @@ def stage_rendering(jc, job, work):
                   data={"qa": {"issues": issues[:200], "warnings": warnings[:200], "cues": len(cues)}})
         return
     rev = job["render_rev"]
-    src = ensure_source(job, work, jc)
-    ass = work / f"render-r{rev}.ass"
     start, end = job["span_start"], job["span_end"]
-    ass.write_text(bilingual_ass.ass(cues, start, style=job["style"]), encoding="utf-8")
     out = work / f"render-r{rev}.mp4"
     done = work / f"render-r{rev}.done"
-    if not render_is_good(out, done, end - start):
+    cache = Cache(work)
+    rk = ckey("render", cues, job["style"], start, end, source_key(job), source_gen(cache))
+    if redo_of(job, "rendering"):
+        ACT.step("Making the video again, as asked")
+        cache.forget_render(rk)
+        out.unlink(missing_ok=True)
+        done.unlink(missing_ok=True)
+    elif not render_is_good(out, done, end - start):
+        prev = cache.render(rk)
+        if prev and prev != out and render_is_good(prev, prev.with_suffix(".done"), end - start):
+            # The same text, look and video as an earlier burn: use it instead of burning again.
+            out.unlink(missing_ok=True)
+            try:
+                os.link(prev, out)
+            except OSError:
+                shutil.copyfile(prev, out)
+            done.write_text(str(out.stat().st_size), encoding="utf-8")
+            ACT.step(f"This text and look were made into a video earlier ({prev.name}): using it")
+    src = None if render_is_good(out, done, end - start) else ensure_source(job, work, jc)
+    ass = work / f"render-r{rev}.ass"
+    ass.write_text(bilingual_ass.ass(cues, start, style=job["style"]), encoding="utf-8")
+    if src is not None:
         out.unlink(missing_ok=True)
         done.unlink(missing_ok=True)
         # The epoch is in the name so an orphaned stage from an older lease can never
@@ -975,6 +1073,7 @@ def stage_rendering(jc, job, work):
         ACT.step(f"The video is made ({A.fmt_bytes(out.stat().st_size)})")
     else:
         ACT.step("The video was already made earlier: using it")
+    cache.put_render(rk, out)
     (work / f"render-r{rev}.cues.json").write_text(json.dumps(cues, ensure_ascii=False), encoding="utf-8")
     ACT.flush()
     jc.report("rendering", ok=True, data={"render": {"rev": rev, "name": out_name(job), "bytes": out.stat().st_size}})

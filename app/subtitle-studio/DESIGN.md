@@ -733,3 +733,38 @@ now 12 min, longer than any call). A runner that asks for `application/x-ndjson`
 lines (at least every 10 s) and then `{"done":…}` or `{"error":…}`; an older runner gets one JSON reply. The runner
 names a call kind (`resolve` | `translate`); the Worker maps it to fixed upstream values (`resolve` →
 `reasoning_effort: low`), never a value from the runner.
+
+## 0.5.2: going back, doing a step again, the stage cache (2026-12-13; asked for by Charles, decided by Opus-5.5)
+
+**Going back** (`POST /jobs/:id/back {to: english|style|check}`, `src/rewind.mjs`). From any later state (style,
+translating, building, check, rendering, delivering, publishing, done, or failed after one of them) a person can go
+back to the English check, languages and style, or the translation check. One UPDATE, guarded by the state and
+epoch the page saw, clears the runner, ends the lease and bumps the epoch: a running stage's next renew or write is
+refused and the runner stops it. Nothing a person made is deleted. What depends on the step is invalidated:
+`render_rev` is cleared and `rev` goes up (so the next render is a new delivery; the old video stays where it was
+sent). Translations are keyed by `en_hash`, so going back to the English re-translates only the lines whose English
+then changes. The page gets `job.rewind = {back, redo}` (`src/steps.mjs`) and offers only those.
+
+**Doing a step again** (`POST /jobs/:id/redo {what, keep_edits?, lines?}`). Same move, plus `data.redo[stage]`, which
+tells the runner to bypass that stage's cache; the Worker clears it when the stage finishes.
+- `download`: fetching again (video, sound, stills). English, translations and edits stay; `data.return_to` brings
+  the job back to the person step it was at when fetching finishes.
+- `english`: a new Whisper pass, then the AI check. It replaces the English. With `keep_edits` a person's edit goes
+  back on the new line with the same sid when that line starts within 3 s (`KEEP_EDIT_SECONDS`); the AI's own fixes
+  are not kept (it runs again). `PUT sentences` answers `{count, kept, lost}` and the activity log says it.
+- `translate`: `lines: untouched` deletes the machine translations only; `all` deletes a person's too (their wording
+  stays in the edits audit).
+- `burn`: rendering at a new revision with the same text and look; the render cache is bypassed.
+
+**The stage cache** (`runner/stagecache.py`). Each job folder keeps its stage outputs with `cache.json`:
+`{group: {key, files, at}}`, the key a hash of the inputs. Groups and keys: source (kind, id; `gen` = which
+download), audio and frames (source key, gen), asr (engine, model, word list), suspects (the English file's sha,
+models), renders (`{key: file}`, key = cues, style, span, source gen). A key that no longer matches drops that group
+and every group made from it (source -> audio, frames -> asr -> suspects). The English the website holds is
+`data.asr_sha`: a copy here that differs (another computer wrote the English again) is replaced from the Worker
+artifact. A folder from before 0.5.2 has no `cache.json`; its files are adopted, so an older job going back never
+downloads or transcribes again. Another computer has no cache and falls back to the Worker artifacts and the source,
+as before. The folders go with the 30-day purge / expired list (as before), under disk pressure (the sweep, finished
+jobs only), or from the Mac app's menu "Cached jobs: 3.2 GB — Clear…" (the runner clears every job folder no stage
+is running in; its status file carries `cache: {bytes, jobs}`, measured once a minute).
+
