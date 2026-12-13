@@ -26,4 +26,10 @@ done
 for i in $(seq "$n" 9); do
 	$W r2 object delete "hb-subtitle-studio/app/SubtitleStudio.dmg.part$(printf '%03d' "$i")" --remote >/dev/null 2>&1 || true
 done
-echo "published $n parts, $(shasum -a 256 "$DMG" | cut -d' ' -f1)"
+# The version goes into the download's filename ("Subtitle Studio 0.5.1.dmg") and the setup page's button.
+# Read from the runner, the same place build-mac-app.sh takes it from.
+VERSION="$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' runner/daemon.py)"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "cannot read VERSION from runner/daemon.py" >&2; exit 1; }
+printf '%s\n' "$VERSION" > "$PARTS/version"
+$W r2 object put "hb-subtitle-studio/app/SubtitleStudio.version" --remote --file "$PARTS/version" --content-type text/plain
+echo "published $VERSION in $n parts, $(shasum -a 256 "$DMG" | cut -d' ' -f1)"

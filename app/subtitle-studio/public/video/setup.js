@@ -23,6 +23,18 @@ export async function mountSetup(root) {
 	const keyBox = h('div', { class: 'view', style: { gap: '12px' } });
 	const nameInput = h('input', { type: 'text', id: 'rname', value: 'church-mini', maxlength: 40, autocomplete: 'off', spellcheck: 'false' });
 	const make = h('button', { type: 'button', class: 'btn primary' }, 'Create a runner key');
+	// The file is named with its version by the Worker ("Subtitle Studio 0.5.1.dmg"); the page asks for it with a HEAD.
+	const dmgLink = h('a', { class: 'btn primary', href: '/video/runner/SubtitleStudio.dmg' }, 'Download Subtitle Studio');
+	const dmgName = h('b', { text: 'Subtitle Studio.dmg' });
+	fetch('/video/runner/SubtitleStudio.dmg', { method: 'HEAD', credentials: 'same-origin' })
+		.then((r) => {
+			const v = r.ok && r.headers.get('x-app-version');
+			if (v && /^\d+\.\d+\.\d+$/.test(v)) {
+				dmgLink.textContent = `Download Subtitle Studio ${v}`;
+				dmgName.textContent = `Subtitle Studio ${v}.dmg`;
+			}
+		})
+		.catch(() => {});
 
 	async function load() {
 		try {
@@ -148,9 +160,9 @@ export async function mountSetup(root) {
 						{ class: 'panel', 'aria-labelledby': 's2' },
 						h('h2', { id: 's2', text: '2. Install the Subtitle Studio app' }),
 						h('p', { class: 'sub', text: 'Do this on the church computer. Everything it needs is inside the app: nothing else is installed.' }),
-						h('div', { class: 'row' }, h('a', { class: 'btn primary', href: '/video/runner/SubtitleStudio.dmg', download: 'Subtitle Studio.dmg' }, 'Download Subtitle Studio')),
+						h('div', { class: 'row' }, dmgLink),
 						h('ol', { class: 'steps-list' },
-							h('li', {}, 'Open ', h('b', { text: 'Subtitle Studio.dmg' }), ' from the Downloads folder, and drag ', h('b', { text: 'Subtitle Studio' }), ' onto ', h('b', { text: 'Applications' }), '.'),
+							h('li', {}, 'Open ', dmgName, ' from the Downloads folder, and drag ', h('b', { text: 'Subtitle Studio' }), ' onto ', h('b', { text: 'Applications' }), '.'),
 							h('li', {}, 'Open it from Applications. The first time, macOS says it can’t check the app: click ', h('b', { text: 'Done' }), ', then open ', h('b', { text: 'System Settings › Privacy & Security' }), ', scroll down and click ', h('b', { text: 'Open Anyway' }), ' next to Subtitle Studio. You only do this once.'),
 							h('li', {}, 'A captions icon appears in the menu bar at the top of the screen, and it asks for the key: paste the key from step 1 and click Save. (Later: menu › Set runner key….)'),
 							h('li', {}, 'From the same menu, choose the ', h('b', { text: 'Recordings folder' }), ' and the ', h('b', { text: 'Finished videos folder' }), ', and tick ', h('b', { text: 'Start at login' }), '.'),

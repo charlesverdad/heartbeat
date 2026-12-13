@@ -15,7 +15,7 @@ import * as LLM from './llm.mjs';
 import * as RET from './retention.mjs';
 import * as PG from './progress.mjs';
 import * as ASR from './asr.mjs';
-import { MAC_APP_PREFIX } from './macapp.mjs';
+import { MAC_APP_PREFIX, macAppVersion, macAppFilename } from './macapp.mjs';
 
 const BASE = '/video';
 const MAX_UPLOAD = 8 * 1024 ** 3;
@@ -92,9 +92,11 @@ async function serveMacApp(env, request) {
 	if (!parts.length) throw new HttpError(404, 'the Mac app has not been published yet');
 	parts.sort((a, b) => (a.key < b.key ? -1 : 1));
 	const length = parts.reduce((n, o) => n + o.size, 0);
+	const version = await macAppVersion(env);
 	const headers = {
 		'content-type': 'application/x-apple-diskimage',
-		'content-disposition': 'attachment; filename="Subtitle Studio.dmg"',
+		'content-disposition': `attachment; filename="${macAppFilename(version)}"`,
+		...(version ? { 'x-app-version': version } : {}),
 		'content-length': String(length),
 		'cache-control': 'no-store',
 		'x-content-type-options': 'nosniff',

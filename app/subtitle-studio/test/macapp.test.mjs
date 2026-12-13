@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { route } from '../src/worker.mjs';
-import { MAC_APP_PREFIX } from '../src/macapp.mjs';
+import { MAC_APP_PREFIX, MAC_APP_VERSION_KEY } from '../src/macapp.mjs';
 import { HttpError } from '../src/util.mjs';
 import { env as makeEnv, ORIGIN } from './fakes.mjs';
 
@@ -33,6 +33,19 @@ test('the .dmg is served from R2 as a download, not cached, and 404s until it is
 	assert.match(r.headers.get('content-disposition'), /attachment; filename="Subtitle Studio.dmg"/);
 	assert.equal(r.headers.get('cache-control'), 'no-store');
 	assert.equal((await get(env, '/runner/SubtitleStudio.dmg', 'HEAD')).bytes.length, 0);
+});
+
+test('the download is named with the published version, and a bad version is ignored', async () => {
+	const env = makeEnv();
+	await env.MEDIA.put(MAC_APP_PREFIX + '000', new Uint8Array([1]));
+	await env.MEDIA.put(MAC_APP_VERSION_KEY, '0.5.1\n');
+	const r = await get(env, '/runner/SubtitleStudio.dmg', 'HEAD');
+	assert.match(r.headers.get('content-disposition'), /filename="Subtitle Studio 0\.5\.1\.dmg"/);
+	assert.equal(r.headers.get('x-app-version'), '0.5.1');
+	await env.MEDIA.put(MAC_APP_VERSION_KEY, '1"; x=y');
+	const bad = await get(env, '/runner/SubtitleStudio.dmg', 'HEAD');
+	assert.match(bad.headers.get('content-disposition'), /filename="Subtitle Studio\.dmg"/);
+	assert.equal(bad.headers.get('x-app-version'), null);
 });
 
 test('the build pins every download by SHA-256 and never trusts the shell toolchain', () => {
