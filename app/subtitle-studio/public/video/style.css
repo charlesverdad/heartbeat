@@ -129,6 +129,16 @@ textarea { resize: vertical; line-height: 1.4; }
 .bar.busy > span { width: 35%; animation: slide 1.6s ease-in-out infinite alternate; }
 @keyframes slide { from { margin-left: 0; } to { margin-left: 65%; } }
 @media (prefers-reduced-motion: reduce) { .bar.busy > span { animation: none; margin-left: 30%; } .bar > span { transition: none; } }
+.live { font-size: 14px; line-height: 1.5; color: var(--text-2); margin-top: -8px; font-variant-numeric: tabular-nums; }
+.live b { color: var(--ink); font-weight: 600; }
+.heard.quiet { color: oklch(0.38 0.15 27); font-weight: 500; }
+.worklogbox { border: 1px solid var(--line); border-radius: 20px; padding: 16px 20px; margin-top: 16px; }
+.worklogbox summary { cursor: pointer; font-size: 15px; font-weight: 600; }
+.worklogbox[open] summary { margin-bottom: 12px; }
+.worklog { display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow-y: auto; list-style: none; margin: 0; padding: 0; }
+.worklog li { display: flex; gap: 12px; font-size: 13px; line-height: 1.5; color: var(--text-2); }
+.worklog li:first-child { color: var(--ink); }
+.worklog time { flex: none; width: 84px; color: var(--text-3); font-variant-numeric: tabular-nums; }
 .stages { display: flex; flex-direction: column; gap: 10px; }
 .stages li { display: flex; gap: 12px; align-items: center; font-size: 15px; color: var(--text-3); }
 .stages li.done { color: var(--ink); }

@@ -35,7 +35,7 @@ import localfiles  # noqa: E402
 from client import Client, StaleEpoch, ApiError, delivery_targets, keychain_token  # noqa: E402
 from redact import redact, safe_traceback  # noqa: E402
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 POLL_S = 15
 RENEW_S = 30
 HEARTBEAT_S = 30

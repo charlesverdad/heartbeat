@@ -124,6 +124,58 @@ export function setProgress(bar, p) {
 	}
 }
 
+const timeOf = (ms) => new Date(ms).toLocaleTimeString('en-AU', { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+
+function ago(s) {
+	s = Math.max(0, Math.round(s));
+	if (s < 60) return `${s} s`;
+	if (s < 3600) return `${Math.floor(s / 60)} min`;
+	return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
+}
+
+const QUIET_S = 120; // a computer not heard from for this long may be asleep
+
+/**
+ * What the church computer is doing: the live line and percentage under the bar, when the computer
+ * was last heard from, and an expandable list of its recent steps (newest first). The list sits
+ * outside the panel's aria-live region so a screen reader isn't read every line.
+ * ctx carries activity, seenAt (ms, server clock) and skew (server now minus this browser's now).
+ */
+export function workLog(ctx) {
+	const live = h('p', { class: 'live' });
+	const heard = h('p', { class: 'hint heard' });
+	const list = h('ol', { class: 'worklog' });
+	const empty = h('p', { class: 'hint', text: 'Nothing yet. Steps appear here as the church computer works.' });
+	const key = 'hb-worklog-open';
+	const det = h('details', { class: 'worklogbox' }, h('summary', {}, 'What the church computer is doing'), empty, list);
+	det.open = localStorage.getItem(key) !== '0';
+	det.addEventListener('toggle', () => localStorage.setItem(key, det.open ? '1' : '0'));
+	let drawn = '';
+
+	function update() {
+		const job = ctx.job;
+		const working = !!job.runner && job.state !== 'failed';
+		const pct = working && typeof job.progress === 'number' ? `${Math.round(job.progress * 100)}%` : '';
+		const now = working ? job.data?.now || '' : '';
+		live.replaceChildren(...(pct ? [h('b', { text: pct })] : []), ...(pct && now ? [' · '] : []), now);
+		live.hidden = !pct && !now;
+		if (ctx.seenAt && (working || job.waiting_for_runner)) {
+			const s = (Date.now() + (ctx.skew || 0) - ctx.seenAt) / 1000;
+			heard.textContent = s > QUIET_S ? `Not heard from the church computer for ${ago(s)}. It may be asleep, switched off or offline.` : `Last heard from the church computer ${ago(s)} ago.`;
+			heard.classList.toggle('quiet', s > QUIET_S);
+			heard.hidden = false;
+		} else heard.hidden = true;
+		const items = ctx.activity || [];
+		const sig = items.length ? `${items.length}:${items.at(-1).at}:${items.at(-1).text}` : '';
+		if (sig !== drawn) {
+			drawn = sig;
+			empty.hidden = items.length > 0;
+			list.replaceChildren(...items.slice().reverse().map((a) => h('li', {}, h('time', { datetime: new Date(a.at).toISOString(), text: timeOf(a.at) }), h('span', { text: a.text }))));
+		}
+	}
+	return { live, heard, box: det, update };
+}
+
 /** Stages that need the church computer's disk (it takes none of them while it is nearly full). */
 const HEAVY_STATES = ['fetching', 'transcribing', 'resolving', 'building', 'rendering'];
 

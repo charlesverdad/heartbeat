@@ -1,7 +1,7 @@
 // Step 1 for a job that exists: progress while the church computer fetches and transcribes,
 // then the sermon span picker (start and end, with Play at each end).
 import { api, say, artifact } from './api.js';
-import { h, icon, fmt, fmtLong, parseTime, progressBar, setProgress, runnerNote, failedCard, STATE_WORDS } from './ui.js';
+import { h, icon, fmt, fmtLong, parseTime, progressBar, setProgress, runnerNote, failedCard, STATE_WORDS, workLog } from './ui.js';
 import { createPlayer } from './player.js';
 
 const PRE = [
@@ -19,6 +19,7 @@ export async function mountVideo(root, ctx) {
 
 function progress(root, ctx) {
 	const bar = progressBar(null);
+	const log = workLog(ctx);
 	const stages = h('ol', { class: 'stages', 'aria-label': 'Progress' });
 	const note = h('div');
 	const head = h('h2');
@@ -45,6 +46,7 @@ function progress(root, ctx) {
 		setProgress(bar, failed ? 0 : typeof job.progress === 'number' ? job.progress : null);
 		bar.hidden = failed;
 		note.replaceChildren(runnerNote(job, ctx.online, ctx.lowDisk) || '');
+		log.update();
 		fail.replaceChildren(
 			failed
 				? failedCard(job, async (btn) => {
@@ -66,7 +68,7 @@ function progress(root, ctx) {
 			h('h1', { text: ctx.job.title }),
 			h('p', { text: "We're getting the video ready. You can leave this page: it keeps going, and you'll find it under “Your recent videos” on the first page." }),
 		),
-		h('div', { class: 'cols' }, h('div', { class: 'main' }, h('section', { class: 'panel', 'aria-live': 'polite' }, head, sub, bar, stages, note, fail))),
+		h('div', { class: 'cols' }, h('div', { class: 'main' }, h('section', { class: 'panel', 'aria-live': 'polite' }, head, sub, bar, log.live, stages, log.heard, note, fail), log.box)),
 	);
 	draw();
 	return { update: draw };

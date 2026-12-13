@@ -10,7 +10,7 @@ already exist, and deliveries check their receipts before sending anything.
 
 Exit codes: 0 reported (done or failed), 3 lease lost (the daemon has gone or will go).
 """
-import argparse, concurrent.futures, hashlib, json, os, pathlib, re, shutil, signal, subprocess, sys, threading, time
+import argparse, collections, concurrent.futures, contextlib, hashlib, json, os, pathlib, re, shutil, signal, subprocess, sys, threading, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent.parent.parent
@@ -19,8 +19,12 @@ sys.path.insert(0, str(REPO / "youtube" / "zh_subs"))
 sys.path.insert(0, str(REPO / "youtube" / "captions"))
 
 import localfiles  # noqa: E402
+import activity as A  # noqa: E402
 from client import ApiError, Client, StaleEpoch, delivery_targets, keychain_token  # noqa: E402
 from redact import redact, safe_message, safe_traceback  # noqa: E402
+
+# What this stage is doing, told to the job page (activity.py). main() swaps in the real one.
+ACT = A.Null()
 
 BATCH = 200          # sentences per translation batch, as make_batches.py
 CONTEXT = 3          # untranslated neighbours carried across each seam
@@ -62,11 +66,14 @@ def _tree_bytes(paths):
     return n
 
 
-def run_bounded(cmd, timeout, capture=True, watch=None, max_bytes=None, poll=2.0):
+def run_bounded(cmd, timeout, capture=True, watch=None, max_bytes=None, poll=2.0, on_line=None):
     """subprocess.run with a wall-clock limit, in its own process group so a timeout takes the
     children (yt-dlp's ffmpeg) with it. `watch` is a callable listing files the command writes;
     if they grow past `max_bytes` the command is killed (a backstop for downloads whose size
-    yt-dlp cannot know up front)."""
+    yt-dlp cannot know up front). `on_line(text)` gets each line of output (stdout and stderr
+    together) as it comes, for progress; an exception it raises (a lost lease) stops the command."""
+    if on_line:
+        return _run_lines(cmd, timeout, watch, max_bytes, poll, on_line)
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE if capture else None, stderr=subprocess.PIPE if capture else None,
                          text=True, start_new_session=True)
     start = time.monotonic()
@@ -75,21 +82,213 @@ def run_bounded(cmd, timeout, capture=True, watch=None, max_bytes=None, poll=2.0
             out, err = p.communicate(timeout=poll)
             break
         except subprocess.TimeoutExpired:
-            over = None
-            if time.monotonic() - start > timeout:
-                over = subprocess.TimeoutExpired(cmd, timeout)
-            elif watch and max_bytes and _tree_bytes(watch()) > max_bytes:
-                over = RuntimeError(f"the download grew past {max_bytes / 1024 ** 3:.0f} GB and was stopped")
+            over = _over(cmd, start, timeout, watch, max_bytes)
             if over:
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
+                _kill(p)
                 p.communicate()
                 raise over
     if p.returncode:
         raise subprocess.CalledProcessError(p.returncode, cmd, out, err)
     return subprocess.CompletedProcess(cmd, 0, out, err)
+
+
+def _over(cmd, start, timeout, watch, max_bytes):
+    if time.monotonic() - start > timeout:
+        return subprocess.TimeoutExpired(cmd, timeout)
+    if watch and max_bytes and _tree_bytes(watch()) > max_bytes:
+        return RuntimeError(f"the download grew past {max_bytes / 1024 ** 3:.0f} GB and was stopped")
+    return None
+
+
+def _kill(p):
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _run_lines(cmd, timeout, watch, max_bytes, poll, on_line):
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+                         errors="replace", start_new_session=True)
+    tail = collections.deque(maxlen=60)
+    failed = []
+
+    def pump():
+        for line in p.stdout:
+            line = line.rstrip("\r\n")
+            tail.append(line)
+            if failed:
+                continue
+            try:
+                on_line(line)
+            except BaseException as e:   # a lost lease: the main loop stops the command
+                failed.append(e)
+
+    t = threading.Thread(target=pump, daemon=True)
+    t.start()
+    start = time.monotonic()
+    while True:
+        try:
+            p.wait(timeout=poll)
+            break
+        except subprocess.TimeoutExpired:
+            over = failed[0] if failed else _over(cmd, start, timeout, watch, max_bytes)
+            if over:
+                _kill(p)
+                p.wait()
+                t.join(5)
+                p.stdout.close()
+                raise over
+    t.join(5)
+    p.stdout.close()
+    if failed:
+        raise failed[0]
+    out = "\n".join(tail)
+    if p.returncode:
+        raise subprocess.CalledProcessError(p.returncode, cmd, out, None)
+    return subprocess.CompletedProcess(cmd, 0, out, None)
+
+
+# yt-dlp prints this line for every progress tick (--newline --progress-template), numbers or NA.
+YT_TEMPLATE = "download:YTPROG %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s"
+
+
+_YT_REASONS = [
+    ("not a bot", "YouTube asked this computer to prove it is not a robot (it does this to some internet addresses, such as VPNs)"),
+    ("Private video", "the video is private"),
+    ("members-only", "the video is for channel members only"),
+    ("Video unavailable", "YouTube says the video is unavailable"),
+    ("HTTP Error 403", "YouTube refused the download (403); the YouTube downloader on this computer may need updating"),
+    ("HTTP Error 429", "YouTube says this computer asked too often; try again in an hour"),
+    ("Requested format is not available", "YouTube did not offer a version of the video this computer can use"),
+    ("Unable to download", "the download broke off; try again"),
+]
+
+
+def yt_reason(output):
+    """A short, plain reason from yt-dlp's output (its last ERROR line), safe for the job page."""
+    text = output or ""
+    for needle, words in _YT_REASONS:
+        if needle in text:
+            return words
+    errs = [l for l in text.splitlines() if l.startswith("ERROR:")]
+    return redact(errs[-1][6:].strip())[:200] if errs else "no reason given (see the log on the church computer)"
+
+
+def _num(x):
+    try:
+        v = float(x)
+        return v if v == v else None   # NaN
+    except (TypeError, ValueError):
+        return None
+
+
+class YtProgress:
+    """Turns yt-dlp's output into what the job page shows. The picture comes first (most of the
+    bytes), then the sound; the bar runs 0-45% for the picture and 45-50% for the sound, then the
+    checks take it on from there."""
+
+    def __init__(self, act):
+        self.act, self.files = act, 0
+
+    def __call__(self, line):
+        if line.startswith("[download] Destination:"):
+            self.files += 1
+            self.act.step("Downloading the picture from YouTube" if self.files == 1 else "Downloading the sound from YouTube")
+            return
+        if line.startswith("[Merger]"):
+            self.act.step("Putting the picture and the sound together")
+            return
+        if line.startswith("[download]") and "has already been downloaded" in line:
+            self.act.step("Already downloaded earlier: using that copy")
+            return
+        if not line.startswith("YTPROG "):
+            print(line, flush=True)
+            return
+        parts = line.split()[1:]
+        got, total, est, speed, eta = (_num(x) for x in (parts + ["NA"] * 5)[:5])
+        size = total or est
+        frac = min(got / size, 1.0) if got is not None and size else None
+        part = "picture" if self.files <= 1 else "sound"
+        bits = []
+        if frac is not None:
+            bits.append(f"{frac:.0%} of {A.fmt_bytes(size)}")
+        elif got is not None:
+            bits.append(f"{A.fmt_bytes(got)} so far")
+        if speed:
+            bits.append(f"at {A.fmt_bytes(speed)}/s")
+        if eta is not None and frac is not None and frac < 1:
+            bits.append(f"about {A.fmt_secs(eta)} left")
+        p = None
+        if frac is not None:
+            p = 0.45 * frac if self.files <= 1 else 0.45 + 0.05 * frac
+        self.act.status(f"Downloading the {part}" + (": " + ", ".join(bits) if bits else ""), p)
+
+
+@contextlib.contextmanager
+def ticker(text_fn, every=20.0):
+    """A status line every `every` seconds while a long step with no progress of its own runs,
+    so the page shows the computer is still at it. text_fn(seconds_so_far) -> (text, progress)."""
+    stop = threading.Event()
+    t0 = time.monotonic()
+    errors = []
+
+    def run():
+        while not stop.wait(every):
+            if ACT.quiet_for() < every:   # the step is telling its own progress
+                continue
+            try:
+                ACT.status(*text_fn(time.monotonic() - t0))
+            except StaleEpoch as e:
+                errors.append(e)
+                return
+            except Exception:
+                pass
+
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        th.join(2)
+    if errors:
+        raise errors[0]
+
+
+@contextlib.contextmanager
+def whisper_progress(audio_sec):
+    """mlx-whisper's own progress bar (tqdm over audio frames) fed to the job page. If its insides
+    change, this quietly does nothing and the ticker still shows the step is running."""
+    try:
+        import tqdm as _tq
+    except Exception:
+        yield
+        return
+    real = _tq.tqdm
+    last = [0.0]
+
+    class Hook(real):
+        def update(self, n=1):
+            r = super().update(n)
+            try:
+                if self.total and time.monotonic() - last[0] > 3:
+                    last[0] = time.monotonic()
+                    frac = min(self.n / self.total, 1.0)
+                    done = frac * audio_sec if audio_sec else None
+                    text = f"Writing out the English: {frac:.0%}" + (f" ({A.fmt_secs(done)} of {A.fmt_secs(audio_sec)} listened to)" if done else "")
+                    ACT.status(text, 0.02 + 0.97 * frac)
+            except StaleEpoch:
+                raise
+            except Exception:
+                pass
+            return r
+
+    _tq.tqdm = Hook
+    try:
+        yield
+    finally:
+        _tq.tqdm = real
 
 
 class BudgetExceeded(RuntimeError):
@@ -211,12 +410,15 @@ def fetch_source(job, work, jc):
     have = find_source(work)
     kind, sid = job["source_kind"], job["source_id"]
     if have:
+        ACT.step(f"The video is already on this computer ({A.fmt_bytes(have.stat().st_size)})")
         return have, None
     if kind == "drive":
+        ACT.step("Copying the recording from Google Drive")
         remote = os.environ.get("SUBS_DRIVE_REMOTE", "gdrive:")
         tmp = work / "tmp-drive"
         tmp.mkdir(exist_ok=True)
-        subprocess.run(["rclone", "backend", "copyid", remote, sid, str(tmp) + "/"], check=True)
+        with ticker(lambda s: (f"Copying from Google Drive: {A.fmt_bytes(_tree_bytes(tmp.rglob('*')))} so far", None)):
+            subprocess.run(["rclone", "backend", "copyid", remote, sid, str(tmp) + "/"], check=True)
         got = [f for f in tmp.iterdir() if f.suffix.lower() in VIDEO_EXT]
         if not got:
             raise RuntimeError("the Drive file is not a video")
@@ -231,14 +433,26 @@ def fetch_source(job, work, jc):
         real = localfiles.find_recording(folder, sid)
         dest = work / ("source" + real.suffix.lower())
         tmp = work / ("tmp-local" + real.suffix.lower())
-        localfiles.import_recording(folder, sid, tmp)
+        try:
+            size = real.stat().st_size
+        except OSError:
+            size = 0
+        ACT.step(f"Copying {real.name} ({A.fmt_bytes(size)}) from the recordings folder")
+        with ticker(lambda s: (f"Copying the recording: {A.fmt_bytes(_tree_bytes([tmp]))} of {A.fmt_bytes(size)}",
+                               0.45 * min(_tree_bytes([tmp]) / size, 1.0) if size else None), every=5):
+            localfiles.import_recording(folder, sid, tmp)
         tmp.replace(dest)
         return dest, None
     if kind == "upload":
         if not re.fullmatch(r"source\.(mp4|mov|m4v|mkv)", sid):
             raise RuntimeError("bad upload key")
         tmp = work / ("tmp-" + sid)
-        jc.get_file(sid, tmp)
+        ACT.step("Downloading the uploaded video from the website")
+
+        def on_bytes(done, total):
+            ACT.status(f"Downloading the uploaded video: {A.fmt_bytes(done)}" + (f" of {A.fmt_bytes(total)}" if total else ""),
+                       0.45 * done / total if total else None)
+        jc.get_file(sid, tmp, on_bytes=on_bytes)
         dest = work / sid
         tmp.replace(dest)
         return dest, None
@@ -252,12 +466,16 @@ def fetch_source(job, work, jc):
         cap = service.max_source_seconds()
         # Probe first: a video that is too long (or whose length YouTube won't say, like a live
         # stream still running) is never downloaded.
+        ACT.step("Asking YouTube about the video")
         dur = subprocess.run(base + ["--print", "duration", "--skip-download", url], capture_output=True, text=True, timeout=180)
         try:
             expected = float(dur.stdout.strip()) if dur.returncode == 0 and dur.stdout.strip() else None
         except ValueError:
             expected = None
         if expected is None:
+            if dur.returncode:
+                print(redact((dur.stderr or "").strip()[-600:]), flush=True)
+                raise RuntimeError("YouTube would not give this computer the video's details: " + yt_reason(dur.stderr))
             raise RuntimeError("YouTube did not say how long this video is, so it was not downloaded (a live stream still running?)")
         if expected > cap:
             raise RuntimeError(f"the video is {expected / 3600:.1f} hours long; the most allowed is {cap / 3600:g} hours")
@@ -265,11 +483,17 @@ def fetch_source(job, work, jc):
         # Bounds: size (yt-dlp skips what it knows is bigger; the watcher stops what it could not know),
         # length again as a filter, and a wall-clock timeout.
         limit = yt_max_filesize()
-        run_bounded(base + ["--max-filesize", limit, "--match-filter", f"duration<={int(cap)}",
-                            "-f", "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080]+ba",
-                            "--merge-output-format", "mp4", "-o", str(work / "tmp-yt.%(ext)s"), url],
-                    timeout=yt_timeout_s(), capture=False,
-                    watch=lambda: list(work.glob("tmp-yt*")), max_bytes=int(size_bytes(limit) * 1.1))
+        ACT.step(f"The video is {A.fmt_secs(expected)} long: downloading it")
+        try:
+            run_bounded(base + ["--max-filesize", limit, "--match-filter", f"duration<={int(cap)}",
+                                "-f", "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080]+ba",
+                                "--merge-output-format", "mp4", "-o", str(work / "tmp-yt.%(ext)s"),
+                                "--newline", "--progress-template", YT_TEMPLATE, url],
+                        timeout=yt_timeout_s(), capture=False,
+                        watch=lambda: list(work.glob("tmp-yt*")), max_bytes=int(size_bytes(limit) * 1.1),
+                        on_line=YtProgress(ACT))
+        except subprocess.CalledProcessError as e:
+            raise RuntimeError("YouTube stopped the download: " + yt_reason(e.output)) from e
         got = next((f for f in work.glob("tmp-yt.*") if f.suffix.lower() in VIDEO_EXT), None)
         if not got:
             raise RuntimeError(f"yt-dlp did not download a video (it skips videos over {limit} or {cap / 3600:g} hours)")
@@ -282,12 +506,21 @@ def fetch_source(job, work, jc):
 def stage_fetching(jc, job, work):
     import service
     src, expected = fetch_source(job, work, jc)
-    p = service.verify_source(src, expected)
-    a = service.extract_audio(src, work)
-    jc.report("fetching", progress=0.6)
+    ACT.step(f"Got the video ({A.fmt_bytes(src.stat().st_size)}). Checking it is complete and has sound")
+    ACT.status("Checking the video", 0.5)
+    with ticker(lambda s: (f"Checking the sound: {A.fmt_secs(s)} so far", None)):
+        p = service.verify_source(src, expected)
+    ACT.step(f"The video is fine: {A.fmt_secs(p['duration'])} long, sound level {p.get('loudness_lufs', 0):.0f} LUFS")
+    ACT.step("Taking out the sound")
+    with ticker(lambda s: (f"Taking out the sound: {A.fmt_secs(s)} so far", 0.55)):
+        a = service.extract_audio(src, work)
+    ACT.status("Sending the sound to the website", 0.6)
     jc.put_file("audio-32k.m4a", a["m4a"], "audio/mp4")
+    ACT.step("Taking still pictures for the style preview")
     for i, f in enumerate(service.frames(src, work)):
         jc.put_file(f"frames/{i + 1:02d}.jpg", f, "image/jpeg")
+        ACT.status(f"Still pictures: {i + 1} of 12 sent", 0.6 + 0.35 * (i + 1) / 12)
+    ACT.flush()
     # An uploaded source stays in R2 under tmp/ (the Worker expires it after 90 days), so a
     # swept copy can be fetched again.
     jc.report("fetching", ok=True, data={"duration": p["duration"], "loudness_lufs": p.get("loudness_lufs")})
@@ -298,13 +531,21 @@ def stage_fetching(jc, job, work):
 def stage_transcribing(jc, job, work):
     import service
     ensure_audio(job, work, jc)
-    service.transcribe(work, vocab(jc))
+    meta = json.loads((work / "meta.json").read_text())
+    audio = meta.get("audio_sec") or 0
+    if not (work / "asr_en.json").exists():
+        ACT.step(f"Listening to {A.fmt_secs(audio)} of sound and writing out the English (Whisper, on this computer)")
+    with whisper_progress(audio), ticker(lambda s: (f"Writing out the English: {A.fmt_secs(s)} so far", None), every=60):
+        service.transcribe(work, vocab(jc))
+    ACT.step("Sending the English to the website")
     jc.put_file("asr_en.json", work / "asr_en.json", "application/json")   # so another runner can resolve
     sents = service.make_sentences(work)
     span = service.guess_span(sents)
     jc.put_sentences([{"sid": s["sid"], "start": s["start"], "end": s["end"], "kind": s["kind"], "text": s["text"]}
                       for s in sents])
-    dur = json.loads((work / "meta.json").read_text())["audio_sec"]
+    ACT.step(f"{len(sents)} sentences. The sermon looks like {A.fmt_secs(span[0])} to {A.fmt_secs(span[1])} (you can change this)")
+    ACT.flush()
+    dur = meta["audio_sec"]
     jc.report("transcribing", ok=True, data={"duration": dur, "span_guess": [round(span[0], 2), round(span[1], 2)],
                                              "sentences": len(sents)})
 
@@ -316,7 +557,10 @@ def stage_resolving(jc, job, work):
     vs = vocab(jc)
     ensure_asr(job, work, jc)
     ensure_audio(job, work, jc)   # the suspects pass re-hears the audio
-    sus = service.suspects(work, vs)
+    ACT.step("Listening again to the lines Whisper was unsure of (names and Bible words)")
+    with ticker(lambda s: (f"Listening again: {A.fmt_secs(s)} so far", None), every=30):
+        sus = service.suspects(work, vs)
+    ACT.step(f"{len(sus)} lines may have a misheard word")
     sents = service.make_sentences(work)
     suggestions = {sid: {"words": v["words"]} for sid, v in sus.items()}
     try:
@@ -334,8 +578,12 @@ def stage_resolving(jc, job, work):
             toks = [t.strip(".,!?;:\"'").lower() for t in s["text"].split()]
             low = [[k, w, 0.0] for k, w in enumerate(s["text"].split()) if toks[k] in {x.lower() for x in v.get("words", [])}]
             lines.append({"sid": s["sid"], "start": s["start"], "text": s["text"], "low": low, "alts": v.get("alts") or {}})
-        for sid, fix in P.resolve(prov, lines, vs).items():
+        ACT.step("Asking the AI for likely fixes")
+        with ticker(lambda s: (f"Asking the AI for likely fixes: {A.fmt_secs(s)} so far", None), every=20):
+            fixes = P.resolve(prov, lines, vs)
+        for sid, fix in fixes.items():
             suggestions.setdefault(sid, {}).update(fix)
+    ACT.flush()
     jc.put_suggestions([{"sid": sid, "suggest": v} for sid, v in suggestions.items()])
     jc.report("resolving", ok=True, data={"suspects": len(sus), "suggestions": sum(1 for v in suggestions.values() if "suggest" in v)})
 
@@ -369,8 +617,11 @@ def stage_translating(jc, job, work):
             batches.append({"context_before": [s["text"] for s in speech[max(0, first - CONTEXT):first]],
                             "sentences": [{"sid": sid, "start": by_sid[sid]["start"], "end": by_sid[sid]["end"],
                                            "en": by_sid[sid]["text"]} for sid in chunk]})
+        LANG_WORDS = {"fa": "Farsi", "zh": "Chinese"}
+        ACT.step(f"Translating {len(sids)} lines into {LANG_WORDS.get(lang, lang)} in {len(batches)} part{'s' if len(batches) != 1 else ''}")
         with concurrent.futures.ThreadPoolExecutor(PARALLEL) as pool:
             futs = {pool.submit(P.translate_batch, prov, lang, b, brief, glossary): b for b in batches}
+            parts_done = 0
             for f in concurrent.futures.as_completed(futs):
                 b = futs[f]
                 got = f.result()
@@ -386,7 +637,10 @@ def stage_translating(jc, job, work):
                 if items:
                     jc.put_translations(lang, items)
                 done += len(b["sentences"])
-                jc.report("translating", progress=min(done / total, 0.99))
+                parts_done += 1
+                ACT.status(f"Translating into {LANG_WORDS.get(lang, lang)}: {parts_done} of {len(batches)} parts done", min(done / total, 0.99))
+        ACT.step(f"{LANG_WORDS.get(lang, lang)} translated")
+    ACT.flush()
     if missing:
         n = sum(len(v) for v in missing.values())
         raise RuntimeError(f"{n} lines came back without a translation ({', '.join(f'{k}: {len(v)}' for k, v in missing.items())}); "
@@ -438,11 +692,14 @@ def stage_building(jc, job, work):
     (work / "cues.json").write_text(json.dumps(cues, ensure_ascii=False, indent=1), encoding="utf-8")
     jc.put_file("cues.json", work / "cues.json", "application/json")
     issues, warnings = text_qa(cues)
+    ACT.step(f"Checked the text of {len(cues)} subtitles: {len(issues)} problem{'s' if len(issues) != 1 else ''}, {len(warnings)} warning{'s' if len(warnings) != 1 else ''}")
     src = ensure_source(job, work, jc)
     style = job["style"]
     # Contact sheets in the job's own style: a person must look at these (collisions
     # with burned-in English, the camera inset, tofu boxes are invisible to code).
-    sheets = qa_bilingual.frames(cues, src, work / "qa", "split", 8, style=style)
+    ACT.step("Making sample pictures with the subtitles on")
+    with ticker(lambda s: (f"Making sample pictures: {A.fmt_secs(s)} so far", 0.2)):
+        sheets = qa_bilingual.frames(cues, src, work / "qa", "split", 8, style=style)
     for i, sh in enumerate(sheets):
         jc.put_file(f"qa/sheet_{i + 1}.jpg", sh, "image/jpeg")
     # A 20-second test clip around the widest cue, burned exactly as the full video will be.
@@ -451,11 +708,15 @@ def stage_building(jc, job, work):
     ass = work / "preview.ass"
     ass.write_text(bilingual_ass.ass(cues, t0, style=style), encoding="utf-8")
     clip = work / "preview-720p.mp4"
+    ACT.step("Making a 20-second test clip")
+    ACT.status("Making a 20-second test clip", 0.4)
     bilingual_ass.burn(src, ass, clip, t0, t0 + 20, height=720, bitrate="1500k")
     jc.put_file("previews/test-720p.mp4", clip, "video/mp4")
     sync_median = None
     if os.environ.get("SUBS_SYNC_CHECK", "1") == "1":
         wav = ensure_audio(job, work, jc)     # a missing wav is re-extracted, never a silent skip
+        ACT.step("Checking the subtitles line up with the speech")
+        ACT.status("Checking the timing", 0.7)
         try:
             scores = sorted(qa_bilingual.sync(cues, wav, 12))
             sync_median = scores[len(scores) // 2] if scores else None
@@ -464,6 +725,7 @@ def stage_building(jc, job, work):
     if sync_median is not None and sync_median < 0.6:
         # A warning, not an issue: no text edit fixes an offset, so it must not block Send.
         warnings.append(f"sync: only {sync_median:.0%} of sampled cues' English is heard under them (offset problem?)")
+    ACT.flush()
     jc.report("building", ok=True, data={"qa": {"issues": issues[:200], "warnings": warnings[:200], "sheets": len(sheets),
                                                 "sync_median": sync_median, "cues": len(cues), "preview_at": t0}})
 
@@ -516,11 +778,24 @@ def stage_rendering(jc, job, work):
         # The epoch is in the name so an orphaned stage from an older lease can never
         # write into (or rename) this burn's file.
         tmp = work / f"tmp-render-r{rev}-e{jc.epoch}.mp4"
+        length = max(end - start, 1.0)
+        ACT.step(f"Making the {A.fmt_secs(length)} video with the subtitles burned in (the longest step)")
+        t_start = time.monotonic()
+
+        def on_progress(sec):
+            frac = min(sec / length, 1.0)
+            spent = time.monotonic() - t_start
+            left = spent / frac - spent if frac > 0.02 else None
+            ACT.status(f"Making the video: {frac:.0%}" + (f", about {A.fmt_secs(left)} left" if left is not None else ""), frac)
         # The skill's delivered-burn settings; VideoToolbox only once an A/B says it's as good.
-        bilingual_ass.burn(src, ass, tmp, start, end, crf=18, preset="medium")
+        bilingual_ass.burn(src, ass, tmp, start, end, crf=18, preset="medium", on_progress=on_progress)
         tmp.replace(out)
         done.write_text(str(out.stat().st_size), encoding="utf-8")   # only after the atomic rename
+        ACT.step(f"The video is made ({A.fmt_bytes(out.stat().st_size)})")
+    else:
+        ACT.step("The video was already made earlier: using it")
     (work / f"render-r{rev}.cues.json").write_text(json.dumps(cues, ensure_ascii=False), encoding="utf-8")
+    ACT.flush()
     jc.report("rendering", ok=True, data={"render": {"rev": rev, "name": out_name(job), "bytes": out.stat().st_size}})
 
 
@@ -665,14 +940,18 @@ def stage_delivering(jc, job, work):
             # Saved in a folder on this computer: written under a temporary name and moved into
             # place, so a half-written file never has the final name. The Worker gets the receipt.
             name = lc["key"] if lc else out_name(job)
+            ACT.step(f"Saving the video in the finished-videos folder ({local})")
             final = localfiles.deliver(out, local, name, md5, record=lambda n: jc.delivery("local", n, "intent"))
             jc.delivery("local", final.name, "done", ref=str(final), size=final.stat().st_size, md5=md5)
+            ACT.step(f"Saved as {final.name}")
             result["local"] = str(final)
     if to_r2:
         if r2_done:
             result["r2"] = r2_receipt["key"]
         else:
+            ACT.step(f"Uploading the video ({A.fmt_bytes(out.stat().st_size)}) to the website")
             res = r2_upload(jc, out, out_name(job), md5)
+            ACT.step("Uploaded to the website")
             result["r2"] = res["key"]
 
     if folder and drive_done:
@@ -686,7 +965,9 @@ def stage_delivering(jc, job, work):
         name = record_intent(jc, name)
         there = remote_md5(f"{folder}/{name}")
         if there != md5:
-            subprocess.run(["rclone", "copyto", str(out), f"{folder}/{name}"], check=True)
+            ACT.step("Copying the video to Google Drive")
+            with ticker(lambda s: (f"Copying to Google Drive: {A.fmt_secs(s)} so far", None)):
+                subprocess.run(["rclone", "copyto", str(out), f"{folder}/{name}"], check=True)
             got = remote_md5(f"{folder}/{name}")
             # Same bytes, by hash. A backend with no hash falls back to the size.
             if got != md5 and not (got is None and rclone_size(f"{folder}/{name}") == out.stat().st_size):
@@ -708,11 +989,13 @@ def stage_delivering(jc, job, work):
             f = work / f"track-r{rev}.{lang}.srt"
             f.write_text(srt(cues, lang, 0.0), encoding="utf-8")
             jc.delivery("yt", TRACK_LANG[lang], "intent", lang=lang)
+            ACT.step(f"Adding the {TRACK_LANG[lang]} caption track to the YouTube video (as a draft)")
             # upload() lists first and updates our own track in place: a retry never duplicates.
             res = yt_captions.upload(yt, job["source_id"], f, TRACK_LANG[lang], "Heartbeat", confirm=True, draft=True)
             jc.delivery("yt", TRACK_LANG[lang], "done", lang=lang, ref=res["id"])
             result[f"yt_{lang}"] = res["id"]
     (work / ".done").write_text(str(rev), encoding="utf-8")   # the sweep may now take the big files
+    ACT.flush()
     jc.report("delivering", ok=True, data={"delivered": result})
 
 
@@ -744,6 +1027,8 @@ def main():
     secrets_into_env()
     jc = Client(a.base, keychain_token(a.name)).job(a.job_id, a.epoch)
     work = pathlib.Path(a.workdir)
+    global ACT
+    ACT = A.Activity(jc, a.stage)
     try:
         job = jc.export()["job"]
         STAGES[a.stage](jc, job, work)

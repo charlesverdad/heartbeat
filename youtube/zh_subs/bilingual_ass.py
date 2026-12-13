@@ -150,7 +150,9 @@ def check_fonts():
     if not need <= have:
         sys.exit(f"missing fonts in {FONTS}: {sorted(need - have)}\n  run: python fetch_fonts.py")
 
-def burn(video, assfile, out, start, end=None, height=1080, bitrate=None, crf=20, preset="veryfast"):
+def burn(video, assfile, out, start, end=None, height=1080, bitrate=None, crf=20, preset="veryfast", on_progress=None):
+    """Burn the subtitles in. on_progress(seconds_done), if given, is called as ffmpeg goes
+    (from its -progress output); without it the command is exactly as before."""
     check_fonts()
     vf = ass_filter(assfile) + ("" if height == 1080 else f",scale=-2:{height}")
     rate = ["-b:v", bitrate, "-maxrate", bitrate, "-bufsize", "2M"] if bitrate else ["-crf", str(crf)]
@@ -159,7 +161,24 @@ def burn(video, assfile, out, start, end=None, height=1080, bitrate=None, crf=20
         cmd += ["-to", str(end)]
     cmd += ["-i", str(video), "-vf", vf, "-c:v", "libx264", "-preset", preset, *rate,
             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)]
-    subprocess.run(cmd, check=True)
+    if on_progress is None:
+        subprocess.run(cmd, check=True)
+        return
+    cmd[1:1] = ["-progress", "pipe:1", "-nostats"]
+    cmd.remove("-stats")
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace")
+    try:
+        for line in p.stdout:
+            if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+                v = line.split("=", 1)[1].strip()
+                if v.isdigit():
+                    on_progress(int(v) / 1e6)
+    except BaseException:
+        p.kill()
+        p.wait()
+        raise
+    if p.wait():
+        raise subprocess.CalledProcessError(p.returncode, cmd)
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__,

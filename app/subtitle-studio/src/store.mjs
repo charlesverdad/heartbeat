@@ -201,11 +201,14 @@ const DATA_MAX = 32_000;
 const GOTO = { rendering: 'check', delivering: 'rendering' };
 
 /** A runner's stage report: progress, done (advance), or failed. */
-export async function report(db, id, runner, { epoch, stage, ok, progress, error, data, goto }, now) {
+export async function report(db, id, runner, { epoch, stage, ok, progress, error, data, goto, activity }, now) {
 	if (goto !== undefined && (ok !== true || GOTO[stage] !== goto)) throw new HttpError(400, 'goto');
 	const job = await fenced(db, id, runner, epoch);
 	if (stage !== job.state) throw new HttpError(409, `job is in ${job.state}, not ${stage}`, 'wrong_stage');
 	const merged = { ...job.data, ...(data && typeof data === 'object' ? data : {}) };
+	// data.now is the live line under the bar ("Downloading: 45%"); it ends with the stage.
+	if (ok !== undefined) delete merged.now;
+	else if (merged.now !== undefined) merged.now = activityLines(merged.now)[0] ?? null;
 	const mergedText = JSON.stringify(merged);
 	if (mergedText.length > DATA_MAX) throw new HttpError(413, 'data too large');
 
@@ -229,17 +232,69 @@ export async function report(db, id, runner, { epoch, stage, ok, progress, error
 		}
 		sql = `UPDATE jobs SET state = ?, failed_stage = NULL, error = NULL, runner = NULL, lease_until = 0, progress = NULL, data = ?, updated_at = ?${extra.map((e) => ', ' + e).join('')}`;
 		args = [next, mergedText, now, ...extraArgs];
+	} else if (progress === undefined) {
+		// An activity line alone leaves the bar where it is.
+		sql = `UPDATE jobs SET data = ?, updated_at = ?`;
+		args = [mergedText, now];
 	} else {
 		const p = typeof progress === 'number' && progress >= 0 && progress <= 1 ? progress : null;
 		sql = `UPDATE jobs SET progress = ?, data = ?, updated_at = ?`;
 		args = [p, mergedText, now];
 	}
-	const r = await db
-		.prepare(`${sql} WHERE id = ? AND runner = ? AND epoch = ? AND state = ?`)
-		.bind(...args, id, runner, Number(epoch), stage)
-		.run();
-	if (!r.meta.changes) throw staleEpoch();
+	// Activity lines go in the same batch, before the update, fenced by the same condition: a runner
+	// that lost its lease writes neither. (After an ok/failed update the job has no runner, so the
+	// lines must be written first.)
+	const lines = activityLines(activity);
+	if (ok === true) lines.push(`Finished: ${STAGE_WORDS[stage] || stage}.`);
+	if (ok === false) lines.push(`Stopped while ${STAGE_WORDS[stage] || stage}.`);
+	const fence = [id, runner, Number(epoch), stage];
+	const stmts = lines.map((text) =>
+		db
+			.prepare(`INSERT INTO job_activity (job, at, stage, text) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM jobs WHERE id = ? AND runner = ? AND epoch = ? AND state = ?)`)
+			.bind(id, now, stage, text, ...fence),
+	);
+	stmts.push(db.prepare(`${sql} WHERE id = ? AND runner = ? AND epoch = ? AND state = ?`).bind(...args, ...fence));
+	if (lines.length) stmts.push(trimActivity(db, id));
+	const rs = await db.batch(stmts);
+	if (!rs[lines.length].meta.changes) throw staleEpoch();
 	return getJob(db, id);
+}
+
+/** How many activity lines a job keeps. */
+export const ACTIVITY_KEEP = 50;
+const ACTIVITY_MAX = 300;
+export const STAGE_WORDS = {
+	fetching: 'getting the video',
+	transcribing: 'writing out the English',
+	resolving: 'looking for misheard words',
+	translating: 'translating',
+	building: 'checking the subtitles',
+	rendering: 'making the video',
+	delivering: 'sending it',
+	publishing: 'publishing the tracks',
+};
+
+/** A report's `activity`: one line or up to 5, plain text, trimmed and capped. Anything else is ignored. */
+export function activityLines(activity) {
+	const raw = typeof activity === 'string' ? [activity] : Array.isArray(activity) ? activity.slice(0, 5) : [];
+	return raw
+		.filter((x) => typeof x === 'string')
+		.map((x) => x.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, ACTIVITY_MAX))
+		.filter(Boolean);
+}
+
+const trimActivity = (db, id) =>
+	db.prepare(`DELETE FROM job_activity WHERE job = ? AND id NOT IN (SELECT id FROM job_activity WHERE job = ? ORDER BY id DESC LIMIT ${ACTIVITY_KEEP})`).bind(id, id);
+
+/** A line the Worker writes itself (a claim), outside any runner fence. */
+export async function addActivity(db, id, stage, text, now) {
+	await db.batch([db.prepare('INSERT INTO job_activity (job, at, stage, text) VALUES (?, ?, ?, ?)').bind(id, now, stage, text), trimActivity(db, id)]);
+}
+
+/** The job's recent activity, oldest first. */
+export async function recentActivity(db, id) {
+	const { results } = await db.prepare(`SELECT at, stage, text FROM job_activity WHERE job = ? ORDER BY id DESC LIMIT ${ACTIVITY_KEEP}`).bind(id).all();
+	return results.reverse();
 }
 
 /** Replace the job's sentences (transcribing only). Each needs a stable sid. */

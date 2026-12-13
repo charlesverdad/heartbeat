@@ -1401,5 +1401,129 @@ class SymlinkAndRaceSafety(unittest.TestCase):
             self.assertEqual(os.stat(dest).st_ino, os.stat(f / "Sunday.mp4").st_ino)
 
 
+class ActivityReports(unittest.TestCase):
+    """What the church computer is doing, told to the job page (activity.py)."""
+
+    def make(self):
+        import activity
+        jc = FakeJob()
+        t = [100.0]
+        act = activity.Activity(jc, "fetching", clock=lambda: t[0], out=lambda *a, **k: None)
+        return act, jc, t
+
+    def test_steps_go_at_once_and_statuses_at_most_every_few_seconds(self):
+        act, jc, t = self.make()
+        act.step("Asking YouTube about the video")
+        self.assertEqual(jc.reports[-1], ("fetching", {"data": {"now": "Asking YouTube about the video"}, "activity": ["Asking YouTube about the video"]}))
+        t[0] += 1.5
+        act.status("Downloading the picture: 1%", 0.01)
+        n = len(jc.reports)
+        for k in range(2, 20):   # a burst within the same second sends nothing more
+            act.status(f"Downloading the picture: {k}%", k / 100)
+        self.assertEqual(len(jc.reports), n)
+        t[0] += 5
+        act.status("Downloading the picture: 30%", 0.3)
+        stage, kw = jc.reports[-1]
+        self.assertEqual(kw["progress"], 0.3)
+        self.assertEqual(kw["data"]["now"], "Downloading the picture: 30%")
+
+    def test_a_rolling_status_becomes_a_list_line_only_every_30_seconds(self):
+        act, jc, t = self.make()
+        for _ in range(40):        # 40 statuses, 5 s apart: 200 s
+            t[0] += 5
+            act.status("Downloading", 0.1)
+        lines = [l for _, kw in jc.reports for l in kw.get("activity", [])]
+        self.assertLessEqual(len(lines), 8)
+        self.assertGreaterEqual(len(lines), 6)
+
+    def test_progress_is_never_reported_as_finished_and_text_is_redacted(self):
+        act, jc, t = self.make()
+        act.status("Bearer abcdefghijklmnopqrstuvwxyz0123456789", 1.0)
+        _, kw = jc.reports[-1]
+        self.assertEqual(kw["progress"], 0.99)
+        self.assertNotIn("abcdefghijklmnop", kw["data"]["now"])
+
+    def test_a_lost_lease_stops_the_stage_but_a_network_blip_does_not(self):
+        import activity
+
+        class Flaky(FakeJob):
+            mode = "blip"
+
+            def report(self, stage, **kw):
+                if self.mode == "blip":
+                    raise OSError("network down")
+                raise client.StaleEpoch("lease lost")
+        jc = Flaky()
+        t = [0.0]
+        act = activity.Activity(jc, "fetching", clock=lambda: t[0], out=lambda *a, **k: None)
+        act.step("one")                       # swallowed, kept for the next send
+        self.assertEqual(act.lines, ["one"])
+        jc.mode = "stale"
+        t[0] += 5
+        with self.assertRaises(client.StaleEpoch):
+            act.step("two")
+
+    def test_yt_dlp_progress_lines_become_plain_words_and_a_bar(self):
+        act, jc, t = self.make()
+        yp = stages.YtProgress(act)
+        yp("[download] Destination: /w/tmp-yt.f137.mp4")
+        t[0] += 10
+        yp("YTPROG 600000000 NA 1200000000 8000000 75")
+        _, kw = jc.reports[-1]
+        self.assertEqual(kw["data"]["now"], "Downloading the picture: 50% of 1.2 GB, at 8.0 MB/s, about 1 min 15 s left")
+        self.assertAlmostEqual(kw["progress"], 0.225)
+        yp("[download] Destination: /w/tmp-yt.f140.m4a")
+        t[0] += 10
+        yp("YTPROG 1000 2000 NA NA NA")
+        _, kw = jc.reports[-1]
+        self.assertTrue(kw["data"]["now"].startswith("Downloading the sound: 50%"))
+        self.assertAlmostEqual(kw["progress"], 0.475)
+        t[0] += 10
+        yp("[Merger] Merging formats into \"/w/tmp-yt.mp4\"")
+        self.assertIn("Putting the picture and the sound together", jc.reports[-1][1]["activity"])
+
+    def test_yt_dlp_errors_become_a_short_reason(self):
+        self.assertIn("not a robot", stages.yt_reason("ERROR: [youtube] x: Sign in to confirm you're not a bot."))
+        self.assertIn("403", stages.yt_reason("ERROR: unable to download video data: HTTP Error 403: Forbidden"))
+        self.assertEqual(stages.yt_reason("ERROR: something new"), "something new")
+        self.assertIn("log", stages.yt_reason(""))
+
+    def test_run_bounded_streams_lines_and_keeps_the_tail_for_errors(self):
+        got = []
+        r = stages.run_bounded([sys.executable, "-c", "import sys; print('a'); print('b', file=sys.stderr)"], timeout=10, on_line=got.append)
+        self.assertEqual(sorted(got), ["a", "b"])
+        self.assertIn("a", r.stdout)
+        with self.assertRaises(subprocess.CalledProcessError) as cm:
+            stages.run_bounded([sys.executable, "-c", "print('ERROR: nope'); raise SystemExit(1)"], timeout=10, on_line=lambda l: None)
+        self.assertIn("ERROR: nope", cm.exception.output)
+
+    def test_a_callback_that_raises_stops_the_command(self):
+        def boom(line):
+            raise client.StaleEpoch("lease lost")
+        t0 = time.monotonic()
+        with self.assertRaises(client.StaleEpoch):
+            stages.run_bounded([sys.executable, "-c", "import time; print('x', flush=True); time.sleep(60)"], timeout=30, poll=0.1, on_line=boom)
+        self.assertLess(time.monotonic() - t0, 10)
+
+    def test_ticker_speaks_only_when_the_step_is_quiet(self):
+        act, jc, t = self.make()
+        old = stages.ACT
+        stages.ACT = act
+        try:
+            t[0] += 100
+            with stages.ticker(lambda s: ("still going", None), every=0.05):
+                time.sleep(0.3)
+            self.assertTrue(any(kw.get("data", {}).get("now") == "still going" for _, kw in jc.reports))
+        finally:
+            stages.ACT = old
+
+    def test_sizes_and_times_read_plainly(self):
+        import activity
+        self.assertEqual(activity.fmt_bytes(1_234_000_000), "1.2 GB")
+        self.assertEqual(activity.fmt_bytes(512), "512 bytes")
+        self.assertEqual(activity.fmt_secs(75), "1 min 15 s")
+        self.assertEqual(activity.fmt_secs(5400), "1 h 30 min")
+
+
 if __name__ == "__main__":
     unittest.main()

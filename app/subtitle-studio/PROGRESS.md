@@ -157,3 +157,22 @@ Still to do (for people, after deploy):
 - [ ] On the Mac mini: make a key on `/video/#/setup`, download and run the installer (steps on that page).
 - [ ] Confirm macOS permissions for the Movies folder on first run (an Allow prompt).
 - [ ] Remove the old `launchd.plist` / `add-runner.sh` path from any developer Mac that had it.
+
+## Live progress and activity (2026-12-13, Opus-5.5)
+
+Charles: "i want to see logs. right now i just see a bar moving saying it's getting the video but i have no idea if it actually works."
+
+- [x] Runner 0.5.0 (`runner/activity.py`): every stage tells the job page what it is doing. Steps ("Asking YouTube about the video",
+      "Saved as …") become list lines at once; rolling status ("Downloading the picture: 45% of 1.2 GB, at 8 MB/s, about 2 min left")
+      moves the bar and the live line every 4 s and is kept as a list line at most every 30 s. Measured progress: yt-dlp
+      (`--progress-template`), uploaded-video download bytes, local copy bytes, Whisper (mlx's own tqdm), translation parts, the
+      burn (ffmpeg `-progress`), R2 parts. Steps with no measure of their own get a "still at it" line every 20-60 s.
+      yt-dlp failures now say why in plain words (`yt_reason`: bot check, 403, private, unavailable, too many requests).
+- [x] Worker: `report` takes `activity` (fenced in the same batch, last 50 kept, migration `0009_job_activity.sql`); the claim
+      adds "The church computer (name) started …", done/failed add "Finished: …"/"Stopped while …"; `GET /api/jobs/:id`
+      returns `activity`, `runner_seen_at` and `now`; the 30-day purge deletes the lines. Backward compatible: 0.4.0 runners still
+      work (MIN_RUNNER_VERSION unchanged).
+- [x] Pages: the percentage and live line under the bar, "Last heard from the church computer N s ago" (red after 2 min), and an
+      open-by-default "What the church computer is doing" list (newest first) on the three progress screens.
+- [x] Tests: Worker 122 (node; 6 new), runner 100 (10 new), pipeline 308. Checked in a browser against a local Worker.
+Deploy: `deploy.sh` (applies `0009`). Runners update by downloading again.

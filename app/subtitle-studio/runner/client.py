@@ -132,8 +132,10 @@ class JobClient:
     def renew(self):
         return self.c._req("POST", self.p + "/renew", {"epoch": self.epoch}, retries=1)
 
-    def report(self, stage, ok=None, progress=None, error=None, data=None, goto=None):
+    def report(self, stage, ok=None, progress=None, error=None, data=None, goto=None, activity=None):
         body = {"epoch": self.epoch, "stage": stage}
+        if activity:           # plain lines for the job page's "What the church computer is doing"
+            body["activity"] = activity
         if ok is not None:
             body["ok"] = ok
         if progress is not None:
@@ -196,17 +198,25 @@ class JobClient:
         return self.c._req("PUT", f"{self.p}/artifact/{key}", raw=data, timeout=600,
                            headers={"X-Epoch": str(self.epoch), "Content-Type": ctype})
 
-    def get_file(self, key, dest, chunk=8 << 20):
-        """Stream an artifact (e.g. an uploaded source) to disk."""
+    def get_file(self, key, dest, chunk=8 << 20, on_bytes=None):
+        """Stream an artifact (e.g. an uploaded source) to disk. on_bytes(done, total or None)."""
         req = urllib.request.Request(f"{self.c.base}{self.p}/artifact/{key}",
                                      headers={"Authorization": self.c._auth, "User-Agent": UA,
                                               "X-Epoch": str(self.epoch)})
         with self.c._open(req, timeout=600) as res, open(dest, "wb") as out:
+            try:
+                total = int(res.headers.get("content-length") or 0) or None
+            except (TypeError, ValueError, AttributeError):
+                total = None
+            done = 0
             while True:
                 b = res.read(chunk)
                 if not b:
                     break
                 out.write(b)
+                done += len(b)
+                if on_bytes:
+                    on_bytes(done, total)
         return dest
 
     def delete_file(self, key):

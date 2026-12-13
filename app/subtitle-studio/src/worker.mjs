@@ -108,8 +108,14 @@ async function pageApi(request, env, path, who, now) {
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})$/)) && method === 'GET') {
 		const job = await S.getJob(db, r[1]);
 		const online = await onlineRunners(db, now);
+		// "Last heard from the church computer": the runner holding the job, else the one that holds its files.
+		const who = job.runner || job.home;
+		const seen = who ? await db.prepare('SELECT last_seen FROM runners WHERE name = ?').bind(who).first('last_seen') : null;
 		return json({
 			job: S.publicJob(job),
+			activity: await S.recentActivity(db, job.id),
+			runner_seen_at: seen ?? null,
+			now,
 			runner_online: online.length > 0,
 			runner_low_disk: online.length > 0 && online.every((x) => x.low_disk),
 			delivers: deliverTargets(online),
@@ -465,6 +471,7 @@ async function runnerApi(request, env, path, now, ctx) {
 		await db.prepare('UPDATE runners SET last_seen = ?, version = ? WHERE name = ?').bind(now, version, runner.name).run();
 		const job = await S.claim(db, runner.name, { heavyOk: !!b.heavy_ok, now });
 		if (!job) return new Response(null, { status: 204 });
+		await S.addActivity(db, job.id, job.state, `The church computer (${runner.name}) started ${S.STAGE_WORDS[job.state] || job.state}.`, now);
 		return json({ job: { ...S.publicJob(job), epoch: job.epoch }, epoch: job.epoch });
 	}
 	if (path === '/recordings' && method === 'PUT') {

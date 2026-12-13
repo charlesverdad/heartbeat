@@ -42,6 +42,9 @@ const ctx = {
 	delivers: [], // where an online runner can send finished videos: "local", "r2", "drive"
 	localDir: null, // the folder on the church computer where finished videos are saved
 	video: null, // the stored video, once delivered: {name, size, key, current}
+	activity: [], // what the church computer is doing: [{at, stage, text}], oldest first
+	seenAt: null, // when the church computer holding the job was last heard from (server clock, ms)
+	skew: 0, // the server's clock minus this browser's
 	go: (hash) => (location.hash = hash),
 	/** Refetch the job now (after an action) and re-render if its state moved. */
 	async refresh() {
@@ -85,13 +88,20 @@ function renderSteps(current, job) {
 	);
 }
 
+/** The job answer's activity list and last-heard time (older Workers send neither). */
+function takeActivity(r) {
+	ctx.activity = Array.isArray(r.activity) ? r.activity : [];
+	ctx.seenAt = typeof r.runner_seen_at === 'number' ? r.runner_seen_at : null;
+	ctx.skew = typeof r.now === 'number' ? r.now - Date.now() : 0;
+}
+
 function apply(job, online, more) {
 	const prev = ctx.job;
 	// A late answer for a job that is no longer open must not become the open job.
 	if (!prev || prev.id !== job.id) return;
 	ctx.job = job;
 	ctx.online = online;
-	if (more) (ctx.delivers = more.delivers || []), (ctx.localDir = more.local_dir || null), (ctx.video = more.video || null), (ctx.lowDisk = !!more.runner_low_disk);
+	if (more) (ctx.delivers = more.delivers || []), (ctx.localDir = more.local_dir || null), (ctx.video = more.video || null), (ctx.lowDisk = !!more.runner_low_disk), takeActivity(more);
 	if (prev.state !== job.state || prev.failed_stage !== job.failed_stage || !!prev.purged_at !== !!job.purged_at) handle();
 	else view?.mod?.update?.(ctx);
 }
@@ -155,6 +165,7 @@ async function handle() {
 		ctx.delivers = r.delivers || [];
 		ctx.localDir = r.local_dir || null;
 		ctx.video = r.video || null;
+		takeActivity(r);
 	}
 	const name = pickView(ctx.job, parts[2]);
 	const key = `${id}:${name}:${ctx.job.state}:${ctx.job.failed_stage || ''}`;

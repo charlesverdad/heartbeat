@@ -1,6 +1,6 @@
 // Step 4: check and send, then progress, then the finished video (links, restyle, publish tracks).
 import { api, say, artifact, loadSentences, textHash, normText } from './api.js';
-import { h, fmt, fmtSize, clock, toast, progressBar, setProgress, runnerNote, failedCard, deleteNowControl, RETENTION_NOTE } from './ui.js';
+import { h, fmt, fmtSize, clock, toast, progressBar, setProgress, runnerNote, failedCard, deleteNowControl, RETENTION_NOTE, workLog } from './ui.js';
 import { createStyleEditor, LANGS } from './look.js';
 
 const LANG_NAME = { fa: 'Farsi', zh: 'Traditional Chinese' };
@@ -338,6 +338,7 @@ const SEND_STAGES = [
 
 function progress(root, ctx) {
 	const bar = progressBar(null);
+	const log = workLog(ctx);
 	const stages = h('ol', { class: 'stages', 'aria-label': 'Progress' });
 	const head = h('h2');
 	const sub = h('p', { class: 'sub' });
@@ -355,6 +356,7 @@ function progress(root, ctx) {
 		bar.hidden = failed;
 		setProgress(bar, typeof job.progress === 'number' ? job.progress : null);
 		note.replaceChildren(runnerNote(job, ctx.online, ctx.lowDisk) || '');
+		log.update();
 		fail.replaceChildren(
 			failed
 				? failedCard(job, async (btn) => {
@@ -371,7 +373,7 @@ function progress(root, ctx) {
 	}
 	root.append(
 		h('section', { class: 'intro' }, h('h1', { text: 'Making your video' }), h('p', { text: "You can leave this page. It keeps going, and you'll find this under “Your recent videos” on the first page." })),
-		h('div', { class: 'cols' }, h('div', { class: 'main' }, h('section', { class: 'panel', 'aria-live': 'polite' }, head, sub, bar, stages, note, fail))),
+		h('div', { class: 'cols' }, h('div', { class: 'main' }, h('section', { class: 'panel', 'aria-live': 'polite' }, head, sub, bar, log.live, stages, log.heard, note, fail), log.box)),
 	);
 	draw();
 	return { update: draw };
