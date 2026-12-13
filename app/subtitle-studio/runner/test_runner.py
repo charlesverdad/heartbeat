@@ -2188,5 +2188,271 @@ class Payload(unittest.TestCase):
         self.assertTrue(r.stop.is_set(), "the old daemon stopped its threads first")
 
 
+class ThinTaskJob(FakeJob):
+    """A JobClient for the 0.6 tasks: artifacts in memory, every call recorded."""
+
+    def __init__(self, ex=None, artifacts=None):
+        super().__init__(ex)
+        self.artifacts = dict(artifacts or {})
+        self.gets, self.puts, self.sentences_puts = [], {}, []
+
+    def get_file(self, key, dest, **kw):
+        self.gets.append(key)
+        if key not in self.artifacts:
+            raise client.ApiError(404, '{"error":"no such file"}')
+        pathlib.Path(dest).write_bytes(self.artifacts[key])
+
+    def put_file(self, key, path, ctype="application/octet-stream"):
+        self.puts[key] = (pathlib.Path(path).read_bytes(), ctype)
+
+    def put_sentences(self, sentences):
+        self.sentences_puts.append(sentences)
+
+
+class ThinTasks(unittest.TestCase):
+    """The 0.6 task protocol: the Worker names the labour, this computer does only that."""
+
+    def setUp(self):
+        import activity
+        self.tmp = tempfile.TemporaryDirectory()
+        self.work = pathlib.Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        self.act = mock.patch.object(stages, "ACT", activity.Activity(FakeJob(), "x", out=lambda *a, **k: None))
+        self.act.start()
+        self.addCleanup(self.act.stop)
+
+    # -- transcribe
+    def test_transcribe_uploads_asr_en_and_reports_without_building_sentences(self):
+        import service
+        (self.work / "meta.json").write_text(_json.dumps({"audio_sec": 61.5, "offset": 0.0}))
+
+        def transcribe(work, vs):
+            (work / "asr_en.json").write_text('{"offset": 0, "segments": []}')
+        jc = ThinTaskJob({"job": {"data": {}}})
+        boom = mock.Mock(side_effect=AssertionError("the Worker builds the sentences"))
+        with mock.patch.object(stages, "ensure_audio", lambda *a: None), \
+                mock.patch.object(stages, "vocab", lambda jc: ["Hebrews"]), \
+                mock.patch.object(stages, "asr_engine", lambda: "local"), \
+                mock.patch.object(stages, "have_local_whisper", lambda: True), \
+                mock.patch.object(stages, "ensure_model", lambda m: None), \
+                mock.patch.object(service, "transcribe", transcribe), \
+                mock.patch.object(service, "make_sentences", boom), \
+                mock.patch.object(service, "guess_span", boom):
+            stages.run_task(jc, {"data": {}}, self.work, {"kind": "transcribe", "inputs": {}, "params": {}, "outputs": ["asr_en.json"]})
+        self.assertEqual(list(jc.puts), ["asr_en.json"])
+        self.assertEqual(jc.sentences_puts, [], "no /sentences call: the Worker does it from asr_en.json")
+        stage, kw = jc.reports[-1]
+        self.assertEqual((stage, kw["ok"]), ("transcribing", True))
+        self.assertEqual(kw["data"], {"duration": 61.5, "asr_sha": stagecache.file_sha(self.work / "asr_en.json")})
+
+    # -- listen_again
+    PARAMS = {"prompt": "Heartbeat Church sermon. Lazarus.", "windows": [{"a": 10.0, "b": 20.0}, {"a": 100.0, "b": 110.5}],
+              "decoders": [{"name": "large-v3+vocab", "model": "m/large"}, {"name": "turbo+vocab", "model": "m/turbo"}]}
+
+    def listen(self, jc, rehear, whisper=True, job=None):
+        import asr_suspects
+        (self.work / "asr_en.json").write_text('{"segments": []}')
+        task = {"kind": "listen_again", "inputs": {"asr": "asr_en.json"}, "params": self.PARAMS, "outputs": ["asr_alts.json"]}
+        with mock.patch.object(stages, "ensure_asr", lambda *a: self.work / "asr_en.json"), \
+                mock.patch.object(stages, "ensure_audio", lambda *a: None), \
+                mock.patch.object(stages, "ensure_model", lambda m: None), \
+                mock.patch.object(stages, "audio16k", lambda work: "AUDIO"), \
+                mock.patch.object(stages, "have_local_whisper", lambda: whisper), \
+                mock.patch.object(asr_suspects, "rehear", rehear):
+            stages.run_task(jc, job or {"data": {}}, self.work, task)
+
+    @staticmethod
+    def fake_rehear(calls, fail=()):
+        def rehear(audio, wins, model, prompt):
+            calls.append((model, wins[0]["a"], prompt))
+            if (model, wins[0]["a"]) in fail:
+                raise RuntimeError("decoder broke")
+            w = wins[0]
+            # as asr_suspects.rehear: absolute times, Whisper's leading space kept
+            return {wins[0]["ids"][0]: (w, [(w["a"] + 0.5, w["a"] + 0.9, " Then"), (w["a"] + 1.0, w["a"] + 1.4, " Lazarus")])}
+        return rehear
+
+    def test_listen_again_uploads_asr_alts_in_the_contract_shape(self):
+        jc, calls = ThinTaskJob(), []
+        self.listen(jc, self.fake_rehear(calls, fail={("m/turbo", 100.0)}))
+        got = _json.loads(jc.puts["asr_alts.json"][0])
+        self.assertEqual([(w["a"], w["b"]) for w in got["windows"]], [(10.0, 20.0), (100.0, 110.5)], "in the order sent")
+        self.assertEqual(got["windows"][0]["heard"]["large-v3+vocab"], [[10.5, 10.9, " Then"], [11.0, 11.4, " Lazarus"]])
+        self.assertEqual(got["windows"][1]["heard"]["large-v3+vocab"][0], [100.5, 100.9, " Then"], "absolute times")
+        self.assertEqual(set(got["windows"][0]["heard"]), {"large-v3+vocab", "turbo+vocab"})
+        self.assertEqual(set(got["windows"][1]["heard"]), {"large-v3+vocab"}, "a failed decoder is simply missing")
+        self.assertTrue(all(c[2] == self.PARAMS["prompt"] for c in calls), "the Worker's prompt is Whisper's initial prompt")
+        self.assertEqual(jc.reports[-1][0], "resolving")
+        self.assertTrue(jc.reports[-1][1]["ok"])
+
+    def test_listen_again_is_cached_by_asr_windows_decoders_and_prompt(self):
+        calls = []
+        self.listen(ThinTaskJob(), self.fake_rehear(calls))
+        n = len(calls)
+        jc = ThinTaskJob()
+        self.listen(jc, self.fake_rehear(calls))
+        self.assertEqual(len(calls), n, "the same asr, windows, decoders and prompt: not heard again")
+        self.assertIn("asr_alts.json", jc.puts, "but still uploaded for this job")
+        self.PARAMS = {**self.PARAMS, "prompt": "another prompt"}
+        self.listen(ThinTaskJob(), self.fake_rehear(calls))
+        self.assertGreater(len(calls), n, "a new prompt is a new listen")
+        self.listen(ThinTaskJob(), self.fake_rehear(calls), job={"data": {"redo": {"resolving": 1}}})
+
+    def test_listen_again_without_local_whisper_sends_no_windows_and_still_reports_ok(self):
+        jc, calls = ThinTaskJob(), []
+        self.listen(jc, self.fake_rehear(calls), whisper=False)
+        self.assertEqual(_json.loads(jc.puts["asr_alts.json"][0]), {"windows": []})
+        self.assertEqual(calls, [])
+        self.assertEqual((jc.reports[-1][0], jc.reports[-1][1]["ok"]), ("resolving", True))
+
+    # -- preview
+    def run_preview(self, job_data=None, sync_scores=(0.9, 0.5, 0.8), env=None):
+        import bilingual_ass, qa_bilingual
+        jc = ThinTaskJob({"job": {"id": "j", "data": job_data or {}}},
+                         {"build/qa.ass": b"QA-ASS", "build/preview.ass": b"CLIP-ASS"})
+        seen = {}
+
+        def frames_at(assfile, video, times, outdir):
+            seen["frames"] = (pathlib.Path(assfile).read_bytes(), str(video), list(times))
+            outdir.mkdir(parents=True, exist_ok=True)
+            out = []
+            for i in range(-(-len(times) // 6)):
+                (outdir / f"sheet_{i + 1}.jpg").write_bytes(b"jpg%d" % (i + 1))
+                out.append(outdir / f"sheet_{i + 1}.jpg")
+            return out
+
+        def burn(src, ass, out, start, end=None, **kw):
+            seen["burn"] = (pathlib.Path(ass).read_bytes(), start, end, kw)
+            pathlib.Path(out).write_bytes(b"clip")
+
+        def sync(cues, wav, n, **kw):
+            seen["sync"] = (cues, n)
+            return list(sync_scores)
+        task = {"kind": "preview", "inputs": {"qa_ass": "build/qa.ass", "clip_ass": "build/preview.ass"}, "outputs": [],
+                "params": {"frames": [5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0], "clip": [30.0, 50.0],
+                           "sync": [{"start": 1.0, "end": 3.0, "en": "Turn to Hebrews chapter four"}]}}
+        with mock.patch.object(stages, "ensure_source", lambda job, work, jc: self.work / "source.mp4"), \
+                mock.patch.object(stages, "ensure_audio", lambda *a: self.work / "sermon16k.wav"), \
+                mock.patch.object(qa_bilingual, "frames_at", frames_at), \
+                mock.patch.object(qa_bilingual, "sync", sync), \
+                mock.patch.object(bilingual_ass, "burn", burn), \
+                mock.patch.dict(os.environ, env or {}):
+            stages.run_task(jc, {}, self.work, task)
+        return jc, seen
+
+    def test_preview_makes_sheets_clip_and_sync_from_the_params_and_the_downloaded_ass(self):
+        jc, seen = self.run_preview({"qa": {"issues": ["#3 too wide"], "warnings": ["w"], "cues": 40, "preview_at": 30.0}})
+        self.assertEqual(jc.gets, ["build/qa.ass", "build/preview.ass"])
+        self.assertEqual(seen["frames"][0], b"QA-ASS")
+        self.assertEqual(seen["frames"][2], [5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0])
+        self.assertEqual(seen["burn"][0], b"CLIP-ASS")
+        self.assertEqual(seen["burn"][1:3], (30.0, 50.0))
+        self.assertEqual((seen["burn"][3]["height"], seen["burn"][3]["bitrate"]), (720, "1500k"))
+        self.assertEqual(sorted(jc.puts), ["previews/test-720p.mp4", "qa/sheet_1.jpg", "qa/sheet_2.jpg"])
+        self.assertEqual(jc.puts["previews/test-720p.mp4"][1], "video/mp4")
+        self.assertEqual(seen["sync"], ([{"start": 1.0, "end": 3.0, "en": "Turn to Hebrews chapter four"}], 1))
+        stage, kw = jc.reports[-1]
+        self.assertEqual((stage, kw["ok"]), ("building", True))
+        qa = kw["data"]["qa"]
+        self.assertEqual((qa["sheets"], qa["sync_median"], qa["preview_at"]), (2, 0.8, 30.0))
+        self.assertEqual((qa["issues"], qa["cues"]), (["#3 too wide"], 40), "the Worker's own qa is carried, not wiped")
+        self.assertEqual(jc.sentences_puts, [])
+
+    def test_preview_sync_can_be_switched_off_and_a_low_median_adds_a_warning(self):
+        jc, seen = self.run_preview(env={"SUBS_SYNC_CHECK": "0"})
+        self.assertNotIn("sync", seen)
+        self.assertIsNone(jc.reports[-1][1]["data"]["qa"]["sync_median"])
+        jc, seen = self.run_preview({"qa": {"warnings": ["w"]}}, sync_scores=(0.1, 0.2, 0.3))
+        qa = jc.reports[-1][1]["data"]["qa"]
+        self.assertEqual(qa["sync_median"], 0.2)
+        self.assertEqual(qa["warnings"][0], "w")
+        self.assertIn("sync: only 20%", qa["warnings"][1])
+
+    # -- burn
+    def test_burn_uses_the_downloaded_ass_with_no_qa_and_no_ass_writing(self):
+        import bilingual_ass
+        burns = []
+
+        def burn(src, ass, tmp, start, end, **kw):
+            burns.append((pathlib.Path(ass).read_bytes(), start, end, pathlib.Path(ass).name))
+            pathlib.Path(tmp).write_bytes(b"video")
+        job = {**JOB, "langs": ["fa", "zh"], "date": "2026-12-13", "span_start": 5, "span_end": 15, "render_rev": 2, "style": {}, "data": {}}
+        task = {"kind": "burn", "inputs": {"ass": "render/r2.ass"}, "params": {"start": 5, "end": 15, "rev": 2}, "outputs": []}
+
+        def run(ass, rev=2):
+            jc = ThinTaskJob({"job": {**job, "render_rev": rev}}, {"render/r2.ass": ass, "render/r3.ass": ass})
+            t = {**task, "inputs": {"ass": f"render/r{rev}.ass"}, "params": {**task["params"], "rev": rev}}
+            stages.run_task(jc, job, self.work, t)
+            return jc
+        no = mock.Mock(side_effect=AssertionError("the Worker made the text check and the .ass"))
+        with mock.patch.object(bilingual_ass, "burn", burn), mock.patch.object(bilingual_ass, "ass", no), \
+                mock.patch.object(stages, "text_qa", no), mock.patch.object(stages, "current_cues", no), \
+                mock.patch.object(stages, "probe_duration", lambda f: 10.0), \
+                mock.patch.object(stages, "ensure_source", lambda job, work, jc: work / "source.mp4"):
+            jc = run(b"ASS-ONE")
+            self.assertEqual(burns, [(b"ASS-ONE", 5, 15, "render-r2.ass")])
+            stage, kw = jc.reports[-1]
+            self.assertEqual((stage, kw["ok"]), ("rendering", True))
+            self.assertEqual(kw["data"], {"render": {"rev": 2, "name": "Heartbeat-2026-12-13-sermon-fa-zhHant-1080p.mp4", "bytes": 5}})
+            self.assertTrue((self.work / "render-r2.mp4").exists() and (self.work / "render-r2.done").exists())
+            run(b"ASS-ONE", rev=3)
+            self.assertEqual(len(burns), 1, "the same .ass sent again: the earlier burn is reused")
+            self.assertTrue((self.work / "render-r3.mp4").exists())
+            jc = ThinTaskJob({"job": {**job, "render_rev": 4}}, {"render/r4.ass": b"ASS-TWO"})
+            stages.run_task(jc, job, self.work, {**task, "inputs": {"ass": "render/r4.ass"}, "params": {**task["params"], "rev": 4}})
+            self.assertEqual(len(burns), 2, "a different .ass is a new burn")
+
+    # -- dispatch
+    def test_main_runs_the_task_when_there_is_one_and_the_stage_function_when_not(self):
+        calls = []
+        jc = ThinTaskJob({"job": {"id": "j", "title": "T", "state": "fetching", "data": {}}})
+        cl = mock.Mock(job=lambda *a: jc)
+        task_f = self.work / "task.json"
+        task_f.write_text(_json.dumps({"kind": "burn", "inputs": {}, "params": {}, "outputs": []}))
+        base = ["stages.py", "fetching", "a" * 32, "3", "--base", "http://x", "--name", "n", "--workdir", str(self.work)]
+        with mock.patch.object(stages, "Client", lambda *a, **k: cl), mock.patch.object(stages, "keychain_token", lambda n: "t"), \
+                mock.patch.object(stages, "secrets_into_env", lambda: None), \
+                mock.patch.dict(stages.STAGES, {"fetching": lambda *a: calls.append("stage")}), \
+                mock.patch.dict(stages.TASKS, {"burn": lambda *a: calls.append("task")}):
+            with mock.patch.object(sys, "argv", base):
+                stages.main()
+            with mock.patch.object(sys, "argv", base + ["--task", str(task_f)]):
+                stages.main()
+            task_f.write_text(_json.dumps({"kind": "nonsense"}))
+            with mock.patch.object(sys, "argv", base + ["--task", str(task_f)]), contextlib.redirect_stdout(io.StringIO()):
+                stages.main()
+        self.assertEqual(calls, ["stage", "task"], "no task: the old stage function; a task: its kind")
+        stage, kw = jc.reports[-1]
+        self.assertFalse(kw["ok"])
+        self.assertIn("does not know the task", kw["error"])
+
+    def test_claim_sends_protocol_2_and_the_task_reaches_the_stage_child(self):
+        sent = {}
+        c = client.Client("http://x", "t")
+        c._req = lambda method, path, body=None, **kw: sent.update(body=body) or {"job": {"id": "d" * 32, "state": "resolving"}, "epoch": 4,
+                                                                               "task": {"kind": "listen_again", "params": {}}}
+        job, epoch = c.claim(True, "0.6.0")
+        self.assertEqual(sent["body"]["protocol"], 2)
+        self.assertEqual(epoch, 4)
+        c._req = lambda *a, **k: {"job": {"id": "d" * 32, "state": "fetching"}, "epoch": 1}
+        self.assertNotIn("_task", c.claim(True, "0.6.0")[0], "an older Worker sends no task")
+        with tempfile.TemporaryDirectory() as d:
+            r = bare_runner(d)
+            r.args = mock.Mock(base="http://x", name="n")
+            jc = FakeJob()
+            jc.renew = lambda: None
+            r.client = mock.Mock(job=lambda *a: jc)
+            cmds = []
+            real_popen = subprocess.Popen
+            with mock.patch.object(subprocess, "Popen", lambda cmd, **k: cmds.append(cmd) or real_popen([sys.executable, "-c", "pass"])):
+                r.run_stage(job, 4)
+                self.assertIn("--task", cmds[0])
+                jd = pathlib.Path(d) / ("d" * 32)
+                self.assertEqual(_json.loads((jd / "task.json").read_text())["kind"], "listen_again")
+                r.run_stage({"id": "d" * 32, "state": "fetching"}, 5)
+                self.assertNotIn("--task", cmds[1])
+                self.assertFalse((jd / "task.json").exists(), "a stale task is never run for a claim without one")
+
+
 if __name__ == "__main__":
     unittest.main()

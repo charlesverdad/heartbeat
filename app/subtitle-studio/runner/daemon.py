@@ -37,7 +37,7 @@ from redact import redact, safe_traceback  # noqa: E402
 import stagecache  # noqa: E402
 import payload as PL  # noqa: E402
 
-VERSION = "0.5.2"
+VERSION = "0.6.0"
 # Idle: each slot asks for work every POLL_S (two slots, so about one cheap claim every 5 s per computer).
 # "Check for work now" (SIGHUP, from the menu-bar app) and Resume wake both slots at once.
 POLL_S = 10
@@ -439,6 +439,7 @@ class Runner:
                 log.error("sweep failed\n%s", safe_traceback())
 
     def run_stage(self, job, epoch):
+        task = job.pop("_task", None) if isinstance(job, dict) else None
         jid, stage = job["id"], job["state"]
         if not isinstance(jid, str) or not JOB_ID.fullmatch(jid):
             # The id becomes a folder name: never take anything but 32 hex digits from the network.
@@ -455,6 +456,16 @@ class Runner:
             self.active.add(jid)
         cmd = [sys.executable, str(HERE / "stages.py"), stage, jid, str(epoch),
                "--base", self.args.base, "--name", self.args.name, "--workdir", str(job_dir)]
+        # A 0.6 Worker names the labour as a task: the stage child reads it from task.json (and runs
+        # nothing else); without one it runs the stage function for the state, as before 0.6.
+        task_f = job_dir / "task.json"
+        if task:
+            tmp = job_dir / "tmp-task.json"
+            tmp.write_text(json.dumps(task), encoding="utf-8")
+            tmp.replace(task_f)
+            cmd += ["--task", str(task_f)]
+        else:
+            task_f.unlink(missing_ok=True)
         child = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
         (job_dir / "stage.pid").write_text(str(child.pid))
         with self.lock:

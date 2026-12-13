@@ -110,8 +110,13 @@ class Client:
         return dest
 
     def claim(self, heavy_ok, version):
-        r = self._req("POST", "/claim", {"heavy_ok": heavy_ok, "version": version})
-        return (r["job"], r["epoch"]) if r else (None, None)
+        r = self._req("POST", "/claim", {"heavy_ok": heavy_ok, "version": version, "protocol": 2})
+        if not r:
+            return None, None
+        job = r["job"]
+        if r.get("task") and job:   # 0.6 Worker: what to do (a copy of it rides on the job dict as "_task")
+            job = {**job, "_task": r["task"]}
+        return job, r["epoch"]
 
     def expired(self):
         """Ids of jobs the Worker expired (idle too long) or purged (text deleted): their working folders can go."""

@@ -84,34 +84,58 @@ def frames(cues, video, outdir, layout, n_even, per_sheet=6, style=None):
     for j, k in enumerate(idx):
         t = (cues[k]["start"] + cues[k]["end"]) / 2
         png = outdir / f"f_{j:02d}.png"
-        # -copyts keeps full-video timestamps after the input seek, so the ASS
-        # (written in full-video time) lines up; without it the clock restarts
-        # at 0 and the frame comes out with no subtitles at all
-        subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{t:.2f}", "-copyts", "-i", str(video),
-                        "-vf", f"{bilingual_ass.ass_filter(assfile)},scale=960:-2", "-frames:v", "1", str(png)],
-                       check=True)
+        frame_png(video, assfile, t, png)
         shots.append((png, k, t))
     sheets = []
     for s in range(0, len(shots), per_sheet):
         group = shots[s:s + per_sheet]
         sheet = outdir / f"sheet_{s // per_sheet + 1}.jpg"
-        inputs = sum((["-i", str(p)] for p, _, _ in group), [])
-        n = len(group)
-        cols = 2 if n > 1 else 1
-        rows = -(-n // cols)
-        # xstack wants every slot filled; pad an odd sheet with a black frame
-        pad = rows * cols - n
-        layout_s = "|".join(f"{'+'.join(['w0'] * (i % cols)) or '0'}_{'+'.join(['h0'] * (i // cols)) or '0'}"
-                            for i in range(rows * cols))
-        fc = "".join(f"[{i}:v]" for i in range(n))
-        if pad:
-            fc = f"color=black:s=960x540:d=1[pad];" + fc + "[pad]" * pad
-        fc += f"xstack=inputs={rows * cols}:layout={layout_s}" if rows * cols > 1 else "null"
-        subprocess.run(["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", fc,
-                        "-frames:v", "1", "-q:v", "3", str(sheet)], check=True)
+        make_sheet([p for p, _, _ in group], sheet)
         sheets.append(sheet)
         for p, k, t in group:
             print(f"  {sheet.name}: cue #{k} at {t:.1f}s  " + "  ".join(f"{l}={cues[k][l]}" for l in ("zh", "fa") if l in cues[k]))
+    return sheets
+
+def frame_png(video, assfile, t, png):
+    """One frame of the video at full-video time t with the .ass (written in full-video time) burned in."""
+    # -copyts keeps full-video timestamps after the input seek, so the ASS
+    # (written in full-video time) lines up; without it the clock restarts
+    # at 0 and the frame comes out with no subtitles at all
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{t:.2f}", "-copyts", "-i", str(video),
+                    "-vf", f"{bilingual_ass.ass_filter(assfile)},scale=960:-2", "-frames:v", "1", str(png)],
+                   check=True)
+
+def make_sheet(pngs, sheet):
+    """Tile up to 6 frames, two across, into one jpg."""
+    inputs = sum((["-i", str(p)] for p in pngs), [])
+    n = len(pngs)
+    cols = 2 if n > 1 else 1
+    rows = -(-n // cols)
+    # xstack wants every slot filled; pad an odd sheet with a black frame
+    pad = rows * cols - n
+    layout_s = "|".join(f"{'+'.join(['w0'] * (i % cols)) or '0'}_{'+'.join(['h0'] * (i // cols)) or '0'}"
+                        for i in range(rows * cols))
+    fc = "".join(f"[{i}:v]" for i in range(n))
+    if pad:
+        fc = f"color=black:s=960x540:d=1[pad];" + fc + "[pad]" * pad
+    fc += f"xstack=inputs={rows * cols}:layout={layout_s}" if rows * cols > 1 else "null"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", fc,
+                    "-frames:v", "1", "-q:v", "3", str(sheet)], check=True)
+
+def frames_at(assfile, video, times, outdir, per_sheet=6):
+    """Contact sheets from a ready .ass (full-video time) at the given times (the thin runner's preview)."""
+    bilingual_ass.check_fonts()
+    outdir.mkdir(parents=True, exist_ok=True)
+    pngs = []
+    for j, t in enumerate(times):
+        png = outdir / f"f_{j:02d}.png"
+        frame_png(video, assfile, t, png)
+        pngs.append(png)
+    sheets = []
+    for s in range(0, len(pngs), per_sheet):
+        sheet = outdir / f"sheet_{s // per_sheet + 1}.jpg"
+        make_sheet(pngs[s:s + per_sheet], sheet)
+        sheets.append(sheet)
     return sheets
 
 def words(s):

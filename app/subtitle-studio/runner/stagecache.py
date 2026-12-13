@@ -25,6 +25,7 @@ DEPENDS = {
     "frames": ["source"],
     "asr": ["audio"],
     "suspects": ["asr"],
+    "alts": ["asr"],
 }
 
 
@@ -34,6 +35,7 @@ FILES = {
     "audio": ["sermon16k.wav", "audio-32k.m4a", "meta.json"],
     "asr": ["asr_en.json", "sentences.json", "sentences_marked.json"],
     "suspects": ["asr_suspects.json", "asr_review.md"],
+    "alts": ["asr_alts.json"],
 }
 
 
