@@ -348,7 +348,9 @@ function renderLinks() {
 	if (!settings.room) return;
 	const phone = `${location.origin}/${settings.room}`;
 	$('phone-url').value = phone;
-	$('shortlink').textContent = phone.replace(/^https?:\/\//, '');
+	// Break the link at the slash, not mid-word, when the side column is narrow (an iPad in landscape).
+	const [host, ...rest] = phone.replace(/^https?:\/\//, '').split('/');
+	$('shortlink').replaceChildren(host, document.createElement('wbr'), `/${rest.join('/')}`);
 	$('overlay-url').value = overlayUrl();
 	// The same options, as a FreeShow overlay file (Import → More options → Overlay).
 	const q = new URL(overlayUrl()).search;
@@ -547,7 +549,7 @@ async function listMics() {
 		const s = await navigator.mediaDevices.getUserMedia({ audio: true });
 		s.getTracks().forEach((t) => t.stop());
 	} catch {
-		$('mic-note').textContent = 'Allow microphone access in Chrome to choose an input.';
+		$('mic-note').textContent = 'Allow microphone access in the browser to choose an input.';
 		return;
 	}
 	const devices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput' && d.deviceId !== 'default' && d.deviceId !== 'communications');
@@ -558,11 +560,16 @@ async function listMics() {
 		o.textContent = d.label || `Input ${d.deviceId.slice(0, 6)}`;
 		$('mic').append(o);
 	}
-	const share = document.createElement('option');
-	share.value = SHARE;
-	share.textContent = 'Another app or tab (Zoom, YouTube…): share its audio';
-	$('mic').append(share);
-	if (settings.mic === SHARE) {
+	// Sharing another app's sound needs a desktop browser; an iPad's Safari cannot, so it is not offered there.
+	if (navigator.mediaDevices.getDisplayMedia) {
+		const share = document.createElement('option');
+		share.value = SHARE;
+		share.textContent = 'Another app or tab (Zoom, YouTube…): share its audio';
+		$('mic').append(share);
+	} else {
+		$('mic-note').textContent = 'The bar should move when someone speaks into the pulpit mic.';
+	}
+	if (settings.mic === SHARE && navigator.mediaDevices.getDisplayMedia) {
 		// Chrome only shows its share picker after a click: Start (or choosing it again) asks.
 		$('mic').value = SHARE;
 		$('mic-note').textContent = 'Start will ask which window or tab to listen to (tick its audio).';
@@ -1177,6 +1184,30 @@ function checkGuards() {
 	}
 }
 
+// An iPad (or laptop) running the console must not go to sleep mid-sermon: a sleeping screen suspends the page and
+// with it the microphone. The browser drops the lock whenever the page is hidden, so it is asked for again on return.
+let wakeLock = null;
+async function keepAwake(on) {
+	try {
+		if (!on) {
+			await wakeLock?.release();
+			wakeLock = null;
+		} else if ('wakeLock' in navigator && document.visibilityState === 'visible' && !wakeLock) {
+			wakeLock = await navigator.wakeLock.request('screen');
+			wakeLock.addEventListener('release', () => (wakeLock = null));
+		}
+	} catch {
+		wakeLock = null; // not supported, or refused (low battery): the console still works
+	}
+}
+document.addEventListener('visibilitychange', () => {
+	if (document.visibilityState !== 'visible' || !running) return;
+	keepAwake(true);
+	// iPadOS stops the microphone of a page left in the background (another app, the Home screen, a locked screen).
+	if (mediaStream && mediaStream.getAudioTracks().some((t) => t.readyState === 'ended'))
+		setState('The microphone stopped while this page was in the background. Press Stop captions, then Start captions again.');
+});
+
 async function start() {
 	if (!SDK) return setState('The Azure Speech SDK did not load.');
 	if (!settings.room) return setState('Choose a room first.');
@@ -1220,6 +1251,7 @@ async function start() {
 		sendStatus();
 		renderLinks();
 		showPaused();
+		keepAwake(true);
 	} catch (e) {
 		running = false;
 		paused = false;
@@ -1252,6 +1284,7 @@ async function stop(message, reason) {
 	current = null;
 	await closeRecognizer();
 	cleanupAudio();
+	keepAwake(false);
 	$('start').textContent = 'Start captions';
 	$('start').classList.replace('stop', 'primary');
 	$('hide').disabled = true;
