@@ -5,7 +5,7 @@
 import qrcode from '/vendor/qrcode.mjs';
 import { finalLagMs, percentile } from '/lag.mjs';
 import { RTL } from '/viewer.mjs';
-import { duration, FinalQueue, splitLong, usd, worthCorrecting } from '/pipeline.mjs';
+import { duration, FinalQueue, recognizerTargets, shapeHeard, splitLong, SPOKEN, usd, wantedLangs, worthCorrecting } from '/pipeline.mjs';
 import { initSetup } from '/setup-flow.js';
 import { getMode, initConsoleUi, READY } from '/console-ui.js';
 
@@ -35,7 +35,8 @@ const DEFAULTS = {
 	passage: '',
 	zoomUrl: '', // a Zoom meeting's caption API link (per meeting; it expires)
 	twoWayMix: false, // two-way with headphones: also capture the Zoom window (with speakers the microphone hears it)
-	twoWay: false, // Zoom both ways: this microphone plus the Zoom window, English <-> the first language, detected per sentence
+	twoWay: false, // both ways: English <-> the first language, detected per sentence (in the room, or on Zoom)
+	twoWayAt: 0, // when two-way was turned on (the Sunday console turns it back off a day and a half later)
 	notes: '', // tonight's context for the AI (the occasion, the speaker, the topic), sent with each correction
 	agc: true, // Chrome's automatic gain: a quiet desk feed otherwise reaches Azure as silence (Sydney, 2026-12-08)
 	overlay: { lines: '2', size: '54', pos: 'bottom', bg: '0', en: false, interim: true, hold: 12 },
@@ -55,6 +56,16 @@ stored.segV2 = true;
 if (stored.twoWay && !('twoWayMix' in stored)) stored.twoWayMix = true;
 const settings = { ...DEFAULTS, ...stored, overlay: { ...DEFAULTS.overlay, ...(stored.overlay || {}) } };
 const save = () => localStorage.setItem(KEY, JSON.stringify(settings));
+// Two-way is set up for one service (a funeral, a bilingual night). On the Sunday console it must not carry over to
+// the next ordinary Sunday, where it would cost English accuracy: it switches itself off 36 hours after it was turned
+// on (enough to set it up the evening before). The Zoom-class lens keeps its own settings and is left alone.
+const TWO_WAY_KEEP_MS = 36 * 3600e3;
+let twoWayExpired = false;
+if (settings.twoWay && !settings.twoWayAt) settings.twoWayAt = Date.now(); // saved before the clock existed
+if (MODE !== 'zoom' && settings.twoWay && Date.now() - settings.twoWayAt > TWO_WAY_KEEP_MS) {
+	settings.twoWay = false;
+	twoWayExpired = true;
+}
 let ui = null; // the console's chrome (console-ui.js), set at boot
 let setupFlow = null; // the guided setup (setup-flow.js)
 
@@ -182,18 +193,12 @@ let langTimer = null;
 let langRestartAt = 0;
 const LANG_RESTART_GAP_MS = 15000; // a viewer flipping languages must not keep restarting the recogniser
 function activeTargets() {
-	const offered = settings.targets;
-	if (!langCounts || force || settings.always) return offered;
-	const said = Object.values(langCounts).reduce((a, b) => a + b, 0);
-	if ((viewers || 0) > said) return offered;
 	// Zoom's language, and in two-way the language spoken back, is always needed.
-	const want = offered.filter((l) => langCounts[l] > 0 || ((settings.zoomUrl || twoWay()) && l === offered[0]));
-	return want.length ? want : offered.slice(0, 1); // English readers only: one language keeps the recogniser simple
+	return wantedLangs({ offered: settings.targets, langCounts, viewers, force, always: settings.always, keepFirst: !!(settings.zoomUrl || twoWay()) });
 }
 const targets = () => liveTargets || settings.targets;
-// Two-way: English and the first language are both spoken; Azure tells them apart sentence by sentence.
-// Spoken Chinese is recognised as Mandarin (zh-CN); its text is then converted by the translation to Traditional.
-const SPOKEN = { vi: 'vi-VN', fa: 'fa-IR', 'zh-Hant': 'zh-CN' };
+// Two-way: English and the first language are both spoken (in the room, or on Zoom); Azure tells them apart sentence
+// by sentence (SPOKEN in pipeline.mjs).
 const twoWay = () => !!(settings.twoWay && SPOKEN[settings.targets[0]]);
 const pairText = () => `English ↔ ${LANG_NAMES[settings.targets[0]] || ''}`;
 const sameSet = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
@@ -329,8 +334,28 @@ function overlayUrl({ demo = false, preview = false } = {}) {
 	return `${location.origin}/o/${settings.room}?${q}`;
 }
 
+/** What the operator is told about two-way in the room (the Sunday console's "Who speaks at the front"). */
+function roomTwoWayNote(name) {
+	return [
+		`Each sentence is recognised as English or ${name}. Phones show every line in the reader's own language: ${name} readers see ${name} sentences as said and English ones translated; English readers the other way round.`,
+		`The projector shows each line in the language it was not spoken in (${name} for English, English for ${name}). With "English underneath" on, what was said goes in small type below.`,
+		`Use the pulpit mic or desk feed as the input, as on a Sunday. While two languages are being told apart, the church's tuned English speech model can't be used, so English is a little less accurate; the names list still helps. ${name} sentences go out as heard, without the AI correction.`,
+	].join(' ');
+}
+
 function showTwoWay() {
 	const ok = !!SPOKEN[settings.targets[0]];
+	const name = LANG_NAMES[settings.targets[0]] || '';
+	// In the room: the same setting as Advanced › Zoom › Two-way, without the Zoom window.
+	const sel = $('two-way-room');
+	sel.options[1].textContent = ok ? `English and ${name}` : 'English and the first language ticked above';
+	sel.options[1].disabled = !ok;
+	sel.value = twoWay() ? 'both' : 'en';
+	$('two-way').checked = settings.twoWay;
+	$('two-way-room-note').hidden = !twoWay();
+	$('two-way-room-note').textContent = !twoWay()
+		? ''
+		: `${roomTwoWayNote(name)}${settings.twoWayMix ? ' Advanced › Zoom is set to also capture the Zoom window, so Start will ask for it: choose "English only" and then this option again to listen to the room only.' : ''}`;
 	$('two-way-mix').parentElement.hidden = !settings.twoWay;
 	$('two-way-pair').textContent = pairText();
 	$('two-way-note').textContent = !settings.twoWay
@@ -437,10 +462,26 @@ function bindSettings() {
 	$('two-way').checked = settings.twoWay;
 	$('two-way').onchange = (e) => {
 		settings.twoWay = e.target.checked;
+		if (settings.twoWay) settings.twoWayAt = Date.now();
 		save();
 		showTwoWay();
 		renderLinks();
+		ui?.refresh();
 		if (!running) openInput(); // two-way opens its sound at Start; until then the meter shows the microphone
+	};
+	// Two-way in the room: the room's normal input (pulpit mic, desk feed) hears both languages; no Zoom window.
+	$('two-way-room').onchange = (e) => {
+		settings.twoWay = e.target.value === 'both';
+		if (settings.twoWay) {
+			settings.twoWayMix = false;
+			$('two-way-mix').value = 'speakers';
+			settings.twoWayAt = Date.now();
+		}
+		save();
+		showTwoWay();
+		renderLinks();
+		ui?.refresh();
+		if (!running) openInput();
 	};
 	$('two-way-mix').value = settings.twoWayMix ? 'headphones' : 'speakers';
 	$('two-way-mix').onchange = (e) => {
@@ -506,6 +547,7 @@ function bindSettings() {
 			}
 			settings.targets = t;
 			save();
+			showTwoWay(); // the language spoken back is the first one ticked
 			renderLinks();
 			sendOffer();
 			onLangs();
@@ -730,29 +772,20 @@ async function fetchToken() {
 	return body;
 }
 
-function trOf(result) {
-	const tr = {};
-	for (const lang of targets()) {
-		const s = result.translations?.get(lang, '');
-		if (s) tr[lang] = s;
-	}
-	return tr;
-}
-
 /**
  * A result as { en, tr, src }: src is the language spoken ('en', or in two-way mode possibly the first language).
  * For a sentence spoken in the first language, `en` is its English translation and tr[lang] what was said.
  */
 function heard(result) {
-	const tr = trOf(result);
 	// The running recognizer's pair, not the settings: a language change only reaches the recognizer at its restart.
 	const pair = livePair;
-	if (!pair) return { en: result.text, tr, src: 'en' };
-	const said = SDK.AutoDetectSourceLanguageResult.fromResult(result).language || '';
-	if (!said || said.startsWith('en')) return { en: result.text, tr, src: 'en' };
-	// Chinese is heard as Simplified: keep the translation's Traditional text when there is one.
-	if (pair !== 'zh-Hant' || !tr[pair]) tr[pair] = result.text;
-	return { en: result.translations?.get('en', '') || '', tr, src: pair };
+	return shapeHeard({
+		text: result.text,
+		said: pair ? SDK.AutoDetectSourceLanguageResult.fromResult(result).language || '' : '',
+		get: (lang) => result.translations?.get(lang, '') || '',
+		pair,
+		targets: targets(),
+	});
 }
 
 async function openRecognizer() {
@@ -767,9 +800,8 @@ async function openRecognizer() {
 	const both = twoWay();
 	livePair = both ? settings.targets[0] : null;
 	liveTargets = activeTargets();
-	if (both) cfg.addTargetLanguage('en');
-	else cfg.speechRecognitionLanguage = settings.source;
-	for (const lang of liveTargets) cfg.addTargetLanguage(lang);
+	if (!both) cfg.speechRecognitionLanguage = settings.source;
+	for (const lang of recognizerTargets(liveTargets, both)) cfg.addTargetLanguage(lang);
 	// The custom model is English-only: it can't sit behind language detection.
 	if (config.customSpeechEndpointId && !both) cfg.endpointId = config.customSpeechEndpointId;
 	if (settings.strategy !== 'Default') cfg.setProperty(SDK.PropertyId.Speech_SegmentationStrategy, settings.strategy);
@@ -831,6 +863,10 @@ async function openRecognizer() {
 			tr = joinTr(last.tr, tr);
 			priv = priv || last.private;
 			held = last.held;
+		} else if (last?.holdTimer && last.session === mine) {
+			// Two-way: the other side spoke next ("Amen", then a sentence in the other language). The held fragment has
+			// no sentence to join, and the queue keeps order: holding it would hold this line back too.
+			releaseItem(last, true);
 		}
 		const item = queue.add(seg, en, tr);
 		item.session = mine;
@@ -1217,7 +1253,7 @@ async function start() {
 		// The desk feed is already mixed: openInput() switches off the browser's voice-call processing.
 		// Two-way with speakers needs the microphone: Zoom's own sound never contains the presenter.
 		if (twoWay() && !settings.twoWayMix && $('mic').value === SHARE)
-			throw new Error('two-way with speakers needs a microphone as the Audio input, not "Another app or tab"');
+			throw new Error('two languages at once needs the pulpit mic, desk feed or a microphone as the input under Sound, not "Another app or tab"');
 		if (twoWay() && settings.twoWayMix) {
 			if (!mixCtx || !displayStream) await openTwoWay();
 		} else if (!mediaStream || mixCtx || mediaStream.getAudioTracks().every((t) => t.readyState !== 'live')) await openInput();
@@ -1235,7 +1271,7 @@ async function start() {
 		$('fixed').textContent = settings.correct ? '0/0' : 'off';
 		$('lag50').textContent = '–';
 		$('summary').innerHTML = '';
-		$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = $('two-way-mix').disabled = true;
+		$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = $('two-way-mix').disabled = $('two-way-room').disabled = true;
 		// Nobody watching yet: wait for the first phone or overlay instead of paying for an empty room.
 		if (wantsAudio()) await openRecognizer();
 		else {
@@ -1256,7 +1292,7 @@ async function start() {
 		running = false;
 		paused = false;
 		await closeRecognizer();
-		$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = $('two-way-mix').disabled = false;
+		$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = $('two-way-mix').disabled = $('two-way-room').disabled = false;
 		setState(e instanceof LimitError ? e.message : `Could not start: ${e.message || e}`);
 	} finally {
 		$('start').disabled = false;
@@ -1291,7 +1327,7 @@ async function stop(message, reason) {
 	hidden = false;
 	$('hide').textContent = 'Hide from screens';
 	$('hide').classList.remove('hiding');
-	$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = $('two-way-mix').disabled = false;
+	$('mic').disabled = $('room').disabled = $('setup-open').disabled = $('two-way').disabled = $('two-way-mix').disabled = $('two-way-room').disabled = false;
 	$('headline').textContent = READY[MODE].headline;
 	ui?.setLive(false);
 	setState(message);
@@ -1400,6 +1436,7 @@ async function loadUsage() {
 	// longer opens: the Ready checklist covers the same steps (Charles, 2026-12-12). Its menu item is hidden.
 	setupFlow = initSetup({ $, settings, save, isRunning: () => running, forcedDest: () => (MODE === 'zoom' ? ['zoom'] : null), onApply: () => ui.refresh() });
 	ui.refresh();
+	if (twoWayExpired) setState('"Who speaks at the front" is back to English only: two languages was chosen more than a day ago. Choose it again under Languages to offer if today needs it.');
 	// Zoom class: opening the camera window is the last step, so it also starts the captions.
 	if (MODE === 'zoom') $('cam-link').addEventListener('click', () => !running && start());
 	await listMics();

@@ -260,6 +260,8 @@ export function initConsoleUi(ctx) {
 		$('idle-min-note').textContent = String(settings.idlemin);
 		const o = settings.overlay;
 		$('look-summary').textContent = `${o.lines} line${o.lines === '1' ? '' : 's'} · ${SIZE_NAMES[o.size] || 'custom'} text · ${LANG_NAMES[settings.targets[0]] || ''}${o.en ? ' + English' : ' only'}`;
+		// Two-way: a line spoken in the caption language shows in English instead (the overlay reads it from each line).
+		if (settings.twoWay && settings.targets[0]) $('look-summary').textContent += ` · two languages spoken: ${LANG_NAMES[settings.targets[0]]} lines show in English${o.en ? ', what was said underneath' : ''}`;
 		refreshReady();
 	}
 

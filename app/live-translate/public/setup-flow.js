@@ -66,10 +66,11 @@ export function initSetup({ $, settings, save, isRunning, forcedDest = null, onA
 		$('fs-title').textContent = projector ? 'What the projector will show' : d.includes('livestream') ? 'What the livestream will show' : 'What your students see';
 		// A Zoom link left behind with its section hidden would keep sending captions that nobody can see or stop.
 		if (!sec.zoom && settings.zoomUrl) $('zoom-clear').click();
-		// Two-way likewise: Start would ask for a Zoom window, with the tick that turns it off out of sight.
-		if (!sec.zoom && settings.twoWay) {
-			$('two-way').checked = false;
-			$('two-way').dispatchEvent(new Event('change'));
+		// Two-way's Zoom-window capture likewise: Start would ask for a Zoom window, with the choice that turns it off
+		// out of sight. Two-way itself stays: in the room it needs no Zoom ("Who speaks at the front").
+		if (!sec.zoom && settings.twoWay && settings.twoWayMix) {
+			$('two-way-mix').value = 'speakers';
+			$('two-way-mix').dispatchEvent(new Event('change'));
 		}
 		$('setup-open').textContent = done ? 'Set up again' : 'Set up';
 	}

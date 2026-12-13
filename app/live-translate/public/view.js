@@ -1,6 +1,6 @@
 // Phone view: choose a language once, then a scrolling transcript in it, newest at the bottom.
 import { loader } from '/loader.mjs';
-import { channelFromPath, LANG_LABEL, RTL, subscribe, textFor } from '/viewer.mjs';
+import { channelFromPath, LANG_LABEL, phoneLine, RTL, subscribe } from '/viewer.mjs';
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -139,13 +139,15 @@ function line(cue, cls) {
 	const main = document.createElement('p');
 	main.lang = lang;
 	main.dir = RTL.has(lang) ? 'rtl' : 'auto';
-	main.textContent = textFor(cue, lang) || (lang !== 'en' ? '…' : '');
+	// '…' when missing: not translated yet, or (two-way) Azure gave no English for a sentence in the other language.
+	const t = phoneLine(cue, lang, showEn);
+	main.textContent = t.main;
 	div.append(main);
-	if (showEn && lang !== 'en' && cue.en) {
+	if (t.under) {
 		const en = document.createElement('p');
 		en.className = 'en';
 		en.lang = 'en';
-		en.textContent = cue.en;
+		en.textContent = t.under;
 		div.append(en);
 	}
 	return div;
