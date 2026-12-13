@@ -1563,5 +1563,68 @@ class ActivityReports(unittest.TestCase):
             self.assertTrue(r.status()["paused"])
 
 
+class AzureTranscription(unittest.TestCase):
+    """Speech to text through the Worker: the default; local Whisper only when asked for."""
+
+    SEGS = [{"start": 0.96, "end": 1.6, "text": "Good morning.", "words": [
+        {"w": " Good", "s": 0.96, "e": 1.2, "p": 0.93}, {"w": " morning.", "s": 1.2, "e": 1.6, "p": 0.93}]}]
+
+    def test_azure_is_the_default_and_local_must_be_asked_for(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SUBS_ASR", None)
+            self.assertEqual(stages.asr_engine(), "azure")
+            os.environ["SUBS_ASR"] = "local"
+            self.assertEqual(stages.asr_engine(), "local")
+            os.environ["SUBS_ASR"] = "nonsense"
+            self.assertEqual(stages.asr_engine(), "azure")
+
+    def test_the_websites_answer_becomes_asr_en_json_that_sentences_read(self):
+        import sentences
+
+        class J(FakeJob):
+            def transcribe(self, vocab=()):
+                self.vocab = list(vocab)
+                return {"segments": AzureTranscription.SEGS, "model": "azure-fast-transcription:x", "seconds": 42}
+        jc = J()
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            (work / "meta.json").write_text(_json.dumps({"offset": 12.5, "audio_sec": 60}))
+            stages.transcribe_azure(jc, work, 60, ["Hebrews"])
+            got = _json.loads((work / "asr_en.json").read_text())
+            self.assertEqual(jc.vocab, ["Hebrews"])
+            self.assertEqual((got["offset"], got["engine"]), (12.5, "azure-fast-transcription:x"))
+            self.assertEqual([w["w"] for w in sentences.flatten(got)], [" Good", " morning."])
+            # Already there: not sent again (each call costs money).
+            jc.transcribe = None
+            stages.transcribe_azure(jc, work, 60, [])
+
+    def test_no_words_back_is_a_plain_failure(self):
+        class J(FakeJob):
+            def transcribe(self, vocab=()):
+                return {"segments": [], "model": "m"}
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaisesRegex(RuntimeError, "no words"):
+                stages.transcribe_azure(J(), pathlib.Path(d), 60, [])
+            self.assertFalse((pathlib.Path(d) / "asr_en.json").exists())
+
+    def test_local_asr_without_whisper_is_refused_at_start(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"SUBS_ASR": "local"}), \
+                mock.patch("importlib.util.find_spec", return_value=None):
+            self.assertTrue(any("mlx-whisper" in p for p in daemon.preflight(pathlib.Path(d))))
+
+    def test_suspects_without_whisper_mark_words_and_hear_nothing_again(self):
+        import asr_suspects, argparse
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            (work / "sentences_marked.json").write_text(_json.dumps({"offset": 0, "sentences": [
+                {"kind": "speech", "text": "Turn to Hebrews", "en": "Turn to Hebrews", "start": 1, "end": 2,
+                 "min_p": 0.3, "mean_p": 0.6, "low": [[2, "Hebrews", 0.3]]}]}))
+            with contextlib.redirect_stdout(io.StringIO()):
+                asr_suspects.main(argparse.Namespace(workdir=d, vocab="", low_p=0.45, mean_p=0.75, model=None, model2=None))
+            got = _json.loads((work / "asr_suspects.json").read_text())
+            self.assertEqual(got["suspects"]["0"]["alts"], {})
+            self.assertIn("{?Hebrews?}", (work / "asr_review.md").read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -82,6 +82,7 @@ export async function purgeJob(env, id, now, dueBefore = null) {
 		db.prepare('DELETE FROM edits WHERE job = ?').bind(id),
 		// The church computer's activity lines can quote file names and titles: text, so they go too.
 		db.prepare('DELETE FROM job_activity WHERE job = ?').bind(id),
+		db.prepare('DELETE FROM kv WHERE key = ?').bind(`asr:${id}`),
 		// Receipts keep kind, size, MD5 and state, but not the name or path (a path can carry a meeting's name).
 		// The key is unique per job because Drive receipts have a unique index on it.
 		db.prepare(`UPDATE deliveries SET key = 'deleted-' || job, ref = 'deleted' WHERE job = ?`).bind(id),

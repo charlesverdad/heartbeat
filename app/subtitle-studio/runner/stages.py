@@ -535,15 +535,57 @@ def stage_fetching(jc, job, work):
 
 # ---------------------------------------------------------------- transcribing
 
+def have_local_whisper():
+    import importlib.util
+    return importlib.util.find_spec("mlx_whisper") is not None
+
+
+def asr_engine():
+    """SUBS_ASR: 'azure' (through the website, the default: decided by Opus-5.5, pending Charles's ack)
+    or 'local' (Whisper on this Mac, needs mlx-whisper and its models)."""
+    v = os.environ.get("SUBS_ASR", "azure").strip().lower()
+    return v if v in ("azure", "local") else "azure"
+
+
+def transcribe_azure(jc, work, audio, vs):
+    """asr_en.json from Azure fast transcription, run by the Worker on the uploaded audio-32k.m4a."""
+    out = work / "asr_en.json"
+    if out.exists():
+        return
+    ACT.step(f"Sending {A.fmt_secs(audio)} of sound to Azure (through the website) to write out the English")
+    est = 30 + audio / 12   # fast transcription runs well above real time; this only paces the bar
+    with ticker(lambda s: (f"Azure is writing out the English: {A.fmt_secs(s)} so far", min(0.95, s / est)), every=10):
+        r = jc.transcribe(vs)
+    segs = r.get("segments") or []
+    if not sum(len(s.get("words") or []) for s in segs):
+        raise RuntimeError("Azure sent back no words: is there speech in this video?")
+    meta = json.loads((work / "meta.json").read_text()) if (work / "meta.json").exists() else {}
+    tmp = work / "tmp-asr_en.json"
+    tmp.write_text(json.dumps({"offset": meta.get("offset", 0.0), "prompt": "", "engine": r.get("model", "azure"),
+                               "segments": segs}, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(out)
+    ACT.step(f"Azure wrote out the English in {A.fmt_secs(r.get('seconds') or 0)}")
+
+
 def stage_transcribing(jc, job, work):
     import service
     ensure_audio(job, work, jc)
     meta = json.loads((work / "meta.json").read_text())
     audio = meta.get("audio_sec") or 0
+    vs = vocab(jc)
+    engine = asr_engine()
+    if engine == "azure" and not (work / "asr_en.json").exists():
+        try:
+            transcribe_azure(jc, work, audio, vs)
+        except ApiError as e:
+            if "asr_unconfigured" not in str(e.body) or not have_local_whisper():
+                raise
+            ACT.step("Azure speech to text is not set up on the website: using Whisper on this computer")
+            engine = "local"
     if not (work / "asr_en.json").exists():
         ACT.step(f"Listening to {A.fmt_secs(audio)} of sound and writing out the English (Whisper, on this computer)")
     with whisper_progress(audio), ticker(lambda s: (f"Writing out the English: {A.fmt_secs(s)} so far", None), every=60):
-        service.transcribe(work, vocab(jc))
+        service.transcribe(work, vs)
     ACT.step("Sending the English to the website")
     jc.put_file("asr_en.json", work / "asr_en.json", "application/json")   # so another runner can resolve
     sents = service.make_sentences(work)
@@ -563,10 +605,14 @@ def stage_resolving(jc, job, work):
     import service, provider as P
     vs = vocab(jc)
     ensure_asr(job, work, jc)
-    ensure_audio(job, work, jc)   # the suspects pass re-hears the audio
-    ACT.step("Listening again to the lines Whisper was unsure of (names and Bible words)")
+    rehear = have_local_whisper()
+    if rehear:
+        ensure_audio(job, work, jc)   # the suspects pass re-hears the audio
+        ACT.step("Listening again to the lines we were unsure of (names and Bible words)")
+    else:
+        ACT.step("Marking the words we were unsure of (no Whisper on this computer to listen again)")
     with ticker(lambda s: (f"Listening again: {A.fmt_secs(s)} so far", None), every=30):
-        sus = service.suspects(work, vs)
+        sus = service.suspects(work, vs, rehear=rehear)
     ACT.step(f"{len(sus)} lines may have a misheard word")
     sents = service.make_sentences(work)
     suggestions = {sid: {"words": v["words"]} for sid, v in sus.items()}

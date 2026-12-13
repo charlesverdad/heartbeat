@@ -434,6 +434,7 @@ render_plist() {
 		<key>SUBS_RECORDINGS</key><string>$(xml_escape "$RECORDINGS")</string>
 		<key>SUBS_DELIVER_TO</key><string>local:$(xml_escape "$OUTPUT")</string>
 		<key>SUBS_PROVIDER</key><string>worker</string>
+		<key>SUBS_ASR</key><string>local</string>
 		<key>SUBS_YOUTUBE_TRACKS</key><string>0</string>
 	</dict>
 	<key>RunAtLoad</key><true/>

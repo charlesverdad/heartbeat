@@ -189,6 +189,12 @@ class JobClient:
         and charges the job's token budget. Returns the Azure-shaped reply plus a `budget` object."""
         return self.c._req("POST", self.p + "/llm", {"epoch": self.epoch, **body}, timeout=180, retries=0)
 
+    def transcribe(self, vocab=()):
+        """Speech to text through the Worker (Azure fast transcription) of the audio-32k.m4a this job
+        already uploaded. Returns {segments, model, seconds} with segments in asr.py's shape."""
+        return self.c._req("POST", self.p + "/transcribe", {"epoch": self.epoch, "vocab": list(vocab)[:1000]},
+                           timeout=960, retries=0)
+
     def deliveries(self):
         return self.c._req("GET", self.p + "/deliveries", headers={"X-Epoch": str(self.epoch)})["deliveries"]
 

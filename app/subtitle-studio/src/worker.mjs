@@ -14,6 +14,7 @@ import * as R from './runners.mjs';
 import * as LLM from './llm.mjs';
 import * as RET from './retention.mjs';
 import * as PG from './progress.mjs';
+import * as ASR from './asr.mjs';
 
 const BASE = '/video';
 const MAX_UPLOAD = 8 * 1024 ** 3;
@@ -569,6 +570,7 @@ async function runnerApi(request, env, path, now, ctx) {
 		return json({ ok: true, rev });
 	}
 	if (rest === 'llm' && method === 'POST') return LLM.chat(request, env, runner, id, now);
+	if (rest === 'transcribe' && method === 'POST') return ASR.transcribe(request, env, runner, id, r2Key(id, 'audio-32k.m4a'), now);
 	if (rest === 'video' && method === 'POST') return D.startVideo(request, env, runner, id, now);
 	if (rest === 'video/complete' && method === 'POST') return D.completeVideo(request, env, runner, id, now);
 	const vp = /^video\/parts\/(\d{1,5})$/.exec(rest);
