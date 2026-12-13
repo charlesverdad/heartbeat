@@ -5,6 +5,7 @@
 // happens on a runner: a daemon on a church Mac that polls /video/api/runner/*.
 // See DESIGN.md and API.md.
 
+import * as PAYLOAD from './payload.mjs';
 import { verifyAccess } from './access.mjs';
 import { HttpError, json, readJson, randomId, sha256hex, safeEqual, validateStyle, checkKey, YOUTUBE_ID, DRIVE_ID, LOCAL_ID } from './util.mjs';
 import * as S from './store.mjs';
@@ -531,8 +532,15 @@ async function runnerApi(request, env, path, now, ctx) {
 		const purge = RET.purgeQuietly(env, now);
 		if (ctx?.waitUntil) ctx.waitUntil(purge);
 		else await purge;
-		return json({ ok: true, min_version: env.MIN_RUNNER_VERSION || null });
+		let payload = null;
+		try {
+			payload = await PAYLOAD.manifest(env);
+		} catch (e) {
+			console.error('payload manifest', e?.message || e); // never costs the heartbeat
+		}
+		return json({ ok: true, min_version: env.MIN_RUNNER_VERSION || null, payload });
 	}
+	if (path.startsWith('/payload/') && method === 'GET') return PAYLOAD.archive(env, decodeURIComponent(path.slice('/payload/'.length)));
 	if (path === '/self' && method === 'GET') {
 	// The installer's "is it online yet": the runner's own row, read with its own key.
 	const me = await db.prepare('SELECT name, version, last_seen FROM runners WHERE name = ?').bind(runner.name).first();

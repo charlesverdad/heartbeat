@@ -2079,5 +2079,114 @@ class Translating(unittest.TestCase):
         self.assertLess(new, old / 3)
 
 
+# ---------------------------------------------------------------- 0.6: the runner payload
+
+import payload as PL  # noqa: E402
+
+
+def make_archive(path, version, extra=(), selftest_ok=True):
+    """A payload archive whose daemon.py answers --selftest like the real one."""
+    import io, tarfile
+    body = (f'import sys\nVERSION = "{version}"\nif sys.argv[1:] == ["--selftest"]:\n'
+            + (f'    print("selftest ok {version}")\n' if selftest_ok else '    sys.exit(3)\n'))
+    with tarfile.open(path, "w:gz") as tf:
+        for name, data in [(str(PL.ENTRY), body.encode()), *extra]:
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+
+
+class Payload(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.src = self.tmp / "src.tar.gz"
+
+    def dl(self, version, dest):
+        shutil.copy(self.src, dest)
+
+    def test_install_checks_sha_and_selftest_then_points_current_at_it(self):
+        sha = make_archive(self.src, "0.6.1")
+        m = {"version": "0.6.1", "sha256": sha}
+        self.assertTrue(PL.wanted(m, "0.6.0", PL.root(self.tmp)))
+        self.assertFalse(PL.wanted(m, "0.6.1", PL.root(self.tmp)), "never the same or older")
+        self.assertFalse(PL.wanted({"version": "../x", "sha256": sha}, "0.6.0", PL.root(self.tmp)))
+        entry = PL.install(self.dl, m, self.tmp)
+        self.assertTrue(entry.is_file())
+        self.assertEqual((PL.root(self.tmp) / "current").read_text(), "0.6.1")
+
+    def test_a_wrong_sha_is_retried_later_a_failing_selftest_is_bad_for_good(self):
+        sha = make_archive(self.src, "0.6.1")
+        with self.assertRaises(ValueError):
+            PL.install(self.dl, {"version": "0.6.1", "sha256": "0" * 64}, self.tmp)
+        self.assertTrue(PL.wanted({"version": "0.6.1", "sha256": sha}, "0.6.0", PL.root(self.tmp)), "a cut-off download is not the payload's fault")
+        sha = make_archive(self.src, "0.6.2", selftest_ok=False)
+        with self.assertRaises(ValueError):
+            PL.install(self.dl, {"version": "0.6.2", "sha256": sha}, self.tmp)
+        self.assertFalse(PL.wanted({"version": "0.6.2", "sha256": sha}, "0.6.0", PL.root(self.tmp)))
+        self.assertFalse((PL.root(self.tmp) / "current").exists())
+
+    def test_archives_with_links_or_paths_outside_are_refused(self):
+        import io, tarfile
+        for bad in ("../evil.py", "/etc/evil.py"):
+            with tarfile.open(self.src, "w:gz") as tf:
+                ti = tarfile.TarInfo(bad)
+                ti.size = 1
+                tf.addfile(ti, io.BytesIO(b"x"))
+            with self.assertRaises(ValueError):
+                PL.safe_extract(self.src, self.tmp / "x")
+        with tarfile.open(self.src, "w:gz") as tf:
+            ti = tarfile.TarInfo("link")
+            ti.type, ti.linkname = tarfile.SYMTYPE, "/etc/passwd"
+            tf.addfile(ti)
+        with self.assertRaises(ValueError):
+            PL.safe_extract(self.src, self.tmp / "y")
+        self.assertFalse((self.tmp.parent / "evil.py").exists())
+
+    def test_bootstrap_switches_only_to_a_newer_good_payload_and_gives_up_after_three_starts(self):
+        sha = make_archive(self.src, "0.6.1")
+        PL.install(self.dl, {"version": "0.6.1", "sha256": sha}, self.tmp)
+        calls = []
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SUBS_PAYLOAD", None)
+            self.assertIsNone(PL.bootstrap(self.tmp, "0.6.1", ["daemon.py"], execv=lambda *a: calls.append(a)), "a .dmg as new wins")
+            for _ in range(PL.MAX_STARTS):
+                os.environ.pop("SUBS_PAYLOAD", None)
+                self.assertIsNotNone(PL.bootstrap(self.tmp, "0.6.0", ["daemon.py", "--name", "mini"], execv=lambda *a: calls.append(a)))
+            self.assertEqual(calls[0][1][-2:], ["--name", "mini"])
+            os.environ.pop("SUBS_PAYLOAD", None)
+            self.assertIsNone(PL.bootstrap(self.tmp, "0.6.0", ["daemon.py"], execv=lambda *a: calls.append(a)), "never reached the website: bad")
+            self.assertEqual(len(calls), PL.MAX_STARTS)
+            self.assertIn("0.6.1", PL._bad(PL.root(self.tmp)))
+
+    def test_healthy_resets_the_start_count(self):
+        sha = make_archive(self.src, "0.6.1")
+        PL.install(self.dl, {"version": "0.6.1", "sha256": sha}, self.tmp)
+        with mock.patch.dict(os.environ, {"SUBS_PAYLOAD": ""}, clear=False):
+            os.environ.pop("SUBS_PAYLOAD")
+            PL.bootstrap(self.tmp, "0.6.0", ["d"], execv=lambda *a: None)
+            PL.healthy(self.tmp)
+            self.assertFalse((PL.root(self.tmp) / "0.6.1" / ".starts").exists())
+
+    def test_the_daemon_updates_only_between_tasks(self):
+        sha = make_archive(self.src, "9.0.0")
+        r = daemon.Runner.__new__(daemon.Runner)
+        r.workdir, r.lock, r.stop = self.tmp, threading.Lock(), threading.Event()
+        r.updating, r.slots_busy, r.active, r.children = threading.Event(), 0, {"job"}, set()
+        r.client = mock.Mock()
+        r.client.payload = self.dl
+        r.pending_payload = {"version": "9.0.0", "sha256": sha}
+        execs = []
+        self.assertFalse(r.maybe_update(wait_s=0, execv=lambda *a: execs.append(a)), "a task is running")
+        self.assertFalse(r.updating.is_set())
+        r.active = set()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            self.assertTrue(r.maybe_update(wait_s=0, execv=lambda *a: execs.append(a)))
+            self.assertEqual(os.environ.get("SUBS_PAYLOAD"), "9.0.0")
+        self.assertTrue(execs[0][1][2].endswith(str(PL.ENTRY)))
+        self.assertTrue(r.stop.is_set(), "the old daemon stopped its threads first")
+
+
 if __name__ == "__main__":
     unittest.main()

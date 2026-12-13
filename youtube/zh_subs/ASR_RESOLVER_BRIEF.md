@@ -71,7 +71,8 @@ ask only when it really matters. Give every line marked `**` a `decision`:
   applied without asking and listed for a quick skim, so be honest.
 - `ask`: you are **not** sure which reading is right **and** the choice changes
   the meaning: a name, a number, a verse reference, a negation, a claim about
-  God or the Bible. Give `options`. A doubt that changes nothing important
+  God or the Bible. Give `options`: 2 or 3 complete replacement lines, and a
+  one-line `why`. A doubt that changes nothing important
   (filler, a small word, spelling of a common word) is `keep`, or `fix` if sure.
 
 `meaning_changes` is true when the readings would say materially different

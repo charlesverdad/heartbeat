@@ -3,7 +3,7 @@
 The token is read from the keychain by this process, so it never appears in argv,
 a file or a log line.
 """
-import json, subprocess, time, urllib.error, urllib.request
+import json, shutil, subprocess, time, urllib.error, urllib.parse, urllib.request
 
 KEYCHAIN_SERVICE = "heartbeat-subtitle-runner"
 UA = "heartbeat-subtitle-runner/1"
@@ -100,6 +100,14 @@ class Client:
     # -- runner-wide
     def heartbeat(self, **info):
         return self._req("POST", "/heartbeat", info)
+
+    def payload(self, version, dest):
+        """Download the runner payload archive (0.6) to dest; payload.install checks its sha256."""
+        req = urllib.request.Request(f"{self.base}/payload/{urllib.parse.quote(version)}",
+                                     headers={"Authorization": self._auth, "User-Agent": UA})
+        with self._open(req, timeout=600) as res, open(dest, "wb") as out:
+            shutil.copyfileobj(res, out, 1 << 20)
+        return dest
 
     def claim(self, heavy_ok, version):
         r = self._req("POST", "/claim", {"heavy_ok": heavy_ok, "version": version})
