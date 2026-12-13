@@ -40,6 +40,10 @@ export async function route(request, env, ctx, now = Date.now()) {
 	const url = new URL(request.url);
 	let path = url.pathname;
 	if (path !== BASE && !path.startsWith(BASE + '/')) throw new HttpError(404, 'not found');
+	// The home page links to /video; the pages and their relative scripts live under /video/.
+	if (path === BASE && (request.method === 'GET' || request.method === 'HEAD')) {
+		return new Response(null, { status: 301, headers: { location: BASE + '/' + url.search } });
+	}
 	path = path.slice(BASE.length) || '/';
 
 	// The runner area is the exact root and everything under it: runner token or 404, never the
