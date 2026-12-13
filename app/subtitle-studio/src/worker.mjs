@@ -63,6 +63,17 @@ export async function route(request, env, ctx, now = Date.now()) {
 		}
 		return pageApi(request, env, path.slice(4), who, now);
 	}
+	// The Mac app (scripts/build-mac-app.sh, uploaded by scripts/publish-mac-app.sh): too big for static
+	// assets (25 MiB a file), so it lives in R2 under app/, which no retention rule touches.
+	if (path === '/runner/SubtitleStudio.dmg' && (request.method === 'GET' || request.method === 'HEAD')) {
+		const res = await serveObject(env, MAC_APP_KEY, request);
+		const h = new Headers(res.headers);
+		h.set('content-type', 'application/x-apple-diskimage');
+		h.set('content-disposition', 'attachment; filename="Subtitle Studio.dmg"');
+		h.set('cache-control', 'no-store');
+		h.set('x-content-type-options', 'nosniff');
+		return new Response(request.method === 'HEAD' ? null : res.body, { status: res.status, headers: h });
+	}
 	if (env.ASSETS) {
 		// Pages: /video/ -> /video/index.html etc. Assets live under public/video/.
 		const assetUrl = new URL(url);
@@ -74,6 +85,8 @@ export async function route(request, env, ctx, now = Date.now()) {
 }
 
 const m = (path, re) => path.match(re);
+
+export const MAC_APP_KEY = 'app/SubtitleStudio.dmg';
 
 /** The installer and the runner bundle: a download, never cached, never sniffed into something else. */
 function downloadOf(res, path) {

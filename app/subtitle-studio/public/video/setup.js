@@ -98,7 +98,7 @@ export async function mountSetup(root) {
 			drawKey();
 		});
 		keyBox.replaceChildren(
-			h('div', { class: 'note' }, h('div', { class: 'grow' }, h('b', { text: `Key for “${shown.name}”` }), h('span', { text: 'This is the only time it is shown. Copy it now and paste it into the installer when it asks. If you lose it, revoke it and make a new one.' }))),
+			h('div', { class: 'note' }, h('div', { class: 'grow' }, h('b', { text: `Key for “${shown.name}”` }), h('span', { text: 'This is the only time it is shown. Copy it now and paste it into the Subtitle Studio app (or the old installer) when it asks. If you lose it, revoke it and make a new one.' }))),
 			h('div', { class: 'copyline' }, field, copy),
 			h('div', { class: 'row' }, done),
 		);
@@ -146,17 +146,30 @@ export async function mountSetup(root) {
 					h(
 						'section',
 						{ class: 'panel', 'aria-labelledby': 's2' },
-						h('h2', { id: 's2', text: '2. Download the installer' }),
-						h('p', { class: 'sub', text: 'Do this on the church computer. Everything it needs is inside this one file.' }),
-						h('div', { class: 'row' }, h('a', { class: 'btn primary', href: '/video/runner/install.command', download: 'install.command' }, 'Download the installer')),
+						h('h2', { id: 's2', text: '2. Install the Subtitle Studio app' }),
+						h('p', { class: 'sub', text: 'Do this on the church computer. Everything it needs is inside the app: nothing else is installed.' }),
+						h('div', { class: 'row' }, h('a', { class: 'btn primary', href: '/video/runner/SubtitleStudio.dmg', download: 'Subtitle Studio.dmg' }, 'Download Subtitle Studio')),
 						h('ol', { class: 'steps-list' },
+							h('li', {}, 'Open ', h('b', { text: 'Subtitle Studio.dmg' }), ' from the Downloads folder, and drag ', h('b', { text: 'Subtitle Studio' }), ' onto ', h('b', { text: 'Applications' }), '.'),
+							h('li', {}, 'Open it from Applications. The first time, macOS says it can’t check the app: click ', h('b', { text: 'Done' }), ', then open ', h('b', { text: 'System Settings › Privacy & Security' }), ', scroll down and click ', h('b', { text: 'Open Anyway' }), ' next to Subtitle Studio. You only do this once.'),
+							h('li', {}, 'A captions icon appears in the menu bar at the top of the screen, and it asks for the key: paste the key from step 1 and click Save. (Later: menu › Set runner key….)'),
+							h('li', {}, 'From the same menu, choose the ', h('b', { text: 'Recordings folder' }), ' and the ', h('b', { text: 'Finished videos folder' }), ', and tick ', h('b', { text: 'Start at login' }), '.'),
+							h('li', {}, 'The menu says “Online, waiting for work” and this page shows the computer as On. While it works, the menu shows how far along the video is; ', h('b', { text: 'Show log…' }), ' shows every step.'),
+						),
+						h('p', { class: 'hint', text: 'To update: download it again and replace the app in Applications. To remove it: Quit from its menu and move it to the Bin.' }),
+						h('details', { class: 'oldway' },
+							h('summary', { text: 'The old way: the Terminal installer (install.command)' }),
+							h('p', { class: 'sub', text: 'Still works, and keeps Whisper on the computer instead of Azure. It installs Homebrew tools and a background service.' }),
+							h('div', { class: 'row' }, h('a', { class: 'btn', href: '/video/runner/install.command', download: 'install.command' }, 'Download the old installer')),
+							h('ol', { class: 'steps-list' },
 							h('li', {}, 'Open the Downloads folder and double-click ', h('b', { text: 'install.command' }), '. A Terminal window opens.'),
 							h('li', {}, 'If macOS says it can’t be opened because it is from the internet: ', h('b', { text: 'right-click the file, choose Open, then Open again' }), '. You only do this once.'),
 							h('li', {}, 'If it says “permission denied” instead, open Terminal and paste this line: ', h('span', { class: 'copyline' }, h('code', { text: cmd }), copyCmd)),
 							h('li', {}, 'It explains each step and asks before installing anything. It asks for the key from step 1 (nothing shows as you paste: that is normal), where recordings are, and where finished videos should be saved.'),
 							h('li', {}, 'At the end it says “online” and this page shows the computer as On.'),
+							),
+							h('p', { class: 'hint', text: 'The first run downloads the speech models (a few gigabytes), so allow a while. Running the installer again updates it and keeps the key. To remove everything: run it with --uninstall. Don’t run both the app and the old installer on one computer.' }),
 						),
-						h('p', { class: 'hint', text: 'The first run downloads the speech models (a few gigabytes), so allow a while. Running the installer again updates it and keeps the key. To remove everything: run it with --uninstall.' }),
 					),
 				),
 				h(

@@ -481,8 +481,16 @@ class Runner:
         signal.signal(signal.SIGINT, self.shutdown)
         signal.signal(signal.SIGUSR1, lambda *_: (self.paused.set(), log.info("paused: no new work is taken")))
         signal.signal(signal.SIGUSR2, lambda *_: (self.paused.clear(), log.info("resumed")))
+        if os.environ.get("SUBS_START_PAUSED") == "1":   # the menu-bar app remembers Pause across restarts
+            self.paused.set()
         threading.Thread(target=self.status_loop, daemon=True).start()
+        # Started by the menu-bar app: stop with it, even if it crashed and could not say so.
+        parent = os.environ.get("SUBS_PARENT_PID", "")
         while not self.stop.is_set():
+            if parent.isdigit() and os.getppid() != int(parent):
+                log.info("the Subtitle Studio app has gone: stopping")
+                self.shutdown()
+                break
             self.stop.wait(1)
 
 

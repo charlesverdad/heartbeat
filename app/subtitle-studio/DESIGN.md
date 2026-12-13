@@ -642,3 +642,39 @@ in the same fenced batch as the report; deleted by the 30-day purge, because a l
 A rolling status becomes a list line at most every 30 s, so a long download does not push the steps out.
 
 If the shares turn out wrong for real services, change `STAGE_WEIGHTS` only (its test checks they add up to 100).
+
+## The Mac app (2026-12-13; decided by Opus-5.5, pending Charles's acknowledgement)
+
+Charles wanted one .dmg with everything in it, nothing installed into the system, and a visible menu-bar icon instead of a
+hidden service. The church has no Apple developer account.
+
+- **Shape.** A small native Swift menu-bar app (`macapp/main.swift`, LSUIElement: no Dock icon) that owns the runner: it starts
+  `runner/daemon.py` with the bundled Python as its child, restarts it if it stops (at most 5 times in 10 minutes), stops it
+  on Quit, and the runner stops by itself if the app dies (`SUBS_PARENT_PID`). It holds an idle-sleep assertion while the
+  runner runs (the old installer used `caffeinate -i`). No launchd plist: Start at login is `SMAppService.mainApp`, which shows in
+  System Settings › General › Login Items.
+- **Why not SwiftUI/Electron/py2app.** AppKit's NSStatusItem needs no Xcode project and builds with `swiftc` in one step;
+  Electron would add 200 MB; py2app would tie the UI to the runner's Python.
+- **What is inside** (`Contents/Resources`): python-build-standalone CPython 3.13.18 (relocatable; 3.13 rather than 3.15 so
+  every wheel exists), yt-dlp[default] 2026.12.12 and opencc (pinned), deno 2.9.9 (yt-dlp's YouTube JavaScript), static
+  arm64 ffmpeg/ffprobe 9.1 from martin-riedl.de (with libass; the build refuses one without), the runner bundle exactly as
+  `install.command` ships it, and the burn fonts. Every download is pinned by SHA-256. Python is byte-compiled at build time
+  and `PYTHONDONTWRITEBYTECODE=1` at run time, because a signed bundle must not change.
+- **Signing.** Ad hoc (`codesign -s -`), every Mach-O then the app. First open: System Settings › Privacy & Security › Open
+  Anyway. A Developer ID and notarisation would remove that step if the church ever gets an account.
+- **The key** never touches argv or a file: "Set runner key…" pipes `add-generic-password` into `/usr/bin/security -i` (as
+  install.command does), so the runner's `security find-generic-password` reads it without a prompt. The runner's name (not
+  secret) is kept in the app's preferences.
+- **Status.** The runner writes `~/Library/Application Support/Subtitle Studio/runner-status.json` every 2 s (online, paused,
+  problem, and per job: title, stage, the website's whole-job `overall`, the live line). The menu shows it; the icon shows the
+  % while a job runs. Show log… tails `~/Library/Logs/Subtitle Studio/runner.log` (rotated at 5 MB).
+- **Speech to text: Azure through the Worker, by default.** The app ships no Whisper (mlx and its models are several GB and
+  tie the app to one Python). `POST /api/runner/jobs/:id/transcribe` sends the 32 kbps sound already in R2 to Azure AI Speech
+  fast transcription with the Worker's key and the church word list as a phrase list; the answer is turned into asr.py's
+  segments so nothing downstream changes. Costs: Azure's per-hour speech price for about 1.5 h a week; at most 3 calls a
+  job. Trade-off: Azure gives a confidence per phrase, not per word, and nothing re-hears unsure lines, so the English check
+  has fewer pointers to likely mistakes; the AI resolver still runs. `SUBS_ASR=local` (what install.command sets) keeps Whisper.
+  Unverified until the first real run: fast transcription in australiaeast, and how long a 90-minute file takes (the Worker
+  waits up to 15 minutes).
+- **Download.** 232 MB is over the Worker's 25 MiB asset limit, so the .dmg lives in R2 (`app/SubtitleStudio.dmg`, no lifecycle
+  rule) and `/video/runner/SubtitleStudio.dmg` serves it behind Access. `scripts/publish-mac-app.sh` uploads it.

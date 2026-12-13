@@ -176,3 +176,36 @@ Charles: "i want to see logs. right now i just see a bar moving saying it's gett
       open-by-default "What the church computer is doing" list (newest first) on the three progress screens.
 - [x] Tests: Worker 122 (node; 6 new), runner 100 (10 new), pipeline 308. Checked in a browser against a local Worker.
 Deploy: `deploy.sh` (applies `0009`). Runners update by downloading again.
+
+## One bar for the whole job (2026-12-13, Opus-5.5; asked for by Charles)
+
+- [x] `src/progress.mjs` `STAGE_WEIGHTS` (the only copy): fetching 33, transcribing 20, resolving 7, translating 12, building 6,
+      rendering 19, delivering 3. The Worker adds `overall` and `waiting_on` to every job; the pages show "37% of the whole job ·
+      Downloading the video: 1.0 of 1.2 GB, at 7.9 MB/s, about 20 s left", and say "Waiting for you" / "Waiting for the church
+      computer to pick this up" instead of a moving bar. DESIGN.md "Progress".
+- [x] The runner keeps `status.json` per job (title, stage, overall, live line) and the daemon writes `runner-status.json` every
+      2 s and pauses on SIGUSR1 / resumes on SIGUSR2, for the menu-bar app.
+
+## Subtitle Studio.app and Azure transcription (2026-12-13, Opus-5.5; pending Charles's ack)
+
+Charles: "i prefer a single dmg package that has everything we need. transcription can also be via azure api if needed" and
+"background service can be installed too, but make it visible, like adding a toolbar icon in the top bar."
+
+- [x] `POST /api/runner/jobs/:id/transcribe`: Azure fast transcription through the Worker (the Mac holds no key). Uses the
+      existing `speech-hb-live-translate` resource (terraform/live-translate; no new terraform). `AZURE_SPEECH_REGION`
+      australiaeast in wrangler.jsonc; key via `deploy.sh --secret`. The runner's default (`SUBS_ASR=azure`); `install.command`
+      sets `SUBS_ASR=local` so the old install keeps Whisper. Without Whisper the suspects pass marks unsure words but cannot
+      listen again (no `alts`).
+- [x] `macapp/main.swift` + `scripts/build-mac-app.sh` -> `dist/Subtitle Studio.dmg` (232 MB): menu-bar app (LSUIElement) that
+      runs the bundled runner as its child (stops with it, even after a crash: `SUBS_PARENT_PID`), with status and the
+      whole-job %, Show log…, website, Recordings folder…, Finished videos folder…, Set runner key… (`security -i` on stdin),
+      Start at login (SMAppService), Pause/Resume, Quit. Bundles python-build-standalone 3.13.18, yt-dlp 2026.12.12, deno 2.9.9,
+      ffmpeg/ffprobe 9.1 (static arm64, libass), fonts. Ad-hoc signed.
+- [x] Setup page: the .dmg download and its steps; `install.command` folded under "The old way".
+- [x] `scripts/publish-mac-app.sh` uploads the .dmg to R2 `app/` (not run).
+- [x] Tests: Worker 134, runner 107, pipeline 308. Built the .dmg locally; the app launched (no key, so no runner) and was
+      stopped; the bundled runner ran with a fake key against an unreachable site, wrote its status file, paused and stopped.
+- [ ] Not yet tried: a real Azure transcription (needs `deploy.sh --secret`), Start at login with an ad-hoc signature, a real
+      job end to end from the app.
+
+Deploy (Charles's OK): `deploy.sh --secret` (sets AZURE_SPEECH_KEY), then `scripts/build-mac-app.sh && scripts/publish-mac-app.sh`.
