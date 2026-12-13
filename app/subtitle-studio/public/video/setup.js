@@ -13,6 +13,44 @@ const ago = (ms) => {
 };
 
 export async function mountSetup(root) {
+	// The church word list (names and church words Whisper and the AI are told about). Added from
+	// "Change it everywhere" on the English check; removed here (0.5.2).
+	const wordsList = h('ul', { class: 'fixes' });
+	const wordsWell = h('section', { class: 'well', 'aria-labelledby': 'cw' }, h('h2', { id: 'cw', text: 'Church word list' }), h('p', { class: 'hint', text: 'Names and church words that Whisper and the AI are told about. A wrong one makes every video worse: remove it here.' }), wordsList);
+	async function loadWords() {
+		let words;
+		try {
+			words = (await api('GET', '/words')).words || [];
+		} catch (e) {
+			return wordsList.replaceChildren(h('li', { class: 'hint', text: say(e) }));
+		}
+		if (!words.length) return wordsList.replaceChildren(h('li', { class: 'hint', text: 'No words yet.' }));
+		wordsList.replaceChildren(
+			...words.map((w) => {
+				const btn = h('button', { type: 'button', class: 'link' }, 'Remove');
+				btn.addEventListener('click', async () => {
+					if (btn.dataset.sure !== '1') return void ((btn.dataset.sure = '1'), (btn.textContent = 'Remove it?'));
+					btn.disabled = true;
+					try {
+						await api('DELETE', `/words/${w.id}`);
+						toast(`Removed “${w.to_text}” from the word list.`);
+						loadWords();
+					} catch (e) {
+						btn.disabled = false;
+						toast(say(e), true);
+					}
+				});
+				return h(
+					'li',
+					{},
+					w.from_text ? [h('span', { text: w.from_text }), h('span', { 'aria-label': 'becomes', text: '→' })] : null,
+					h('b', { text: w.to_text }),
+					h('span', { class: 'n', text: `${w.added_by || ''}, ${ago(w.at)}` }),
+					btn,
+				);
+			}),
+		);
+	}
 	let data = { runners: [], min_version: null, max_runners: 5 };
 	let loadError = null;
 	let shown = null; // { name, token } until the person leaves or dismisses it
@@ -188,12 +226,14 @@ export async function mountSetup(root) {
 					'aside',
 					{},
 					h('section', { class: 'well', 'aria-label': 'Church computers' }, h('h2', { text: 'Church computers' }), list, data.min_version ? h('p', { class: 'hint', text: `Newest required version: ${data.min_version}.` }) : null, err),
+					wordsWell,
 					h('a', { class: 'btn', href: '#/' }, 'Back to the start'),
 				),
 			),
 		),
 	);
 	await load();
+	loadWords();
 	timer = setInterval(() => !document.hidden && load(), 15000);
 
 	return {

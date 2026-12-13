@@ -1430,10 +1430,16 @@ def test_provider():
               got == full and [s["id"] for s in st.asked[1]["sentences"]] == ["s0002"], st.asked[1])
         check("the retry keeps the context and the same system prompt",
               st.asked[1]["context_before"] == ["Earlier line."] and st.systems[0] == st.systems[1])
-        st = Stub([{"s0001": "一"}, {}, {}, {"s0002": "never asked a 4th time"}])
+        st = Stub([{"s0001": "一"}, {}, {}, {}, {}, {"s0002": "never asked a 3rd round"}])
         got = P.translate_batch(st, "zh", _batch(3), brief, gloss)
-        check("at most 2 retries (3 calls), then the hole is left for the caller to see",
-              got == {"s0001": "一"} and len(st.asked) == 3, (got, len(st.asked)))
+        check("a few missing lines are asked for one by one, plainly told, at most 2 rounds; then the hole is left",
+              got == {"s0001": "一"} and len(st.asked) == 5
+              and all(len(a["sentences"]) == 1 and "Right?" in a["instruction"] for a in st.asked[1:]), (got, len(st.asked)))
+        many = _batch(14)
+        st = Stub([{}, {x["sid"]: "好" for x in many["sentences"]}])
+        got = P.translate_batch(st, "zh", many, brief, gloss)
+        check("a whole lost part is asked for again as a part, not line by line",
+              len(got) == 14 and len(st.asked) == 2 and len(st.asked[1]["sentences"]) == 14, len(st.asked))
         fenced = json.dumps({"translations": [{"id": "s0001", "zh": "一",
                                                "en_head": " ".join(_batch(1)["sentences"][0]["en"].split()[:3])}]},
                             ensure_ascii=False)
@@ -1449,10 +1455,10 @@ def test_provider():
             {"id": "s0001", "zh": "一", "en_head": head(0)},
             {"id": "s0002", "zh": "三", "en_head": head(2)},
             {"id": "s0003", "zh": "?", "en_head": "Something else entirely"}]})
-        st = Stub([shifted, {"s0002": "二", "s0003": "三"}])
+        st = Stub([shifted, {"s0002": "二"}, {"s0003": "三"}])
         got = P.translate_batch(st, "zh", _batch(3), brief, gloss)
         check("a reply shifted by a line is caught by en_head and those ids are asked again",
-              got == full and [x["id"] for x in st.asked[1]["sentences"]] == ["s0002", "s0003"], (got, st.asked[1:]))
+              got == full and [[x["id"] for x in a["sentences"]] for a in st.asked[1:]] == [["s0002"], ["s0003"]], (got, st.asked[1:]))
         check("en_head is lenient on case and punctuation, strict on words",
               P.head_matches("Grace, it's free!", "GRACE it's") and not P.head_matches("Grace, it's free!", "grace is")
               and not P.head_matches("Grace is free", "") and P.head_matches("", "anything"))

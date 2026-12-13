@@ -1989,5 +1989,95 @@ class CacheMenu(unittest.TestCase):
             self.assertEqual(r.cache_info(), {"bytes": 1000, "jobs": 1})
 
 
+# ---------------------------------------------------------------- 0.5.2: translation that never fails on a gap, and fast
+
+class TimedProvider:
+    """A fake upstream: each call takes OVERHEAD + PER_LINE * lines (scaled by SCALE), and leaves out
+    any line whose English is in `skip`. Calibrated on production 2026-12-13: 854 lines took ~6 min
+    per language in 80-line parts one after another (~34 s a part)."""
+    OVERHEAD, PER_LINE, SCALE = 10.0, 0.30, 0.002
+
+    def __new__(cls, skip=()):
+        import provider as P
+
+        class Prov(P.Provider):
+            server_metered = True
+
+            def __init__(self):
+                super().__init__()
+                self.calls, self.lock, self.live, self.peak = [], threading.Lock(), 0, 0
+                self.call_kind = None
+
+            def complete(self, system, user, max_tokens=0):
+                req = _json.loads(user)
+                lang = "zh" if '"lang": "zh"' in system or "Chinese" in system[-400:] else "fa"
+                with self.lock:
+                    self.live += 1
+                    self.peak = max(self.peak, self.live)
+                    self.calls.append((len(req["sentences"]), req.get("instruction")))
+                time.sleep((cls.OVERHEAD + cls.PER_LINE * len(req["sentences"])) * cls.SCALE)
+                with self.lock:
+                    self.live -= 1
+                out = [{"id": s["id"], "zh": "譯", "fa": "ترجمه", "en_head": " ".join(s["en"].split()[:3])}
+                       for s in req["sentences"] if s["en"] not in skip]
+                return _json.dumps({"translations": out})
+        return Prov()
+
+
+class TrJob(FakeUsageJob):
+    def __init__(self, n, langs=("fa", "zh"), texts=None):
+        sents = [{"sid": f"s{i:04d}", "start": i * 3, "end": i * 3 + 2, "kind": "speech",
+                  "text": (texts or {}).get(i, f"Line number {i} of the sermon."), "hash": f"h{i}"} for i in range(1, n + 1)]
+        job = {"langs": list(langs)}
+        super().__init__(ex={"job": job, "todo": {l: [s["sid"] for s in sents] for l in langs}, "sentences": sents})
+        self.put = {l: {} for l in langs}
+
+    def put_translations(self, lang, items):
+        for it in items:
+            self.put[lang][it["sid"]] = it["text"]
+
+
+def run_translating(jc, prov, parallel=None, batch=None):
+    patches = [mock.patch.object(stages, "provider", lambda *_a: prov), mock.patch.object(stages, "to_traditional", lambda t: t)]
+    if parallel:
+        patches.append(mock.patch.object(stages, "PARALLEL", parallel))
+    if batch:
+        patches.append(mock.patch.object(stages, "BATCH", batch))
+    with contextlib.ExitStack() as st:
+        for p in patches:
+            st.enter_context(p)
+        t = time.monotonic()
+        stages.stage_translating(jc, jc.ex["job"], pathlib.Path(tempfile.gettempdir()))
+        return (time.monotonic() - t) / TimedProvider.SCALE
+
+
+class Translating(unittest.TestCase):
+    def test_a_line_the_model_never_translates_does_not_fail_the_job(self):
+        jc = TrJob(30, langs=("zh",), texts={7: "Right?", 19: "Right?"})
+        prov = TimedProvider(skip={"Right?"})
+        run_translating(jc, prov)
+        stage, kw = jc.reports[-1]
+        self.assertEqual((stage, kw["ok"]), ("translating", True))
+        self.assertEqual(kw["data"]["untranslated"], {"zh": ["s0007", "s0019"]})
+        self.assertEqual(len(jc.put["zh"]), 28)
+        singles = [c for c in prov.calls if c[1]]
+        self.assertEqual(len(singles), 4, "each missing line asked alone, twice")
+        self.assertTrue(all(n == 1 and "Right?" in note for n, note in singles))
+        self.assertEqual(prov.call_kind, "translate")
+
+    def test_two_languages_of_a_long_sermon_translate_in_parallel_parts(self):
+        old = run_translating(TrJob(854), TimedProvider(), parallel=1, batch=80)   # as production ran it
+        prov = TimedProvider()
+        jc = TrJob(854)
+        new = run_translating(jc, prov)
+        self.assertEqual({l: len(v) for l, v in jc.put.items()}, {"fa": 854, "zh": 854})
+        self.assertLessEqual(prov.peak, stages.PARALLEL)
+        self.assertEqual(sorted(n for n, _ in prov.calls), [212] * 2 + [214] * 6, "4 even parts per language: two full rounds")
+        print(f"\n[timing] 854 lines x 2 languages, fake upstream {TimedProvider.OVERHEAD:g} s + {TimedProvider.PER_LINE:g} s/line:"
+              f" before {old / 60:.1f} min (80-line parts, one at a time), now {new / 60:.1f} min"
+              f" (~{stages.BATCH}-line parts, {stages.PARALLEL} in flight)", file=sys.stderr)
+        self.assertLess(new, old / 3)
+
+
 if __name__ == "__main__":
     unittest.main()

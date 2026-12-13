@@ -240,6 +240,13 @@ def head_matches(en, head):
         return True                              # nothing to compare against
     return 1 <= len(h) <= 5 and e[:len(h)] == h
 
+# Lines missing after the first answer are asked for one by one when there are at most this many.
+ALONE_MAX = 10
+ONE_LINE = ("Translate this one sentence. It is short, but it still needs a translation: an interjection or a "
+            "tag question such as \"Right?\", \"Amen.\" or \"Isn't it?\" is translated too. Reply with the same JSON "
+            "object, with exactly this one item in translations.")
+
+
 def translate_batch(provider, lang, batch, brief, glossary, max_retries=2):
     """Translate one batch -> {sid: text}.
 
@@ -258,21 +265,33 @@ def translate_batch(provider, lang, batch, brief, glossary, max_retries=2):
               "en": s["en"]} for s in batch["sentences"]]
     ask = {s["id"]: s["en"] for s in items}
     got = {}
-    for _ in range(1 + max_retries):
-        todo = [s for s in items if s["id"] not in got]
-        if not todo:
-            break
+
+    def attempt(todo, note=None):
         payload = {k: v for k, v in batch.items() if k.startswith("context_")}
+        if note:
+            payload["instruction"] = note
         payload["sentences"] = todo
         try:
             obj = _json_object(provider.complete(system, json.dumps(payload, ensure_ascii=False)))
         except ValueError:                       # bad JSON: counts as an attempt, nothing kept
-            continue
+            return
         for t in obj.get("translations") or []:
             sid, text = t.get("id"), t.get(lang)
             if (sid in ask and sid not in got and isinstance(text, str) and text.strip()
                     and head_matches(ask[sid], t.get("en_head"))):
                 got[sid] = text.strip()
+
+    attempt(items)
+    for _ in range(max_retries):
+        todo = [s for s in items if s["id"] not in got]
+        if not todo:
+            break
+        if len(todo) > ALONE_MAX:                # a lost part: ask for it again as a part
+            attempt(todo)
+            continue
+        # A few lines the model skipped (a short "Right?" is the usual one): each alone, told plainly.
+        for s in todo:
+            attempt([s], ONE_LINE)
     return got
 
 # ---------------------------------------------------------------- ASR resolver

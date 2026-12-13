@@ -258,3 +258,9 @@ Deploy (Charles's OK): `deploy.sh --secret` (sets AZURE_SPEECH_KEY), then `scrip
 - [x] While the computer works: the Relay loader (copied from live-translate) beside the stage heading, and
       "While you wait: choose the languages and how the subtitles look" (PUT /jobs/:id/choices).
 - [x] Tests: Worker 150, runner 114, pipeline 320. Earlier rounds: Worker 134, runner 110, pipeline 313.
+
+## Urgent fixes from job 418bd5c8 (2026-12-13, Opus-5.5)
+
+- [x] Change it everywhere: names only, never pre-checked, preview + "Change all n", Undo (also for older replaces), word list Remove on the setup page. Worker tests.
+- [x] A line with no translation no longer fails the job; it waits on the translation check for a person to type it.
+- [x] Translation in parallel: ~200-line parts, 4 in flight; 854 lines x 2 languages 13.2 min -> 2.7 min in the fake-upstream test.

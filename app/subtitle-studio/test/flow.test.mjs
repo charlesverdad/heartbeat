@@ -156,9 +156,9 @@ test('edits: base-hash conflicts are returned, never applied to the wrong line',
 test('change it everywhere is whole-word and can remember the word', async () => {
 	const { call } = await setup();
 	const id = await toEnglish(call);
-	const r = await call('POST', `/api/jobs/${id}/replace`, { find: 'laser us', replace: 'Lazarus', remember: true });
+	const r = await call('POST', `/api/jobs/${id}/replace`, { find: 'laser us', replace: 'Lazarus', remember: true, confirm: 1 });
 	assert.equal(r.body.count, 1);
-	const none = await call('POST', `/api/jobs/${id}/replace`, { find: 'Hell', replace: 'X' });
+	const none = await call('POST', `/api/jobs/${id}/replace`, { find: 'Hell', replace: 'X', confirm: 0 });
 	assert.equal(none.body.count, 0, '"Hell" must not match inside "Hello"');
 	const w = await call('GET', '/api/words');
 	assert.deepEqual(w.body.words.map((x) => [x.from_text, x.to_text]), [['laser us', 'Lazarus']]);
@@ -894,4 +894,125 @@ test('burn again: a new revision for rendering, the render cache bypassed, the s
 	const done = await call('POST', `/api/runner/jobs/${id}/report`, { epoch: c.body.epoch, stage: 'rendering', ok: true }, { runner: 'mini' });
 	assert.equal(done.body.job.state, 'delivering');
 	assert.equal(done.body.job.data.redo, undefined);
+});
+
+// ---------------------------------------------------------------- 0.5.2: change it everywhere, safely
+
+async function toEnglishWith(call, texts) {
+	await seedRecording(call);
+	const id = (await call('POST', '/api/jobs', { source: { kind: 'drive', id: 'driveFileId_0123456789' }, title: 'Sunday' })).body.job.id;
+	for (const stage of ['fetching', 'transcribing', 'resolving']) {
+		const c = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+		if (stage === 'transcribing') await call('PUT', `/api/runner/jobs/${id}/sentences`, { epoch: c.body.epoch, sentences: sentences(texts) }, { runner: 'mini' });
+		await call('POST', `/api/runner/jobs/${id}/report`, { epoch: c.body.epoch, stage, ok: true, data: stage === 'transcribing' ? { duration: 60, span_guess: [0, 60] } : {} }, { runner: 'mini' });
+	}
+	return id;
+}
+
+test('change it everywhere: a preview first, then only the count the person saw; common words never go on the word list', async () => {
+	const { call } = await setup();
+	const id = await toEnglishWith(call, ['We can go.', 'La la la.', 'You can see laser us.', 'Then laser us rose.', 'I can.']);
+	const pv = await call('POST', `/api/jobs/${id}/replace`, { find: 'laser us', replace: 'Lazarus', preview: true });
+	assert.equal(pv.status, 200);
+	assert.equal(pv.body.count, 2);
+	assert.equal(pv.body.name_like, true);
+	assert.deepEqual(pv.body.sample.map((x) => x.after), ['You can see Lazarus.', 'Then Lazarus rose.']);
+	// A page from before 0.5.2 (no confirm) changes nothing.
+	const stale = await call('POST', `/api/jobs/${id}/replace`, { find: 'laser us', replace: 'Lazarus', remember: true });
+	assert.equal(stale.status, 409);
+	assert.equal(stale.body.code, 'confirm_count');
+	// "can" -> "can't" may be replaced if a person insists, but never remembered.
+	const common = await call('POST', `/api/jobs/${id}/replace`, { find: 'can', replace: "can't", remember: true, confirm: 3 });
+	assert.equal(common.status, 400);
+	assert.equal(common.body.code, 'common_word');
+	assert.equal((await call('POST', `/api/jobs/${id}/replace`, { find: 'can', replace: "can't", preview: true })).body.name_like, false);
+	const ok = await call('POST', `/api/jobs/${id}/replace`, { find: 'laser us', replace: 'Lazarus', remember: true, confirm: 2 });
+	assert.equal(ok.status, 200);
+	assert.equal(ok.body.applied.length, 2);
+	assert.ok(ok.body.op);
+	const words = (await call('GET', '/api/words')).body.words;
+	assert.deepEqual(words.map((w) => w.to_text), ['Lazarus']);
+	assert.ok(words[0].id && words[0].added_by);
+	assert.equal((await call('DELETE', `/api/words/${words[0].id}`)).status, 200);
+	assert.deepEqual((await call('GET', '/api/words')).body.words, []);
+	assert.equal((await call('DELETE', `/api/words/${words[0].id}`)).status, 404);
+});
+
+test('undo a change-everywhere: lines go back unless someone changed them since; old replaces are found by (author, at)', async () => {
+	const { env, call } = await setup();
+	const id = await toEnglishWith(call, ['Ezra spoke.', 'La la la.', 'And is ra wrote.', 'Then is ra read.', 'Amen.']);
+	const r = await call('POST', `/api/jobs/${id}/replace`, { find: 'is ra', replace: 'Ezra', confirm: 2 });
+	assert.deepEqual(r.body.applied, ['s0003', 's0004']);
+	// Someone fixes s0004 again afterwards: undo must leave it alone and say so.
+	let s = (await call('GET', `/api/jobs/${id}/sentences`)).body.sentences;
+	await call('POST', `/api/jobs/${id}/edits`, { edits: [{ sid: 's0004', field: 'en', text: 'Then Ezra read it.', base_hash: s[3].hash }] });
+	const list = (await call('GET', `/api/jobs/${id}/replaces`)).body.replaces;
+	assert.equal(list.length, 1);
+	assert.deepEqual([list[0].find, list[0].replace, list[0].lines], ['is ra', 'Ezra', 2]);
+	const u = await call('POST', `/api/jobs/${id}/replaces/${encodeURIComponent(list[0].op)}/undo`, {});
+	assert.equal(u.status, 200, JSON.stringify(u.body));
+	assert.deepEqual(u.body.restored, ['s0003']);
+	assert.deepEqual(u.body.changed_since.map((x) => x.sid), ['s0004']);
+	s = (await call('GET', `/api/jobs/${id}/sentences`)).body.sentences;
+	assert.equal(s[2].text, 'And is ra wrote.');
+	assert.equal(s[3].text, 'Then Ezra read it.');
+	assert.equal((await call('POST', `/api/jobs/${id}/replaces/${encodeURIComponent(list[0].op)}/undo`, {})).status, 409, 'once only');
+	assert.ok((await call('GET', `/api/jobs/${id}/replaces`)).body.replaces[0].undone_at);
+
+	// A replace made before 0.5.2: English edits by one person at one instant, no op.
+	const t = 1_234_567;
+	for (const [sid, text] of [['s0001', 'Ezra spoke!'], ['s0005', 'Amen!']]) {
+		const cur = s.find((x) => x.sid === sid);
+		await env.DB.prepare('UPDATE sentences SET text = ?, hash = ? WHERE job = ? AND sid = ?').bind(text, await textHash(text), id, sid).run();
+		await env.DB.prepare(`INSERT INTO edits (job, sid, field, text, base_hash, rev, author, at) VALUES (?, ?, 'en', ?, ?, 1, 'someone@example.org', ?)`).bind(id, sid, text, cur.hash, t).run();
+	}
+	const legacy = (await call('GET', `/api/jobs/${id}/replaces`)).body.replaces.find((x) => x.legacy);
+	assert.equal(legacy.lines, 2);
+	const lu = await call('POST', `/api/jobs/${id}/replaces/${encodeURIComponent(legacy.op)}/undo`, {});
+	assert.deepEqual(lu.body.restored.sort(), ['s0001', 's0005']);
+	s = (await call('GET', `/api/jobs/${id}/sentences`)).body.sentences;
+	assert.deepEqual([s[0].text, s[4].text], ['Ezra spoke.', 'Amen.']);
+	assert.ok((await call('GET', `/api/jobs/${id}/replaces`)).body.replaces.find((x) => x.op === legacy.op).undone_at);
+});
+
+test('undo while checking translations re-translates only the restored lines; outside the English it says go back', async () => {
+	const { call } = await setup();
+	const id = await toCheck(call);
+	const r = await call('POST', `/api/jobs/${id}/replace`, { find: 'laser us', replace: 'Lazarus', confirm: 1 });
+	assert.equal(r.status, 200);
+	const c = await call('POST', '/api/runner/claim', { heavy_ok: false }, { runner: 'mini' });
+	const ex = await call('GET', `/api/runner/jobs/${id}/export`, undefined, { runner: 'mini', headers: { 'x-epoch': String(c.body.epoch) } });
+	assert.deepEqual(ex.body.todo, { fa: ['s0003'], zh: ['s0003'] });
+	const op = (await call('GET', `/api/jobs/${id}/replaces`)).body.replaces[0].op;
+	const locked = await call('POST', `/api/jobs/${id}/replaces/${encodeURIComponent(op)}/undo`, {});
+	assert.equal(locked.status, 409);
+	assert.match(locked.body.error, /go back to the English check/);
+});
+
+// ---------------------------------------------------------------- 0.5.2: a line with no translation
+
+test('a line the model never translated: translating still finishes, Send waits, a person types the first translation', async () => {
+	const { call } = await setup();
+	const id = await toEnglish(call);
+	await call('POST', `/api/jobs/${id}/advance`, { from: 'english' });
+	await call('POST', `/api/jobs/${id}/advance`, { from: 'style', style: STYLE });
+	const c = await call('POST', '/api/runner/claim', { heavy_ok: false }, { runner: 'mini' });
+	const ex = await call('GET', `/api/runner/jobs/${id}/export`, undefined, { runner: 'mini', headers: { 'x-epoch': String(c.body.epoch) } });
+	const bySid = Object.fromEntries(ex.body.sentences.map((s) => [s.sid, s.hash]));
+	await call('PUT', `/api/runner/jobs/${id}/translations`, { epoch: c.body.epoch, lang: 'fa', items: ['s0001', 's0003'].map((sid) => ({ sid, text: `fa:${sid}`, en_hash: bySid[sid] })) }, { runner: 'mini' });
+	await call('PUT', `/api/runner/jobs/${id}/translations`, { epoch: c.body.epoch, lang: 'zh', items: [{ sid: 's0001', text: 'zh:s0001', en_hash: bySid.s0001 }] }, { runner: 'mini' });
+	const rep = await call('POST', `/api/runner/jobs/${id}/report`, { epoch: c.body.epoch, stage: 'translating', ok: true, data: { untranslated: { zh: ['s0003'] } } }, { runner: 'mini' });
+	assert.equal(rep.body.job.state, 'building');
+	const b = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+	await call('POST', `/api/runner/jobs/${id}/report`, { epoch: b.body.epoch, stage: 'building', ok: true }, { runner: 'mini' });
+	const send = await call('POST', `/api/jobs/${id}/advance`, { from: 'check' });
+	assert.equal(send.status, 409);
+	assert.equal(send.body.code, 'untranslated');
+	const typed = await call('POST', `/api/jobs/${id}/edits`, { edits: [{ sid: 's0003', field: 'zh', text: '對吧？', base_hash: '', en_hash: bySid.s0003 }] });
+	assert.deepEqual(typed.body.applied, ['s0003']);
+	const again = await call('POST', `/api/jobs/${id}/edits`, { edits: [{ sid: 's0003', field: 'zh', text: '是吧？', base_hash: '', en_hash: bySid.s0003 }] });
+	assert.deepEqual(again.body.conflicts.map((x) => x.sid), ['s0003'], 'a second "first translation" is a conflict, not a duplicate');
+	const s = (await call('GET', `/api/jobs/${id}/sentences`)).body.sentences;
+	assert.equal(s.find((x) => x.sid === 's0003').tr.zh.text, '對吧？');
+	assert.equal((await call('POST', `/api/jobs/${id}/advance`, { from: 'check' })).status, 200);
 });

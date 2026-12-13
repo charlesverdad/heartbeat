@@ -206,7 +206,21 @@ async function pageApi(request, env, path, who, now) {
 	}
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/replace$/)) && method === 'POST') {
 		const body = await readJson(request);
-		return json(await S.replaceAll(db, r[1], body.find, body.replace, { remember: !!body.remember, author: who.email, now }));
+		if (body.preview === true) return json(await S.previewReplace(db, r[1], body.find, body.replace));
+		const confirm = Number.isInteger(body.confirm) ? body.confirm : null;
+		return json(await S.replaceAll(db, r[1], body.find, body.replace, { remember: body.remember === true, confirm, author: who.email, now }));
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/replaces$/)) && method === 'GET') {
+		return json({ replaces: await S.listReplaces(db, r[1]) });
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/replaces\/([^/]{1,300})\/undo$/)) && method === 'POST') {
+		let op;
+		try {
+			op = decodeURIComponent(r[2]);
+		} catch {
+			throw new HttpError(400, 'op');
+		}
+		return json(await S.undoReplace(db, r[1], op, who.email, now));
 	}
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/recheck$/)) && method === 'POST') {
 		return json({ job: S.publicJob(await S.recheck(db, r[1], now), now) });
@@ -260,8 +274,13 @@ async function pageApi(request, env, path, who, now) {
 		return json({ items: row ? JSON.parse(row.value) : [], at: row?.at ?? null, folder: online.find((x) => x.recordings_dir)?.recordings_dir ?? null });
 	}
 	if (path === '/words' && method === 'GET') {
-		const { results } = await db.prepare('SELECT from_text, to_text, added_by, at FROM words ORDER BY at DESC').all();
+		const { results } = await db.prepare('SELECT id, from_text, to_text, added_by, at FROM words ORDER BY at DESC').all();
 		return json({ words: results });
+	}
+	if ((r = m(path, /^\/words\/(\d{1,12})$/)) && method === 'DELETE') {
+		const d = await db.prepare('DELETE FROM words WHERE id = ?').bind(Number(r[1])).run();
+		if (!d.meta.changes) throw new HttpError(404, 'no such word');
+		return json({ ok: true });
 	}
 	if (path === '/runners' && method === 'GET') {
 		return json(await R.list(env, now));

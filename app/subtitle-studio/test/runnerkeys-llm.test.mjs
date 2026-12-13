@@ -7,6 +7,7 @@ import { sha256hex, HttpError } from '../src/util.mjs';
 import { DAY_MS } from '../src/limits.mjs';
 import { MAX_COMPLETION_TOKENS, KINDS } from '../src/llm.mjs';
 import { env as makeEnv, ORIGIN } from './fakes.mjs';
+import { LLM_MAX_INFLIGHT } from '../src/store.mjs';
 
 const SECRET = 'test-secret-abcdefghijklmnop';
 const LOCAL = 'local-0123456789abcdef0123456789abcdef';
@@ -251,7 +252,7 @@ test('llm: only whitelisted fields, capped sizes, no tools, model never set by t
 	assert.equal(up.calls.at(-1).body.reasoning_effort, KINDS.resolve.reasoning_effort);
 	assert.equal(up.calls.at(-1).body.reasoning_effort, 'low');
 	assert.equal((await post(chatBody({ kind: 'translate' }))).status, 200);
-	assert.equal(up.calls.at(-1).body.reasoning_effort, undefined);
+	assert.equal(up.calls.at(-1).body.reasoning_effort, 'medium');
 	assert.equal((await post(chatBody({ kind: 'high' }))).status, 400);
 	assert.equal((await post(chatBody({ reasoning_effort: 'high' }))).status, 400);
 	assert.equal((await post(chatBody({ stream: false }))).status, 400);
@@ -312,7 +313,7 @@ test('llm: a timeout, a dropped body or unreadable JSON charges the full reserva
 });
 
 test('llm: parallel calls cannot overshoot the budget: reservations are taken before any upstream call', async () => {
-	// Budget fits exactly two reservations of 1007 (and the concurrency cap is 2 as well); a third in flight is refused.
+	// Budget fits exactly two reservations of 1007 (the concurrency cap is higher); a third in flight is refused.
 	let release;
 	const gate = new Promise((r) => (release = r));
 	const up = async (url, init) => {
@@ -340,7 +341,7 @@ test('llm: parallel calls cannot overshoot the budget: reservations are taken be
 	assert.equal(total, ok * 1007);
 });
 
-test('llm: at most two calls in flight per job, and the cap frees when one finishes', async () => {
+test('llm: at most LLM_MAX_INFLIGHT calls in flight per job, and the cap frees when one finishes', async () => {
 	const releases = [];
 	const up = async () => {
 		await new Promise((r) => releases.push(r));
@@ -350,19 +351,19 @@ test('llm: at most two calls in flight per job, and the cap frees when one finis
 	Object.assign(env, llmEnv(up));
 	const id = await translating(call, env);
 	const go = () => call('POST', `/api/runner/jobs/${id}/llm`, chatBody(), { runner: true });
-	const a = go();
-	const b = go();
+	assert.equal(LLM_MAX_INFLIGHT, 4, '0.5.2: languages and parts in parallel');
+	const held = Array.from({ length: LLM_MAX_INFLIGHT }, go);
 	await new Promise((r) => setTimeout(r, 50));
 	const c = await go();
 	assert.equal(c.status, 429);
 	assert.equal(c.body.code, 'llm_busy');
 	releases.shift()();
-	assert.equal((await a).status, 200);
+	assert.equal((await held[0]).status, 200);
 	const d = go();
 	await new Promise((r) => setTimeout(r, 50));
-	assert.equal(releases.length, 2, 'a slot was free again');
+	assert.equal(releases.length, LLM_MAX_INFLIGHT, 'a slot was free again');
 	releases.forEach((r) => r());
-	assert.equal((await b).status, 200);
+	for (const h of held.slice(1)) assert.equal((await h).status, 200);
 	assert.equal((await d).status, 200);
 });
 
@@ -408,8 +409,8 @@ test('llm: a reservation left by a crashed Worker expires after 12 minutes (long
 	const { env, call, tick, now } = await setup();
 	Object.assign(env, llmEnv(up));
 	const id = await translating(call, env);
-	// Two leaked reservations: the cap is full.
-	for (let i = 0; i < 2; i++) await env.DB.prepare('INSERT INTO llm_reservations (job, tokens, created_at) VALUES (?, ?, ?)').bind(id, 5000, now()).run();
+	// Leaked reservations fill the cap.
+	for (let i = 0; i < LLM_MAX_INFLIGHT; i++) await env.DB.prepare('INSERT INTO llm_reservations (job, tokens, created_at) VALUES (?, ?, ?)').bind(id, 5000, now()).run();
 	const go = () => call('POST', `/api/runner/jobs/${id}/llm`, chatBody(), { runner: true });
 	assert.equal((await go()).status, 429);
 	tick(11 * 60_000);
@@ -417,7 +418,7 @@ test('llm: a reservation left by a crashed Worker expires after 12 minutes (long
 	tick(61_000);
 	const r = await go();
 	assert.equal(r.status, 200);
-	assert.equal(r.body.budget.used, 10_000 + 150, 'the two leaked reservations were charged in full, then this call');
+	assert.equal(r.body.budget.used, LLM_MAX_INFLIGHT * 5000 + 150, 'the leaked reservations were charged in full, then this call');
 	assert.equal((await env.DB.prepare('SELECT COUNT(*) n FROM llm_reservations').first()).n, 0);
 });
 

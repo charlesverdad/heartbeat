@@ -3,6 +3,7 @@
 import { api, say, loadSentences, textHash, normText } from './api.js';
 import { h, icon, fmt, toast } from './ui.js';
 import { createPlayer } from './player.js';
+import { mayChangeEverywhere, MAX_EVERYWHERE } from './commonwords.js';
 
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // Same word rule as the Worker's "change it everywhere".
@@ -66,8 +67,8 @@ export async function mountEnglish(root, ctx) {
 	const expanded = new Set();
 	const notes = new Map(); // sid -> message shown on that line
 	const dismissed = new Set(load(`hb-dismissed:${id}`, []));
-	let fixes = load(`hb-fixes:${id}`, []);
-	let remember = load('hb-remember', true);
+	let fixes = []; // every "change it everywhere" on this job, from the Worker (GET /replaces), newest first
+	const undoNotes = new Map(); // op -> what an undo left alone
 	let checkedTo = load(`hb-checked:${id}`, t0);
 	const rows = new Map();
 
@@ -304,11 +305,12 @@ export async function mountEnglish(root, ctx) {
 		const g = s.suggest || {};
 		const diff = sug ? smallDiff(s.text, sug) : null;
 		const n = diff ? countWord(diff.find) : 0;
-		const every = h('input', { type: 'checkbox', checked: true });
+		const offer = diff && mayChangeEverywhere(diff.find, diff.replace, n);
+		const every = h('input', { type: 'checkbox' });
 		const shown = diff ? diff.replace : sug;
 		const use = async (text) => {
 			bump(s);
-			if (diff && n > 1 && every.checked && text === sug) return replaceEverywhere(diff.find, diff.replace);
+			if (offer && every.checked && text === sug && (await previewEverywhere(diff.find, diff.replace))) return; // cancelled: just this line
 			if (await sendEdit(s, 'en', text)) expanded.delete(s.sid);
 			redraw(s.sid);
 		};
@@ -328,27 +330,94 @@ export async function mountEnglish(root, ctx) {
 				h('button', { type: 'button', class: 'btn', onclick: () => startEdit(s) }, 'Type it'),
 				h('button', { type: 'button', class: 'btn ghost', onclick: () => keep(s) }, sug ? 'Keep as it is' : 'Looks fine'),
 			),
-			diff && n > 1 ? h('label', { class: 'check' }, every, h('span', { text: `Change it everywhere (found ${n} times)` })) : null,
+			offer ? h('label', { class: 'check' }, every, h('span', { text: `Also look at the other ${n - 1} ${n === 2 ? 'place' : 'places'} with “${diff.find}”` })) : null,
 		);
 	}
 
-	async function replaceEverywhere(find, replace) {
+	// "Change it everywhere" (0.5.2): never in one click. The Worker counts the places and shows three;
+	// the person presses "Change all n"; only a name or a church word may go on the word list.
+	const dialog = h('dialog', { class: 'everywhere', 'aria-labelledby': 'ev-title' });
+	async function previewEverywhere(find, replace) {
+		let pv;
 		try {
-			const r = await api('POST', `/jobs/${id}/replace`, { find, replace, remember });
+			pv = await api('POST', `/jobs/${id}/replace`, { find, replace, preview: true });
+		} catch (e) {
+			toast(say(e), true);
+			return false;
+		}
+		if (!pv.count) {
+			toast(`No line has “${find}” as a whole word.`, true);
+			return false;
+		}
+		return new Promise((resolve) => {
+			const done = (v) => (dialog.close(), resolve(v));
+			const rememberBox = h('input', { type: 'checkbox' });
+			const go = h('button', { type: 'button', class: 'btn solid' }, `Change all ${pv.count}`);
+			go.addEventListener('click', async () => {
+				go.disabled = true;
+				done(await applyEverywhere(find, replace, pv.count, rememberBox.checked));
+			});
+			const tooMany = pv.count > MAX_EVERYWHERE;
+			dialog.replaceChildren(
+				...[
+				h('h2', { id: 'ev-title', text: `Change “${find}” to “${replace}” in ${pv.count} ${pv.count === 1 ? 'place' : 'places'}?` }),
+				!pv.name_like
+					? h('p', { class: 'warnline', text: `“${find}” is ordinary English. Changing it everywhere usually changes lines that were right. Look at the lines below first.` })
+					: tooMany
+						? h('p', { class: 'warnline', text: `That is a lot of places for a name. Look at the lines below first.` })
+						: null,
+				h('p', { class: 'sub', text: pv.lines > 3 ? `Three of the ${pv.lines} lines:` : 'The lines:' }),
+				h(
+					'ul',
+					{ class: 'ev-sample' },
+					pv.sample.map((x) => h('li', {}, h('span', { class: 'muted', text: fmt(x.start - t0) + '  ' }), h('s', { text: x.before }), h('br'), h('span', { text: x.after }))),
+				),
+				pv.name_like ? h('label', { class: 'check' }, rememberBox, h('span', { text: 'Also add it to the church word list (for names and church words)' })) : null,
+				h('p', { class: 'hint', text: 'You can undo it afterwards from “Fixed everywhere”.' }),
+				h('div', { class: 'row' }, go, h('button', { type: 'button', class: 'btn ghost', onclick: () => done(false) }, 'Cancel')),
+				].filter(Boolean),
+			);
+			dialog.onclose = () => resolve(false);
+			dialog.showModal();
+		});
+	}
+
+	async function applyEverywhere(find, replace, confirm, remember) {
+		try {
+			const r = await api('POST', `/jobs/${id}/replace`, { find, replace, remember, confirm });
 			sentences = (await loadSentences(id)).sentences;
-			const hit = fixes.find((f) => f.find.toLowerCase() === find.toLowerCase() && f.replace === replace);
-			if (hit) hit.count += r.count;
-			else fixes.unshift({ find, replace, count: r.count });
-			localStorage.setItem(`hb-fixes:${id}`, JSON.stringify(fixes));
-			drawFixes();
+			await loadFixes();
 			drawList();
 			toast(r.conflicts?.length ? `Changed ${r.applied.length} lines. ${r.conflicts.length} had just been edited by someone else and were left alone.` : `Changed “${find}” to “${replace}” in ${r.applied.length} ${r.applied.length === 1 ? 'line' : 'lines'}.`);
-			if (!r.count) toast(`No line has “${find}” as a whole word.`, true);
 			return true;
 		} catch (e) {
 			toast(say(e), true);
 			if (e.code === 'locked') ctx.refresh().catch(() => {});
 			return false;
+		}
+	}
+
+	async function loadFixes() {
+		try {
+			fixes = (await api('GET', `/jobs/${id}/replaces`)).replaces || [];
+		} catch {
+			fixes = [];
+		}
+		drawFixes();
+	}
+
+	async function undoFix(f, btn) {
+		btn.disabled = true;
+		try {
+			const r = await api('POST', `/jobs/${id}/replaces/${encodeURIComponent(f.op)}/undo`, {});
+			const left = r.changed_since || [];
+			undoNotes.set(f.op, left.length ? `Put back ${r.restored.length}. ${left.length} changed since were left as they are: ${left.map((x) => (x.start != null ? fmt(x.start - t0) : x.sid)).join(', ')}.` : `Put back ${r.restored.length} ${r.restored.length === 1 ? 'line' : 'lines'}.`);
+			sentences = (await loadSentences(id)).sentences;
+			await loadFixes();
+			drawList();
+		} catch (e) {
+			btn.disabled = false;
+			toast(say(e), true);
 		}
 	}
 
@@ -406,24 +475,34 @@ export async function mountEnglish(root, ctx) {
 			const v = to.value.trim();
 			if (!v || v === q) return void to.focus();
 			btn.disabled = true;
-			if (await replaceEverywhere(q, v)) (findIn.value = ''), (query = ''), drawList();
-			else btn.disabled = false;
-		} }, 'Change it everywhere');
+			if (await previewEverywhere(q, v)) (findIn.value = ''), (query = ''), drawList();
+			btn.disabled = false;
+		} }, 'Change it everywhere…');
 		replaceBox.replaceChildren(h('div', { class: 'replace-row' }, h('label', { class: 'field', for: 'repl' }, `Change “${q}” (found ${n} ${n === 1 ? 'time' : 'times'}) to`, to), btn));
 	}
 	const fixesBox = h('div');
 	function drawFixes() {
+		const what = (f) => (f.find ? [h('span', { text: f.find }), h('span', { 'aria-label': 'changed to', text: '→' }), h('b', { text: f.replace })] : [h('span', { text: `${f.lines} lines changed at once` })]);
 		fixesBox.replaceChildren(
 			fixes.length
-				? h('ul', { class: 'fixes' }, fixes.map((f) => h('li', {}, h('span', { text: f.find }), h('span', { 'aria-label': 'changed to', text: '→' }), h('b', { text: f.replace }), h('span', { class: 'n', text: `${f.count} ${f.count === 1 ? 'time' : 'times'}` }))))
-				: h('p', { class: 'hint', text: 'Nothing yet. When you fix a word everywhere, it shows up here.' }),
+				? h(
+						'ul',
+						{ class: 'fixes' },
+						fixes.map((f) => {
+							const btn = h('button', { type: 'button', class: 'link', onclick: () => undoFix(f, btn) }, 'Undo');
+							return h(
+								'li',
+								{},
+								...what(f),
+								h('span', { class: 'n', text: `${f.lines} ${f.lines === 1 ? 'line' : 'lines'}` }),
+								f.undone_at ? h('span', { class: 'n', text: 'undone' }) : btn,
+								undoNotes.has(f.op) ? h('p', { class: 'hint', text: undoNotes.get(f.op) }) : null,
+							);
+						}),
+					)
+				: h('p', { class: 'hint', text: 'Nothing yet. When you change a name everywhere, it shows up here, with Undo.' }),
 		);
 	}
-	const rem = h('input', { type: 'checkbox', checked: remember || undefined });
-	rem.addEventListener('change', () => {
-		remember = rem.checked;
-		localStorage.setItem('hb-remember', JSON.stringify(remember));
-	});
 	// "Run the AI check again": back to the AI with the rules of 0.5.1. A confirm line, not a dialog.
 	const again = h('div', { class: 'again' });
 	function drawAgain(asking, problem) {
@@ -484,7 +563,6 @@ export async function mountEnglish(root, ctx) {
 				'aside',
 				{ style: { position: 'sticky', top: '24px' } },
 				h('section', { class: 'well', 'aria-labelledby': 'ev' }, h('h2', { id: 'ev', text: 'Fixed everywhere' }), fixesBox),
-				h('section', { class: 'well', 'aria-labelledby': 'wl' }, h('h2', { id: 'wl', text: 'Remember for next time' }), h('p', { class: 'hint', text: 'Words you fix everywhere are added to the church word list, so live captions and future videos get them right too.' }), h('label', { class: 'check' }, rem, h('span', { text: 'Add what I fix everywhere to the word list' }))),
 				err,
 				next,
 				h('p', { class: 'hint', text: "You can move on before you finish: lines you haven't checked are translated as they are." }),
@@ -492,7 +570,9 @@ export async function mountEnglish(root, ctx) {
 			),
 		),
 	);
+	root.append(dialog);
 	drawFixes();
+	loadFixes();
 	drawChecked();
 	// Start on the short list when there is one.
 	if (looks().length) {

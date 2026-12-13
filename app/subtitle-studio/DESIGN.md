@@ -768,3 +768,18 @@ as before. The folders go with the 30-day purge / expired list (as before), unde
 jobs only), or from the Mac app's menu "Cached jobs: 3.2 GB — Clear…" (the runner clears every job folder no stage
 is running in; its status file carries `cache: {bytes, jobs}`, measured once a minute).
 
+
+
+## Change it everywhere, safely (0.5.2; decided by Opus-5.5 after job 418bd5c8)
+
+On job 418bd5c8 five one-line AI suggestions ("can"→"can't", "are"→"aren't", "to"→"through", "love"→"life", "shepherd"→"sheep") were applied to 386 lines and put on the shared word list, because "Change it everywhere" and "remember" were both checked by default.
+
+- **Offered only for names.** `public/video/commonwords.js` (shared by the page and the Worker) has 2,664 common words taken from 130 of our own transcripts (common across sermons, mostly lower case) plus the function words. The fix panel offers "Also look at the other n places" only when the word is name-like (a rare word, or the same word capitalised) and is found at most 15 times. It is never pre-checked.
+- **A preview, then the count.** `POST /jobs/:id/replace {preview:true}` returns the count and three lines before/after. The person presses "Change all n", which sends `confirm: n`. The Worker refuses a different count (409 `confirm_count`), so a page cached from before 0.5.2 changes nothing.
+- **The word list takes names only.** `remember` defaults off, is offered only for name-like pairs, and the Worker answers 400 `common_word` for anything else. The setup page lists the word list (who, when) with Remove (`DELETE /words/:id`).
+- **Undo.** Each replace writes an `op` id on its edits rows and a `replaces` row (migration 0010). Replaces from before 0.5.2 are found as English edits by one person at one instant (more than one line, no op). Undo puts each line back to its text before the op, only if nobody edited it since; the others are listed for a person. It runs in the English check or the translation check (a restored line is re-translated, the "go back" rules); elsewhere it says "go back to the English check first".
+
+## Translation: no failed jobs over a gap, and faster (0.5.2)
+
+- **A line the model will not translate** ("Right?" on job 418bd5c8): the missing lines are asked for again one by one with an explicit instruction (`ONE_LINE` in `zh_subs/provider.py`; more than 10 missing → the part again). Still missing: the stage finishes, reports `untranslated`, and the translation check shows "No Chinese translation yet — please type one". The person types it (an edit with `base_hash: ''`); Send stays blocked until every line has one.
+- **Speed.** Parts of about 200 lines, split evenly so the 4 slots run in whole rounds; languages and parts run together in one pool of 4 (the Worker's per-job cap, `LLM_MAX_INFLIGHT`, is 4; budget reservations unchanged). Reasoning effort per call kind: translate medium, resolve low. Measured with a fake upstream timed like production (10 s + 0.3 s a line): 854 lines × 2 languages took 13.2 min before (80-line parts one after another) and 2.7 min now. Reaching 2 min needs 6 in flight or a faster model.

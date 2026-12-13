@@ -133,7 +133,7 @@ async function check(root, ctx) {
 		const out = [...(flags.get(s.sid) || [])];
 		for (const lang of langs) {
 			const tr = s.tr?.[lang];
-			if (!tr) out.push({ reason: `No ${LANG_NAME[lang]} yet`, problem: true });
+			if (!tr) out.push({ reason: `No ${LANG_NAME[lang]} translation yet — please type one`, problem: true });
 			else if (tr.stale) out.push({ reason: `${LANG_NAME[lang]} is for older English`, problem: true });
 		}
 		// Only what still needs a person (0.5.1: the AI's own fixes and "fine as heard" lines do not).
@@ -156,10 +156,9 @@ async function check(root, ctx) {
 		const tr = s.tr?.[lang];
 		const td = h('td', { lang: lang === 'zh' ? 'zh-Hant' : 'fa', dir: lang === 'fa' ? 'rtl' : 'ltr' });
 		const key = `${s.sid}:${lang}`;
-		if (!tr) return (td.append(h('span', { class: 'muted', text: '–' })), td);
 		if (editing === key) {
 			const ta = h('textarea', { rows: 2, lang: td.lang, dir: td.dir, 'aria-label': `${LANG_NAME[lang]} for the line at ${fmt(s.start - t0)}` });
-			ta.value = tr.text;
+			ta.value = tr?.text ?? '';
 			const stop = () => ((editing = null), drawTable());
 			ta.addEventListener('keydown', (e) => {
 				if (e.key === 'Escape') stop();
@@ -169,23 +168,25 @@ async function check(root, ctx) {
 			queueMicrotask(() => ta.focus());
 			return td;
 		}
-		td.append(h('button', { type: 'button', class: 'cell', lang: td.lang, 'aria-label': `Edit the ${LANG_NAME[lang]} for the line at ${fmt(s.start - t0)}`, onclick: () => ((editing = key), drawTable()) }, tr.text));
+		// A line the model never translated (0.5.2): a person types the first one; Send waits for it.
+		if (!tr) td.append(h('button', { type: 'button', class: 'cell empty', 'aria-label': `Type the ${LANG_NAME[lang]} for the line at ${fmt(s.start - t0)}`, onclick: () => ((editing = key), drawTable()) }, `Type the ${LANG_NAME[lang]}`));
+		else td.append(h('button', { type: 'button', class: 'cell', lang: td.lang, 'aria-label': `Edit the ${LANG_NAME[lang]} for the line at ${fmt(s.start - t0)}`, onclick: () => ((editing = key), drawTable()) }, tr.text));
 		return td;
 	}
 
 	async function save(s, lang, text) {
 		const t = normText(text);
-		const tr = s.tr[lang];
+		const tr = s.tr?.[lang] || null;
 		if (!t) {
 			notes.set(s.sid, "A line can't be empty.");
 			return drawTable();
 		}
-		if (t !== tr.text) {
+		if (t !== tr?.text) {
 			try {
-				const r = await api('POST', `/jobs/${id}/edits`, { edits: [{ sid: s.sid, field: lang, text: t, base_hash: tr.hash, en_hash: s.hash }] });
+				const r = await api('POST', `/jobs/${id}/edits`, { edits: [{ sid: s.sid, field: lang, text: t, base_hash: tr ? tr.hash : '', en_hash: s.hash }] });
 				if (r.conflicts.length) {
 					const cur = r.conflicts[0].current;
-					if (cur) Object.assign(tr, { text: cur.text, hash: cur.hash, stale: false });
+					if (cur && tr) Object.assign(tr, { text: cur.text, hash: cur.hash, stale: false });
 					try {
 						// Refresh the whole line (base, English, stale flag) so the flags match what is shown.
 						const fresh = (await loadSentences(id)).sentences.find((x) => x.sid === s.sid);
@@ -195,7 +196,8 @@ async function check(root, ctx) {
 					}
 					notes.set(s.sid, 'This line was changed just now by someone else. Their version is shown; yours was not saved.');
 				} else {
-					Object.assign(tr, { text: t, hash: await textHash(t), stale: false });
+					s.tr = s.tr || {};
+					s.tr[lang] = Object.assign(tr || {}, { text: t, hash: await textHash(t), stale: false });
 					notes.delete(s.sid);
 				}
 			} catch (e) {

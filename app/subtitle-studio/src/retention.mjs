@@ -80,6 +80,7 @@ export async function purgeJob(env, id, now, dueBefore = null) {
 		db.prepare('DELETE FROM sentences WHERE job = ?').bind(id),
 		db.prepare('DELETE FROM translations WHERE job = ?').bind(id),
 		db.prepare('DELETE FROM edits WHERE job = ?').bind(id),
+		db.prepare('DELETE FROM replaces WHERE job = ?').bind(id), // its find/replace words are text
 		// The church computer's activity lines can quote file names and titles: text, so they go too.
 		db.prepare('DELETE FROM job_activity WHERE job = ?').bind(id),
 		db.prepare('DELETE FROM kv WHERE key = ?').bind(`asr:${id}`),

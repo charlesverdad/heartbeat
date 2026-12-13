@@ -27,10 +27,10 @@ from stagecache import Cache, ckey, file_sha, group_files  # noqa: E402
 # What this stage is doing, told to the job page (activity.py). main() swaps in the real one.
 ACT = A.Null()
 
-BATCH = 80           # sentences per translation call: 200 (make_batches.py) risks outrunning the Worker's 110 s
-                     # upstream limit (the 2026-12-13 resolver failure); 80 lines of zh/fa is ~4k tokens out
+BATCH = 200          # sentences per translation call: back to make_batches.py's 200 now that /llm streams
+                     # (80 while the Worker cut calls off at 110 s)
 CONTEXT = 3          # untranslated neighbours carried across each seam
-PARALLEL = 2         # batches in flight per language
+PARALLEL = 4         # calls in flight per job, every language's parts together (the Worker's LLM_MAX_INFLIGHT)
 VIDEO_EXT = (".mp4", ".mov", ".mkv", ".m4v", ".webm")
 TRACK_LANG = {"fa": "fa", "zh": "zh-Hant"}
 FILE_LANG = {"fa": "fa", "zh": "zhHant"}
@@ -864,51 +864,66 @@ def stage_translating(jc, job, work):
     speech = [s for s in sents if s["kind"] == "speech"]
     pos = {s["sid"]: i for i, s in enumerate(speech)}
     prov = guard(provider(jc), jc)
+    if hasattr(prov, "call_kind"):
+        prov.call_kind = "translate"   # the Worker sets the reasoning effort for translation
     total = sum(len(v) for v in todo.values()) or 1
     done = 0
     missing = {}
+    LANG_WORDS = {"fa": "Farsi", "zh": "Chinese"}
+    # Every language's parts go into one pool, PARALLEL at a time (0.5.2: languages were one after another).
+    parts = []
+    all_lines = sum(len(v) for v in todo.values()) or 1
+    rounds = -(-all_lines // int(BATCH * 1.1 * PARALLEL))   # a part may run 10% over BATCH to save a round
+    n_parts = rounds * PARALLEL
     for lang, sids in todo.items():
         if not sids:
             continue
         brief, glossary = P.load_brief(lang)
-        batches = []
-        for i in range(0, len(sids), BATCH):
-            chunk = sids[i:i + BATCH]
+        n_before = len(parts)
+        # Even parts, as many as fill the slots in whole rounds (two languages of 854 lines: 8 parts of
+        # ~214, two rounds of 4), so no slot waits on a short last part.
+        size = -(-len(sids) // max(1, round(n_parts * len(sids) / all_lines)))
+        for i in range(0, len(sids), size):
+            chunk = sids[i:i + size]
             first = pos.get(chunk[0], 0)
-            batches.append({"context_before": [s["text"] for s in speech[max(0, first - CONTEXT):first]],
-                            "sentences": [{"sid": sid, "start": by_sid[sid]["start"], "end": by_sid[sid]["end"],
-                                           "en": by_sid[sid]["text"]} for sid in chunk]})
-        LANG_WORDS = {"fa": "Farsi", "zh": "Chinese"}
-        ACT.step(f"Translating {len(sids)} lines into {LANG_WORDS.get(lang, lang)} in {len(batches)} part{'s' if len(batches) != 1 else ''}")
-        with concurrent.futures.ThreadPoolExecutor(PARALLEL) as pool:
-            futs = {pool.submit(P.translate_batch, prov, lang, b, brief, glossary): b for b in batches}
-            parts_done = 0
-            for f in concurrent.futures.as_completed(futs):
-                b = futs[f]
-                got = f.result()
-                items = []
-                for s in b["sentences"]:
-                    t = got.get(s["sid"])
-                    if not t:
-                        missing.setdefault(lang, []).append(s["sid"])
-                        continue
-                    # Stored as the viewer reads it (zh-Hant), tied to the English it came from.
-                    items.append({"sid": s["sid"], "text": to_traditional(t) if lang == "zh" else t,
-                                  "en_hash": by_sid[s["sid"]]["hash"]})
-                if items:
-                    jc.put_translations(lang, items)
-                done += len(b["sentences"])
-                parts_done += 1
-                ACT.status(f"Translating into {LANG_WORDS.get(lang, lang)}: {done:,} of {total:,} lines ({parts_done} of {len(batches)} parts)", min(done / total, 0.99))
-        ACT.step(f"{LANG_WORDS.get(lang, lang)} translated")
+            parts.append((lang, brief, glossary,
+                          {"context_before": [s["text"] for s in speech[max(0, first - CONTEXT):first]],
+                           "sentences": [{"sid": sid, "start": by_sid[sid]["start"], "end": by_sid[sid]["end"],
+                                          "en": by_sid[sid]["text"]} for sid in chunk]}))
+        n = len(parts) - n_before
+        ACT.step(f"Translating {len(sids)} lines into {LANG_WORDS.get(lang, lang)} in {n} part{'s' if n != 1 else ''}")
+    t_start = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(PARALLEL) as pool:
+        futs = {pool.submit(P.translate_batch, prov, lang, b, brief, glossary): (lang, b) for lang, brief, glossary, b in parts}
+        parts_done = 0
+        for f in concurrent.futures.as_completed(futs):
+            lang, b = futs[f]
+            got = f.result()
+            items = []
+            for s in b["sentences"]:
+                t = got.get(s["sid"])
+                if not t:
+                    missing.setdefault(lang, []).append(s["sid"])
+                    continue
+                # Stored as the viewer reads it (zh-Hant), tied to the English it came from.
+                items.append({"sid": s["sid"], "text": to_traditional(t) if lang == "zh" else t,
+                              "en_hash": by_sid[s["sid"]]["hash"]})
+            if items:
+                jc.put_translations(lang, items)
+            done += len(b["sentences"])
+            parts_done += 1
+            ACT.status(f"Translating: {done:,} of {total:,} lines ({parts_done} of {len(parts)} parts)", min(done / total, 0.99))
+    ACT.step(f"Translated in {A.fmt_secs(time.monotonic() - t_start)}")
+    for lang, sids in missing.items():
+        # Not a failure (0.5.2): asking again gives the same gap. The translation check marks these lines
+        # "No translation yet" and Send waits until a person has typed them.
+        ACT.step(f"{len(sids)} line{'s' if len(sids) != 1 else ''} got no {LANG_WORDS.get(lang, lang)} translation, "
+                 "even asked one by one: they are marked on the translation check for you to type")
     ACT.flush()
-    if missing:
-        n = sum(len(v) for v in missing.values())
-        raise RuntimeError(f"{n} lines came back without a translation ({', '.join(f'{k}: {len(v)}' for k, v in missing.items())}); "
-                           "retry translates only those")
     u = getattr(prov, "usage", None) or {}
     jc.report("translating", ok=True,
-              data={"usage": {"input_tokens": u.get("input", 0), "output_tokens": u.get("output", 0)}})
+              data={"usage": {"input_tokens": u.get("input", 0), "output_tokens": u.get("output", 0)},
+                    "untranslated": {k: sorted(v)[:200] for k, v in missing.items()}})
 
 
 # ---------------------------------------------------------------- building
