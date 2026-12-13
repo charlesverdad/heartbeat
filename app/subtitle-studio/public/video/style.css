@@ -3,6 +3,10 @@
 @font-face { font-family: 'Inter Tight'; font-weight: 400; font-display: swap; src: url('/video/fonts/InterTight-Regular.woff2') format('woff2'); }
 @font-face { font-family: 'Inter Tight'; font-weight: 500; font-display: swap; src: url('/video/fonts/InterTight-Medium.woff2') format('woff2'); }
 @font-face { font-family: 'Inter Tight'; font-weight: 600; font-display: swap; src: url('/video/fonts/InterTight-SemiBold.woff2') format('woff2'); }
+/* The Relay loader's three-glyph subsets (Noto Sans JP, Vazirmatn, Noto Sans TC; OFL), copied from live-translate. */
+@font-face { font-family: 'HB Loader JA'; font-weight: 700; font-display: block; src: url('/video/fonts/loader-ja.woff2') format('woff2'); }
+@font-face { font-family: 'HB Loader FA'; font-weight: 700; font-display: block; src: url('/video/fonts/loader-fa.woff2') format('woff2'); }
+@font-face { font-family: 'HB Loader TC'; font-weight: 700; font-display: block; src: url('/video/fonts/loader-zh.woff2') format('woff2'); }
 @font-face { font-family: 'Inter Tight'; font-weight: 700; font-display: swap; src: url('/video/fonts/InterTight-Bold.woff2') format('woff2'); }
 
 :root {
@@ -312,3 +316,26 @@ h2 + .cards, .cards { margin-top: 0; }
 .oldway { margin-top: 20px; border-top: 1px solid var(--line, #e5e2dc); padding-top: 14px; }
 .oldway > summary { cursor: pointer; font-weight: 600; }
 .oldway[open] > summary { margin-bottom: 10px; }
+
+/* The Relay loader (loader.js, from live-translate) beside the heading while the church computer works or waits. */
+.workhead { display: flex; align-items: center; gap: 16px; }
+.workhead > h2 { margin: 0; }
+.loader { position: relative; height: 40px; aspect-ratio: 93.43 / 111.27; flex: none; color: var(--ink); }
+.loader[hidden] { display: none; }
+.loader .slot { position: absolute; container-type: size; }
+.loader .face { position: absolute; inset: 0; display: grid; place-items: center; will-change: transform, opacity; }
+.loader svg { width: 100%; height: 100%; display: block; fill: currentColor; overflow: visible; }
+.loader .g { font-weight: 700; line-height: 1; white-space: nowrap; font-size: 80cqh; }
+.loader .g-ja { font-family: 'HB Loader JA', 'Hiragino Sans', 'Yu Gothic', sans-serif; }
+.loader .g-fa { font-family: 'HB Loader FA', 'Noto Sans Arabic', 'Geeza Pro', Tahoma, sans-serif; font-size: 104cqh; translate: 0 -12cqh; }
+.loader .g-zh-Hant { font-family: 'HB Loader TC', 'PingFang TC', 'Microsoft JhengHei', sans-serif; }
+.meanwhile { margin-top: 16px; }
+.meanwhile .saved { min-height: 1.5em; }
+/* The secondary filters under the toolbar: quiet text tabs, not a second big switch. */
+.seg.seg-minor { display: inline-flex; background: none; padding: 0; gap: 4px; margin: 0 0 12px; }
+.seg.seg-minor label { flex: none; }
+.seg.seg-minor span { min-height: 30px; padding: 4px 12px; font-weight: 500; }
+.seg.seg-minor input:checked + span { background: var(--muted); box-shadow: none; }
+.again { margin-top: 20px; }
+.again .row { gap: 8px; }
+.meanwhile .shot { max-width: 640px; }

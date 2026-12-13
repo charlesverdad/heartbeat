@@ -1,5 +1,25 @@
 // Tiny DOM helpers and shared pieces. No framework, no innerHTML with data.
 import { api, say } from './api.js';
+import { loader } from './loader.js';
+
+/**
+ * The Relay loader beside a stage heading: on while the church computer works on the job or the job
+ * waits for one; off when it waits for a person, has failed, or is done. (Reduced motion: loader.js
+ * crossfades in place.) Returns { el, update(job) }.
+ */
+const MACHINE_STATES = ['queued', 'fetching', 'transcribing', 'resolving', 'translating', 'building', 'rendering', 'delivering', 'publishing'];
+
+export function machineLoader() {
+	const el = loader();
+	return {
+		el,
+		update(job) {
+			const on = MACHINE_STATES.includes(job.state) && job.waiting_on !== 'person';
+			el.hidden = !on;
+			if (on) el.play();
+		},
+	};
+}
 
 export function h(tag, props, ...kids) {
 	const el = document.createElement(tag);

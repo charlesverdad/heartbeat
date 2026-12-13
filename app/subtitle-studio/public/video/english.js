@@ -81,8 +81,15 @@ export async function mountEnglish(root, ctx) {
 
 	const inSpan = (s) => s.end > t0 && s.start < t1;
 	const lines = () => sentences.filter(inSpan);
-	const needsLook = (s) => s.kind === 'speech' && s.suggest && !dismissed.has(s.sid) && s.text === s.base;
+	// The AI check decides (0.5.1): `decision` is fix (applied), ask (needs a look), note or keep (fine
+	// as heard), or unchecked (the AI could not answer for it). Jobs from before 0.5.1 have no decision:
+	// every suggestion needs a look, as it did then.
+	const decision = (s) => s.suggest?.decision;
+	const needsLook = (s) => s.kind === 'speech' && s.suggest && !dismissed.has(s.sid) && s.text === s.base && (!decision(s) || decision(s) === 'ask' || decision(s) === 'unchecked');
+	const aiFixed = (s) => s.kind === 'speech' && decision(s) === 'fix' && typeof s.suggest.from === 'string' && s.text !== s.suggest.from;
+	const unsure = (s) => s.kind === 'speech' && !!s.suggest && (s.suggest.words?.length > 0 || !!decision(s));
 	const looks = () => lines().filter(needsLook);
+	const SHOWN = { look: needsLook, ai: aiFixed, unsure };
 	const suggestionOf = (s) => {
 		const g = s.suggest || {};
 		if (typeof g.suggest === 'string' && g.suggest.trim() && g.suggest.trim() !== s.text.trim()) return g.suggest.trim();
@@ -130,11 +137,15 @@ export async function mountEnglish(root, ctx) {
 		} else if (editing === s.sid) {
 			body.append(editBox(s));
 		} else {
-			body.append(h('button', { type: 'button', class: 'text', 'aria-label': `Edit the line at ${fmt(s.start - t0)}`, onclick: () => startEdit(s) }, highlight(s.text, look ? s.suggest.words : null, query)));
-			if (fixed) tags.append(h('span', { class: 'tag fixed', text: 'Fixed' }));
+			body.append(h('button', { type: 'button', class: 'text', 'aria-label': `Edit the line at ${fmt(s.start - t0)}`, onclick: () => startEdit(s) }, highlight(s.text, look || filter === 'unsure' ? s.suggest?.words : null, query)));
+			const byAi = aiFixed(s);
+			if (byAi) tags.append(h('button', { type: 'button', class: 'tag fixed', 'aria-expanded': String(filter === 'ai' || expanded.has(s.sid)), onclick: () => toggle(s), text: 'Fixed by AI' }));
+			else if (fixed) tags.append(h('span', { class: 'tag fixed', text: 'Fixed' }));
 			if (look) tags.append(h('button', { type: 'button', class: 'tag check', 'aria-expanded': String(filter === 'look' || expanded.has(s.sid)), onclick: () => toggle(s), text: 'Check' }));
 		}
-		if (look && editing !== s.sid && (filter === 'look' || expanded.has(s.sid))) body.append(fixPanel(s));
+		const open = filter === 'look' || filter === 'unsure' || expanded.has(s.sid);
+		if (editing !== s.sid && aiFixed(s) && (filter === 'ai' || expanded.has(s.sid))) body.append(undoPanel(s));
+		else if (editing !== s.sid && open && (look || (filter === 'unsure' && s.text === s.base && suggestionOf(s)))) body.append(fixPanel(s));
 		if (notes.has(s.sid)) body.append(h('p', { class: 'warnline', role: 'alert', text: notes.get(s.sid) }));
 		li.append(play, time, body, tags);
 		rows.set(s.sid, li);
@@ -145,7 +156,7 @@ export async function mountEnglish(root, ctx) {
 		const s = sentences.find((x) => x.sid === sid);
 		const old = rows.get(sid);
 		if (!s || !old) return;
-		if (filter === 'look' && !needsLook(s) && editing !== sid) {
+		if (SHOWN[filter] && !SHOWN[filter](s) && editing !== sid) {
 			old.remove();
 			seen.unobserve(old);
 			rows.delete(sid);
@@ -161,13 +172,13 @@ export async function mountEnglish(root, ctx) {
 	function drawList() {
 		const q = query.trim().toLowerCase();
 		let ls = lines();
-		if (filter === 'look') ls = ls.filter(needsLook);
+		if (SHOWN[filter]) ls = ls.filter(SHOWN[filter]);
 		if (q) ls = ls.filter((s) => s.text.toLowerCase().includes(q));
 		seen.disconnect();
 		rows.clear();
 		list.replaceChildren(...ls.map(row));
 		if (!ls.length) {
-			list.append(h('li', { class: 'hint', style: { padding: '24px 8px' }, text: q ? 'No line has that word.' : filter === 'look' ? 'Nothing left to look at. Switch to “All lines” to read the rest.' : 'No lines in the sermon.' }));
+			list.append(h('li', { class: 'hint', style: { padding: '24px 8px' }, text: q ? 'No line has that word.' : filter === 'look' ? 'Nothing left to look at. Switch to “All lines” to read the rest.' : filter === 'ai' ? 'The AI fixed nothing by itself.' : filter === 'unsure' ? 'No unsure words.' : 'No lines in the sermon.' }));
 		}
 		for (const li of rows.values()) seen.observe(li);
 		drawCounts();
@@ -271,6 +282,23 @@ export async function mountEnglish(root, ctx) {
 		bump(s);
 		redraw(s.sid);
 	}
+	/** A line the AI fixed by itself: what it was, why, and one click back. */
+	function undoPanel(s) {
+		const g = s.suggest;
+		const undo = async () => {
+			bump(s);
+			if (await sendEdit(s, 'en', g.from)) expanded.delete(s.sid);
+			redraw(s.sid);
+		};
+		return h(
+			'div',
+			{ class: 'fix-panel', role: 'group', 'aria-label': `What the AI changed at ${fmt(s.start - t0)}` },
+			h('div', { class: 'q' }, 'It was: ', h('span', { text: `“${g.from}”` })),
+			g.why ? h('div', { class: 'why', text: g.why }) : null,
+			h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn', onclick: undo }, 'Undo'), h('button', { type: 'button', class: 'btn', onclick: () => startEdit(s) }, 'Type it')),
+		);
+	}
+
 	function fixPanel(s) {
 		const sug = suggestionOf(s);
 		const g = s.suggest || {};
@@ -349,13 +377,19 @@ export async function mountEnglish(root, ctx) {
 		});
 		return [h('label', {}, inp, label), inp];
 	};
+	const aiLbl = h('span');
+	const unsureLbl = h('span');
 	const [allLab, allIn] = mk('all', allLbl);
 	const [lookLab, lookIn] = mk('look', lookLbl);
+	const [aiLab] = mk('ai', aiLbl);
+	const [unsureLab] = mk('unsure', unsureLbl);
 	function drawCounts() {
 		const ls = lines();
 		allLbl.textContent = `All ${ls.length} lines`;
 		const k = looks().length;
 		lookLbl.replaceChildren('Needs a look', h('span', { class: 'num-chip', text: String(k) }));
+		aiLbl.textContent = `Fixed by AI (${ls.filter(aiFixed).length})`;
+		unsureLbl.textContent = `All unsure words (${ls.filter(unsure).length})`;
 	}
 	const findIn = h('input', { type: 'search', id: 'find', placeholder: 'Find a word', autocomplete: 'off' });
 	findIn.addEventListener('input', () => {
@@ -390,6 +424,28 @@ export async function mountEnglish(root, ctx) {
 		remember = rem.checked;
 		localStorage.setItem('hb-remember', JSON.stringify(remember));
 	});
+	// "Run the AI check again": back to the AI with the rules of 0.5.1. A confirm line, not a dialog.
+	const again = h('div', { class: 'again' });
+	function drawAgain(asking, problem) {
+		if (!asking) {
+			return again.replaceChildren(h('button', { type: 'button', class: 'link', onclick: () => drawAgain(true) }, 'Run the AI check again'), problem ? h('p', { class: 'warnline', role: 'alert', text: problem }) : '');
+		}
+		const go = h('button', { type: 'button', class: 'btn small solid' }, 'Run it again');
+		go.addEventListener('click', async () => {
+			go.disabled = true;
+			try {
+				ctx.setJob((await api('POST', `/jobs/${id}/recheck`, {})).job);
+			} catch (e) {
+				drawAgain(false, say(e));
+				if (e.code === 'wrong_state') ctx.refresh().catch(() => {});
+			}
+		});
+		again.replaceChildren(
+			h('p', { class: 'hint', text: 'The AI reads the sermon again and decides the unsure words afresh. Lines you changed stay as they are; its open questions are replaced. A few minutes.' }),
+			h('div', { class: 'row' }, go, h('button', { type: 'button', class: 'btn small ghost', onclick: () => drawAgain(false) }, 'Cancel')),
+		);
+	}
+	drawAgain(false);
 	const err = h('p', { class: 'warnline', role: 'alert' });
 	const next = h('button', { type: 'button', class: 'btn primary' }, 'Next: languages and style', icon('arrow', 18));
 	next.addEventListener('click', async () => {
@@ -409,7 +465,7 @@ export async function mountEnglish(root, ctx) {
 		h(
 			'section',
 			{ class: 'row', style: { justifyContent: 'space-between', alignItems: 'flex-end', gap: '24px' } },
-			h('div', { class: 'intro' }, h('h1', { text: 'Check the English' }), h('p', { text: "The translation can only be as good as this. Click any line to fix it, and play a line to hear it. Words we're unsure of are marked, so you can skip straight to them." })),
+			h('div', { class: 'intro' }, h('h1', { text: 'Check the English' }), h('p', { text: "The translation can only be as good as this. Click any line to fix it, and play a line to hear it. The AI has already fixed what it was sure of; “Needs a look” is only where the meaning depends on it." })),
 			h('div', { class: 'checked', 'aria-label': 'Progress' }, h('div', { class: 'lbl' }, checkedLbl, ofLbl), checkedBar),
 		),
 		h(
@@ -419,6 +475,7 @@ export async function mountEnglish(root, ctx) {
 				'section',
 				{ class: 'main', 'aria-label': 'Transcript' },
 				h('div', { class: 'toolbar', role: 'toolbar', 'aria-label': 'Transcript tools' }, h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'Show' }, allLab, lookLab), h('label', { class: 'find' }, h('span', { class: 'sr', text: 'Find in transcript' }), findIn)),
+				h('div', { class: 'seg seg-minor', role: 'radiogroup', 'aria-label': 'Also show' }, aiLab, unsureLab),
 				replaceBox,
 				outside ? h('p', { class: 'hint', text: `${outside} lines before and after the sermon are left out.` }) : null,
 				list,
@@ -431,6 +488,7 @@ export async function mountEnglish(root, ctx) {
 				err,
 				next,
 				h('p', { class: 'hint', text: "You can move on before you finish: lines you haven't checked are translated as they are." }),
+				again,
 			),
 		),
 	);

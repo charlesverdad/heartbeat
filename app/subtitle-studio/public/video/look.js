@@ -1,7 +1,7 @@
 // Step 3: languages and style, with a live preview over a saved frame. The same editor is
 // used on the last page to restyle a finished video.
 import { api, say, artifact } from './api.js';
-import { h, icon, progressBar, setProgress, runnerNote, failedCard, workLog, wholeJob } from './ui.js';
+import { h, icon, progressBar, setProgress, runnerNote, failedCard, workLog, wholeJob, machineLoader } from './ui.js';
 
 export const LANGS = {
 	fa: { native: 'فارسی', english: 'Farsi', dir: 'rtl', family: "Vazirmatn, 'Noto Sans Arabic', -apple-system, 'Segoe UI', sans-serif", weight: 600, bump: 4, text: 'عیسی به او گفت: «من قیامت و حیات هستم.»' },
@@ -269,8 +269,10 @@ function progress(root, ctx) {
 	const sub = h('p', { class: 'sub' });
 	const note = h('div');
 	const fail = h('div');
+	const spin = machineLoader();
 	function draw() {
 		const job = ctx.job;
+		spin.update(job);
 		const failed = job.state === 'failed';
 		const state = failed ? job.failed_stage : job.state;
 		const at = Math.max(0, STAGES.findIndex((s) => s[0] === state));
@@ -297,7 +299,7 @@ function progress(root, ctx) {
 	}
 	root.append(
 		h('section', { class: 'intro' }, h('h1', { text: 'Translating' }), h('p', { text: "You can leave this page. It keeps going, and the next step opens when it's done." })),
-		h('div', { class: 'cols' }, h('div', { class: 'main' }, h('section', { class: 'panel', 'aria-live': 'polite' }, head, sub, bar, log.live, stages, log.heard, note, fail), log.box)),
+		h('div', { class: 'cols' }, h('div', { class: 'main' }, h('section', { class: 'panel', 'aria-live': 'polite' }, h('div', { class: 'workhead' }, spin.el, head), sub, bar, log.live, stages, log.heard, note, fail), log.box)),
 	);
 	draw();
 	return { update: draw };

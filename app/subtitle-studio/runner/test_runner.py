@@ -449,6 +449,46 @@ class R2Delivery(unittest.TestCase):
         jc.video_start("a.mp4", 5, "m" * 32)
         self.assertIn(b'"epoch": 4', seen[1].data)
 
+    def test_llm_reads_the_streamed_answer_and_its_progress(self):
+        def res(body, ctype):
+            class Res(io.BytesIO):
+                status = 200
+                headers = {"content-type": ctype}
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+            return Res(body)
+        reply = {"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 3, "completion_tokens": 1}}
+        lines = [{"progress": {"tokens": 0}}, {"progress": {"tokens": 120}}, {"progress": {"tokens": 1240}}, {"done": reply}]
+        seen, ticks = [], []
+
+        def opener(req, timeout=None):
+            seen.append((req, timeout))
+            return res(b"".join(_json.dumps(x).encode() + b"\n" for x in lines), "application/x-ndjson; charset=utf-8")
+        jc = client.Client("https://x.test", "tok", opener=opener).job("j1", 4)
+        self.assertEqual(jc.llm({"messages": [], "kind": "resolve"}, on_progress=ticks.append), reply)
+        self.assertEqual(ticks, [0, 120, 1240])
+        self.assertIn("x-ndjson", seen[0][0].get_header("Accept"))
+        self.assertEqual(seen[0][1], client.LLM_IDLE_S, "the timeout is per read: an idle timeout")
+        # An error line becomes the same ApiError a plain HTTP error would.
+        lines[:] = [{"progress": {"tokens": 5}}, {"error": {"status": 503, "code": "llm_upstream", "message": "the AI service stopped answering: try again"}}]
+        with self.assertRaises(client.ApiError) as e:
+            jc.llm({"messages": []})
+        self.assertEqual(e.exception.status, 503)
+        lines[:] = [{"error": {"status": 409, "code": "stale_epoch", "message": "lease lost"}}]
+        with self.assertRaises(client.StaleEpoch):
+            jc.llm({"messages": []})
+        lines[:] = [{"progress": {"tokens": 5}}]   # the stream stopped without an answer
+        with self.assertRaises(client.ApiError) as e:
+            jc.llm({"messages": []})
+        self.assertEqual(e.exception.status, 503)
+        # An older Worker answers with one JSON object.
+        jc2 = client.Client("https://x.test", "tok", opener=lambda req, timeout=None: res(_json.dumps(reply).encode(), "application/json")).job("j1", 4)
+        self.assertEqual(jc2.llm({"messages": []}), reply)
+
 
 class Inputs(unittest.TestCase):
     def test_missing_audio_is_re_extracted_from_the_source(self):

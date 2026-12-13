@@ -694,3 +694,42 @@ stops the suggestions, never the job. Cost: the model no longer sees the whole s
 line 300 fixes it on line 12" now only works within a part and through the known-names list). Translation calls went from
 200 to 80 lines for the same limit (they must succeed, so they keep three tries). The runner's `/llm` timeout (180 s) is
 above the Worker's 110 s.
+
+## 0.5.1 (2026-12-13)
+
+### The AI check decides (principle decided by Charles 2026-12-13; thresholds by Opus-5.5)
+
+Charles: "make the AI figure out more of the words and only give it to me if it really makes sense, and if the
+meaning changes drastically". 0.5.0 flagged every Whisper low-confidence line (180+ on one sermon); by hand,
+with the resolver brief, about 30 need a person.
+
+- Every suspect line (and the rest of the sermon, as context) goes to the AI in parts of 250 lines. The brief
+  (`youtube/zh_subs/ASR_RESOLVER_BRIEF.md`) asks for a `decision` per marked line: keep / fix / ask, with
+  `confidence` and `meaning_changes`.
+- The runner enforces the rule whatever the model says (`provider.decide`, constants in `provider.py`):
+  - **fix** is applied only when `confidence` is in `FIX_CONFIDENCE` (`high`) and it rewrites at most
+    `FIX_MAX_CHANGED_WORDS` (6) words;
+  - **ask** ("Needs a look") only when `meaning_changes` is true (names, numbers, verses, negations, claims;
+    `ASK_NEEDS_MEANING_CHANGE`) and the model is not sure, or a sure fix is too big to apply silently;
+  - anything else is a **note** (shown under "All unsure words") or **keep**.
+  - A part the AI could not answer leaves its suspects **unchecked**, which still need a look (as in 0.5.0).
+- Applied fixes go the way of a person's edit (`store.putSuggestions`, fixes): only over the text the runner saw
+  (base hash), the original stays in `base`, the edits audit names `AI`, and Undo is an ordinary edit back.
+  Translation reads the fixed English like any other.
+- The page: "Needs a look (n)" is only ask/unchecked; "Fixed by AI (n)" (with Undo) and "All unsure words (n)"
+  are secondary filters. Send's "Unsure" note counts only what still needs a person; nothing gates on (a)/(b).
+- Jobs made before 0.5.1 have no decisions: every suggestion still needs a look. "Run the AI check again"
+  (English check only: `POST /jobs/:id/recheck`) sends the job back to resolving; lines a person changed are
+  left alone (the runner skips lines whose text is no longer their base), open suggestions are replaced.
+
+### Streamed AI calls
+
+The Worker asks Azure (v1 API: `/openai/v1/chat/completions`, the deployment as `model`; a dated
+`AZURE_OPENAI_API_VERSION`, if set, uses the old per-deployment URL) for a stream with
+`stream_options.include_usage`. A call ends after 60 s without bytes once words flow (180 s before the first word: a
+reasoning model is silent while it thinks) and after 10 min in all. Usage comes from the last chunk; a stream that
+stops before the end, times out, or whose runner hangs up is charged the full reservation (the reservation TTL is
+now 12 min, longer than any call). A runner that asks for `application/x-ndjson` gets `{"progress":{"tokens":n}}`
+lines (at least every 10 s) and then `{"done":…}` or `{"error":…}`; an older runner gets one JSON reply. The runner
+names a call kind (`resolve` | `translate`); the Worker maps it to fixed upstream values (`resolve` →
+`reasoning_effort: low`), never a value from the runner.

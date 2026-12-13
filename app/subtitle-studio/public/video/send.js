@@ -136,7 +136,9 @@ async function check(root, ctx) {
 			if (!tr) out.push({ reason: `No ${LANG_NAME[lang]} yet`, problem: true });
 			else if (tr.stale) out.push({ reason: `${LANG_NAME[lang]} is for older English`, problem: true });
 		}
-		if (s.suggest && s.text === s.base && !dismissed.has(s.sid) && !out.length) out.push({ reason: 'Unsure', problem: false });
+		// Only what still needs a person (0.5.1: the AI's own fixes and "fine as heard" lines do not).
+		const d = s.suggest?.decision;
+		if (s.suggest && s.text === s.base && !dismissed.has(s.sid) && (!d || d === 'ask' || d === 'unchecked') && !out.length) out.push({ reason: 'Unsure', problem: false });
 		return out;
 	};
 	const worth = () => speech().filter((s) => reasonsOf(s).length);

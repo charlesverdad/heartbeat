@@ -1,8 +1,9 @@
 // Step 1 for a job that exists: progress while the church computer fetches and transcribes,
 // then the sermon span picker (start and end, with Play at each end).
 import { api, say, artifact } from './api.js';
-import { h, icon, fmt, fmtLong, parseTime, progressBar, setProgress, runnerNote, failedCard, STATE_WORDS, workLog, wholeJob } from './ui.js';
+import { h, icon, fmt, fmtLong, parseTime, progressBar, setProgress, runnerNote, failedCard, STATE_WORDS, workLog, wholeJob, machineLoader } from './ui.js';
 import { createPlayer } from './player.js';
+import { createStyleEditor } from './look.js';
 
 const PRE = [
 	['fetching', 'Getting the video', 'The church computer is copying it and listening to the sound.'],
@@ -25,9 +26,13 @@ function progress(root, ctx) {
 	const head = h('h2');
 	const sub = h('p', { class: 'sub' });
 	const fail = h('div');
+	const spin = machineLoader();
+	const meanwhile = whileYouWait(ctx);
 
 	function draw() {
 		const job = ctx.job;
+		spin.update(job);
+		meanwhile.el.hidden = job.state === 'failed' || job.state === 'uploading';
 		const failed = job.state === 'failed';
 		const state = failed ? job.failed_stage : job.state;
 		const at = Math.max(0, PRE.findIndex((s) => s[0] === state));
@@ -68,10 +73,51 @@ function progress(root, ctx) {
 			h('h1', { text: ctx.job.title }),
 			h('p', { text: "We're getting the video ready. You can leave this page: it keeps going, and you'll find it under “Your recent videos” on the first page." }),
 		),
-		h('div', { class: 'cols' }, h('div', { class: 'main' }, h('section', { class: 'panel', 'aria-live': 'polite' }, head, sub, bar, log.live, stages, log.heard, note, fail), log.box)),
+		h('div', { class: 'cols' }, h('div', { class: 'main' }, h('section', { class: 'panel', 'aria-live': 'polite' }, h('div', { class: 'workhead' }, spin.el, head), sub, bar, log.live, stages, log.heard, note, fail), log.box, meanwhile.el)),
 	);
 	draw();
-	return { update: draw };
+	return { update: draw, destroy: meanwhile.destroy };
+}
+
+/**
+ * "While you wait": the languages and the subtitle look can be chosen while the computer works.
+ * Each change is kept on the website (PUT /choices); the style step opens with it, and translating
+ * and the video use whatever was chosen last.
+ */
+function whileYouWait(ctx) {
+	const job = ctx.job;
+	const saved = h('p', { class: 'hint saved', 'aria-live': 'polite' });
+	let timer = null;
+	let seq = 0;
+	const save = () => {
+		clearTimeout(timer);
+		saved.textContent = '';
+		timer = setTimeout(async () => {
+			const my = ++seq;
+			try {
+				const r = await api('PUT', `/jobs/${job.id}/choices`, { style: ed.getStyle() });
+				if (my !== seq) return;
+				ctx.job.style = r.job.style;
+				ctx.job.langs = r.job.langs;
+				saved.textContent = 'Saved. You can still change it later.';
+			} catch (e) {
+				if (my === seq) saved.textContent = say(e);
+			}
+		}, 700);
+	};
+	const ed = createStyleEditor({ job, style: job.style, onChange: save });
+	const el = h(
+		'section',
+		{ class: 'panel meanwhile', 'aria-labelledby': 'meanwhile' },
+		h('h2', { id: 'meanwhile', text: 'While you wait: choose the languages and how the subtitles look' }),
+		h('p', { class: 'sub', text: 'Nothing here holds the computer up. What you choose is used when it gets to translating, and you can change it again at the “Languages and style” step.' }),
+		ed.preview,
+		h('section', { 'aria-labelledby': 'lg' }, h('h2', { id: 'lg', text: 'Languages', style: { marginBottom: '12px' } }), ed.langs),
+		ed.cards,
+		ed.presets,
+		saved,
+	);
+	return { el, destroy: () => clearTimeout(timer) };
 }
 
 function span(root, ctx) {

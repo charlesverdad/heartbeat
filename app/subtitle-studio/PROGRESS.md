@@ -235,4 +235,13 @@ Deploy (Charles's OK): `deploy.sh --secret` (sets AZURE_SPEECH_KEY), then `scrip
       Resume wake both slots at once.
 - [x] `MAC_APP_PREFIX` moved out of the Worker entry into `src/macapp.mjs`: local `wrangler dev` refused to start on an
       exported string. A test now checks the entry exports only functions.
-- [x] Tests: Worker 134, runner 110, pipeline 313.
+- [x] AI calls stream (DESIGN.md "Streamed AI calls"): idle timeout instead of 110 s total; NDJSON progress to the
+      runner ("AI checking part 2 of 3: writing (1,240 tokens so far)"); resolver kind → reasoning_effort low;
+      resolver parts 120 -> 250 lines. **Deploy check:** the Worker now calls Azure's v1 API; try one resolve on
+      production before relying on it (set AZURE_OPENAI_API_VERSION to a dated version to fall back).
+- [x] The AI check decides (DESIGN.md "The AI check decides"): sure fixes applied and audited as by AI (Undo);
+      "Needs a look" only for unsure, meaning-changing lines; "Fixed by AI" and "All unsure words" filters.
+- [x] "Run the AI check again" on the English check page (sends the job back to resolving; a person's lines stay).
+- [x] While the computer works: the Relay loader (copied from live-translate) beside the stage heading, and
+      "While you wait: choose the languages and how the subtitles look" (PUT /jobs/:id/choices).
+- [x] Tests: Worker 150, runner 114, pipeline 320. Earlier rounds: Worker 134, runner 110, pipeline 313.
