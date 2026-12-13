@@ -135,6 +135,20 @@ function ago(s) {
 
 const QUIET_S = 120; // a computer not heard from for this long may be asleep
 
+const WAITING_WORDS = {
+	computer: 'Waiting for the church computer to pick this up',
+	person: 'Waiting for you: nothing moves until you go on',
+};
+
+/**
+ * The whole job's progress, 0..1: the Worker's `overall` (stage shares in src/progress.mjs). An older Worker
+ * sends none: then the stage's own progress, or null for the moving bar.
+ */
+export function wholeJob(job) {
+	if (typeof job.overall === 'number') return job.overall;
+	return typeof job.progress === 'number' ? job.progress : null;
+}
+
 /**
  * What the church computer is doing: the live line and percentage under the bar, when the computer
  * was last heard from, and an expandable list of its recent steps (newest first). The list sits
@@ -155,8 +169,9 @@ export function workLog(ctx) {
 	function update() {
 		const job = ctx.job;
 		const working = !!job.runner && job.state !== 'failed';
-		const pct = working && typeof job.progress === 'number' ? `${Math.round(job.progress * 100)}%` : '';
-		const now = working ? job.data?.now || '' : '';
+		const whole = wholeJob(job);
+		const pct = job.state !== 'failed' && whole != null ? `${Math.round(whole * 100)}% of the whole job` : '';
+		const now = working ? job.data?.now || '' : WAITING_WORDS[job.waiting_on] || '';
 		live.replaceChildren(...(pct ? [h('b', { text: pct })] : []), ...(pct && now ? [' · '] : []), now);
 		live.hidden = !pct && !now;
 		if (ctx.seenAt && (working || job.waiting_for_runner)) {

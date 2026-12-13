@@ -1,7 +1,7 @@
 // Step 3: languages and style, with a live preview over a saved frame. The same editor is
 // used on the last page to restyle a finished video.
 import { api, say, artifact } from './api.js';
-import { h, icon, progressBar, setProgress, runnerNote, failedCard, workLog } from './ui.js';
+import { h, icon, progressBar, setProgress, runnerNote, failedCard, workLog, wholeJob } from './ui.js';
 
 export const LANGS = {
 	fa: { native: 'فارسی', english: 'Farsi', dir: 'rtl', family: "Vazirmatn, 'Noto Sans Arabic', -apple-system, 'Segoe UI', sans-serif", weight: 600, bump: 4, text: 'عیسی به او گفت: «من قیامت و حیات هستم.»' },
@@ -278,7 +278,7 @@ function progress(root, ctx) {
 		head.textContent = failed ? 'Stopped' : STAGES[at][1];
 		sub.textContent = STAGES[at][2];
 		bar.hidden = failed;
-		setProgress(bar, typeof job.progress === 'number' ? job.progress : null);
+		setProgress(bar, wholeJob(job));
 		note.replaceChildren(runnerNote(job, ctx.online, ctx.lowDisk) || '');
 		log.update();
 		fail.replaceChildren(

@@ -1470,14 +1470,14 @@ class ActivityReports(unittest.TestCase):
         t[0] += 10
         yp("YTPROG 600000000 NA 1200000000 8000000 75")
         _, kw = jc.reports[-1]
-        self.assertEqual(kw["data"]["now"], "Downloading the picture: 50% of 1.2 GB, at 8.0 MB/s, about 1 min 15 s left")
-        self.assertAlmostEqual(kw["progress"], 0.225)
+        self.assertEqual(kw["data"]["now"], "Downloading the video: 0.6 of 1.2 GB, at 8.0 MB/s, about 1 min 15 s left")
+        self.assertAlmostEqual(kw["progress"], 0.4)
         yp("[download] Destination: /w/tmp-yt.f140.m4a")
         t[0] += 10
         yp("YTPROG 1000 2000 NA NA NA")
         _, kw = jc.reports[-1]
-        self.assertTrue(kw["data"]["now"].startswith("Downloading the sound: 50%"))
-        self.assertAlmostEqual(kw["progress"], 0.475)
+        self.assertTrue(kw["data"]["now"].startswith("Downloading the sound: 1.0 of 2.0 KB"))
+        self.assertAlmostEqual(kw["progress"], 0.825)
         t[0] += 10
         yp("[Merger] Merging formats into \"/w/tmp-yt.mp4\"")
         self.assertIn("Putting the picture and the sound together", jc.reports[-1][1]["activity"])
@@ -1523,6 +1523,44 @@ class ActivityReports(unittest.TestCase):
         self.assertEqual(activity.fmt_bytes(512), "512 bytes")
         self.assertEqual(activity.fmt_secs(75), "1 min 15 s")
         self.assertEqual(activity.fmt_secs(5400), "1 h 30 min")
+        self.assertEqual(activity.fmt_of(1_200_000_000, 3_400_000_000), "1.2 of 3.4 GB")
+        self.assertEqual(activity.fmt_of(5_000_000, 80_000_000), "5.0 of 80.0 MB")
+
+    def test_the_whole_job_percent_from_the_website_lands_in_status_json_for_the_menu_bar(self):
+        import activity, json as _json
+
+        class Answers(FakeJob):
+            def report(self, stage, **kw):
+                super().report(stage, **kw)
+                return {"job": {"title": "Sunday", "overall": 0.31}}
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "status.json"
+            act = activity.Activity(Answers(), "fetching", out=lambda *a, **k: None, status_path=path)
+            act.status("Downloading the video: 1.0 of 1.2 GB", 0.7)
+            st = _json.loads(path.read_text())
+        self.assertEqual((st["title"], st["stage"], st["overall"], st["now"]), ("Sunday", "fetching", 0.31, "Downloading the video: 1.0 of 1.2 GB"))
+
+    def test_the_daemon_reports_its_jobs_and_pauses_on_request(self):
+        import json as _json
+        with tempfile.TemporaryDirectory() as d:
+            r = daemon.Runner.__new__(daemon.Runner)
+            r.args = type("A", (), {"name": "mini"})()
+            r.workdir = pathlib.Path(d)
+            r.lock = __import__("threading").Lock()
+            r.active = {"a" * 32}
+            r.paused = __import__("threading").Event()
+            r.last_ok, r.problem = time.time(), None
+            (r.workdir / ("a" * 32)).mkdir()
+            (r.workdir / ("a" * 32) / "status.json").write_text(_json.dumps({"title": "Sunday", "overall": 0.5, "now": "Making the video"}))
+            st = r.status()
+            self.assertTrue(st["online"])
+            self.assertFalse(st["paused"])
+            self.assertEqual(st["jobs"][0]["overall"], 0.5)
+            r.paused.set()
+            r.stop = __import__("threading").Event()
+            r.client = None   # a paused runner must not even try to claim
+            r.slot_once(True, "heavy")
+            self.assertTrue(r.status()["paused"])
 
 
 if __name__ == "__main__":

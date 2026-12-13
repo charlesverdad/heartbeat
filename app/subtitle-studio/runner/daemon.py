@@ -180,6 +180,11 @@ class Runner:
         self.workdir.mkdir(parents=True, exist_ok=True)
         self.client = Client(args.base, keychain_token(args.name))
         self.stop = threading.Event()
+        # Pause (SIGUSR1) and resume (SIGUSR2), from the menu-bar app: a paused runner finishes the stage it is
+        # in and takes no new one.
+        self.paused = threading.Event()
+        self.last_ok = None        # time.time() of the last heartbeat the website answered
+        self.problem = None        # a short problem the menu-bar app shows (e.g. "the website wants a newer runner")
         self.busy_heavy = False
         self.active = set()
         self.children = set()   # pids of running stage processes (each leads its own group)
@@ -223,10 +228,16 @@ class Runner:
                                           low_disk=self.low_disk(), delivers=delivers(),
                                           local_dir=delivery_targets()[0],
                                           recordings_dir=str(recordings_folder() or "") or None)
+                self.last_ok, self.problem = time.time(), None
                 if r and r.get("min_version") and version_tuple(r["min_version"]) > version_tuple(VERSION):
                     log.error("the server wants runner %s or newer (this is %s): pull and restart", r["min_version"], VERSION)
+                    self.problem = f"The website wants a newer version of this app ({r['min_version']}). Download it again from the setup page."
+            except ApiError as e:
+                log.warning("heartbeat: %s", redact(e))
+                self.problem = "The website refused this computer's key. Set the key again from the menu." if e.status in (401, 403) else f"The website answered {e.status}."
             except Exception as e:  # keep beating through network blips
                 log.warning("heartbeat: %s", redact(e))
+                self.problem = "Can't reach the website. Is the internet on?"
             self.stop.wait(HEARTBEAT_S)
 
     def recordings_loop(self):
@@ -290,6 +301,10 @@ class Runner:
                 self.stop.wait(POLL_S)
 
     def slot_once(self, heavy, name):
+        paused = getattr(self, "paused", None)   # tests build a bare Runner
+        if paused is not None and paused.is_set():
+            self.stop.wait(2)
+            return
         if heavy and self.low_disk():
             # Free what the sweep may take; if there is still no room, take no heavy work at all
             # (a download or burn could fill the disk the rest of the machine lives on).
@@ -387,6 +402,33 @@ class Runner:
             except Exception as e:
                 log.warning("report crash: %s", redact(e))
 
+    def status(self):
+        """What the menu-bar app shows: online or not, paused, a problem, and each job being worked on (its
+        stage's status.json: title, stage, the whole job's % from the website, the live line)."""
+        with self.lock:
+            active = sorted(self.active)
+        jobs = []
+        for jid in active:
+            try:
+                jobs.append(json.loads((self.workdir / jid / "status.json").read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                jobs.append({"job": jid})
+        online = self.last_ok is not None and time.time() - self.last_ok < 3 * HEARTBEAT_S
+        return {"version": VERSION, "name": self.args.name, "online": online, "paused": self.paused.is_set(),
+                "problem": self.problem, "jobs": jobs, "low_disk": self.low_disk(), "at": time.time()}
+
+    def status_loop(self):
+        """runner-status.json, every 2 s (SUBS_STATUS_FILE, default next to the job folders)."""
+        path = pathlib.Path(os.environ.get("SUBS_STATUS_FILE") or self.workdir / "runner-status.json").expanduser()
+        while not self.stop.is_set():
+            try:
+                tmp = path.with_name("tmp-" + path.name)
+                tmp.write_text(json.dumps(self.status()), encoding="utf-8")
+                tmp.replace(path)
+            except Exception as e:
+                log.debug("status: %s", e)
+            self.stop.wait(2)
+
     @staticmethod
     def kill(child):
         try:
@@ -418,6 +460,12 @@ class Runner:
         if problems:
             for p in problems:
                 log.error("preflight: %s", p)
+            self.problem = "Can't start: " + "; ".join(problems)
+            try:
+                path = pathlib.Path(os.environ.get("SUBS_STATUS_FILE") or self.workdir / "runner-status.json").expanduser()
+                path.write_text(json.dumps(self.status()), encoding="utf-8")
+            except Exception:
+                pass
             sys.exit(1)
         threads = [threading.Thread(target=f, daemon=True) for f in
                    (self.heartbeat_loop, self.recordings_loop, self.canary_loop, self.cleanup_loop)]
@@ -427,6 +475,9 @@ class Runner:
             t.start()
         signal.signal(signal.SIGTERM, self.shutdown)
         signal.signal(signal.SIGINT, self.shutdown)
+        signal.signal(signal.SIGUSR1, lambda *_: (self.paused.set(), log.info("paused: no new work is taken")))
+        signal.signal(signal.SIGUSR2, lambda *_: (self.paused.clear(), log.info("resumed")))
+        threading.Thread(target=self.status_loop, daemon=True).start()
         while not self.stop.is_set():
             self.stop.wait(1)
 

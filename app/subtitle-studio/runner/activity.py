@@ -13,7 +13,7 @@ Everything is printed to the stage log too. Text is redacted before it leaves th
 A failure to report never stops the work (the lease and the stage's own result matter more),
 except a lost lease, which is passed on so the stage stops.
 """
-import threading, time
+import json, threading, time
 
 from client import StaleEpoch
 from redact import redact
@@ -32,6 +32,16 @@ def fmt_bytes(n):
     return f"{n:.1f} TB"
 
 
+def fmt_of(done, total):
+    """"1.2 of 3.4 GB": both in the total's unit."""
+    total = float(total or 0)
+    done = float(done or 0)
+    for unit, size in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+        if total >= size:
+            return f"{done / size:.1f} of {total / size:.1f} {unit}"
+    return f"{done:.0f} of {total:.0f} bytes"
+
+
 def fmt_secs(s):
     s = int(max(0, s or 0))
     h, m = divmod(s // 60, 60)
@@ -39,8 +49,10 @@ def fmt_secs(s):
 
 
 class Activity:
-    def __init__(self, jc, stage, clock=time.monotonic, out=print):
+    def __init__(self, jc, stage, clock=time.monotonic, out=print, status_path=None, title=None):
         self.jc, self.stage, self.clock, self.out = jc, stage, clock, out
+        # The menu-bar app reads this (through the daemon): the whole job's % from the Worker, and the live line.
+        self.status_path, self.title, self.overall = status_path, title, None
         self.lock = threading.Lock()
         self.lines = []            # steps not sent yet
         self.now_text = None       # the latest status, not sent yet
@@ -96,7 +108,13 @@ class Activity:
         if p is not None:
             body["progress"] = p
         try:
-            self.jc.report(self.stage, **body)
+            r = self.jc.report(self.stage, **body)
+            job = (r or {}).get("job") if isinstance(r, dict) else None
+            if isinstance(job, dict):
+                self.title = job.get("title") or self.title
+                if isinstance(job.get("overall"), (int, float)):
+                    self.overall = float(job["overall"])
+            self.write_status(now)
         except StaleEpoch:
             raise
         except Exception as e:   # the work goes on; the lines wait for the next send
@@ -105,6 +123,20 @@ class Activity:
                 del self.lines[:-20]     # a long outage keeps only the latest lines
                 self.dirty = True
             self.out(f"[activity] could not report: {redact(e)}", flush=True)
+
+
+    def write_status(self, now):
+        """status.json in the job's folder: what the menu-bar app shows for this job. Written whole, then
+        renamed, so a reader never sees half a file."""
+        if not self.status_path:
+            return
+        try:
+            tmp = self.status_path.with_name("tmp-status.json")
+            tmp.write_text(json.dumps({"job": getattr(self.jc, "id", None), "title": self.title, "stage": self.stage,
+                                       "overall": self.overall, "now": now, "at": time.time()}), encoding="utf-8")
+            tmp.replace(self.status_path)
+        except OSError:
+            pass
 
 
 class Null:

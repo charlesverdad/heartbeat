@@ -1,7 +1,7 @@
 // Step 1 for a job that exists: progress while the church computer fetches and transcribes,
 // then the sermon span picker (start and end, with Play at each end).
 import { api, say, artifact } from './api.js';
-import { h, icon, fmt, fmtLong, parseTime, progressBar, setProgress, runnerNote, failedCard, STATE_WORDS, workLog } from './ui.js';
+import { h, icon, fmt, fmtLong, parseTime, progressBar, setProgress, runnerNote, failedCard, STATE_WORDS, workLog, wholeJob } from './ui.js';
 import { createPlayer } from './player.js';
 
 const PRE = [
@@ -43,7 +43,7 @@ function progress(root, ctx) {
 			head.textContent = failed ? 'Stopped' : STATE_WORDS[job.state] || 'Working';
 			sub.textContent = PRE[at]?.[2] || '';
 		}
-		setProgress(bar, failed ? 0 : typeof job.progress === 'number' ? job.progress : null);
+		setProgress(bar, failed ? 0 : wholeJob(job));
 		bar.hidden = failed;
 		note.replaceChildren(runnerNote(job, ctx.online, ctx.lowDisk) || '');
 		log.update();

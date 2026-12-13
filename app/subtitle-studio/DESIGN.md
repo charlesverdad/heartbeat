@@ -603,3 +603,42 @@ Not changed: hard links are still used for local recordings (no copy of a multi-
 without following links and checked against the opened file's inode. The 5-minute reservation expiry is longer
 than the 110-second upstream timeout, so a live call is never swept. A near-budget call can be refused
 although its real usage would have fitted, because the worst case is reserved; raise `JOB_TOKEN_BUDGET` if that bites.
+
+## Progress (2026-12-13; decided by Opus-5.5, asked for by Charles)
+
+Charles saw only a moving bar ("getting the video") and could not tell whether anything worked. Now:
+
+**One bar for the whole job, never a moving one.** `src/progress.mjs` holds the only copy of the stage shares
+(`STAGE_WEIGHTS`); the Worker computes `overall` (0..1) into every job it returns (`publicJob`, the job list), and the
+pages, the runner (from its report replies) and the menu-bar app all show that number. The shares are the usual
+time each stage takes for a 90-minute service on the Mac mini:
+
+| Stage | Share | Bar when the stage ends |
+|---|---|---|
+| fetching (download, checks, sound, stills) | 33% | 33%: "after the video is downloaded, about a third" |
+| transcribing | 20% | 53% |
+| resolving | 7% | 60% |
+| English check, languages and style (a person) | none | stands at 60% |
+| translating | 12% | 72% |
+| building (sample pictures, test clip, timing) | 6% | 78% |
+| check and send (a person) | none | stands at 78% |
+| rendering (the burn) | 19% | 97% |
+| delivering | 3% | 100% |
+
+Within a stage the share fills from the runner's measured `progress` for that stage: bytes for downloads and copies
+(yt-dlp `--progress-template`, the upload download, the local copy; within fetching the copy is 0-85%, the checks,
+sound and stills 85-99%), minutes of sound heard for Whisper (mlx's own tqdm), lines for translation, minutes burned for
+the render (ffmpeg `-progress`), parts for the R2 upload. A failed job stands where its stage started. A stage that
+waits on a person has no share: the page says "Waiting for you" instead of a moving bar, and a machine stage no
+runner holds says "Waiting for the church computer to pick this up" (`waiting_on`).
+
+**Under the bar:** "37% of the whole job · Downloading the video: 1.0 of 1.2 GB, at 7.9 MB/s, about 20 s left"
+(`data.now`, sent by the runner at most every 4 s, cleared when the stage ends), and "Last heard from the church
+computer 12 s ago" (red after 2 minutes: asleep, off or offline).
+
+**What the church computer is doing:** an expandable list (open by default) of the job's last 50 lines: the Worker's
+own ("started …", "Finished: …", "Stopped while …") and the runner's steps (table `job_activity`, migration 0009; written
+in the same fenced batch as the report; deleted by the 30-day purge, because a line can carry a file name or title).
+A rolling status becomes a list line at most every 30 s, so a long download does not push the steps out.
+
+If the shares turn out wrong for real services, change `STAGE_WEIGHTS` only (its test checks they add up to 100).

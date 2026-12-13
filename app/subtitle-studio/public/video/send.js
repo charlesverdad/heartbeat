@@ -1,6 +1,6 @@
 // Step 4: check and send, then progress, then the finished video (links, restyle, publish tracks).
 import { api, say, artifact, loadSentences, textHash, normText } from './api.js';
-import { h, fmt, fmtSize, clock, toast, progressBar, setProgress, runnerNote, failedCard, deleteNowControl, RETENTION_NOTE, workLog } from './ui.js';
+import { h, fmt, fmtSize, clock, toast, progressBar, setProgress, runnerNote, failedCard, deleteNowControl, RETENTION_NOTE, workLog, wholeJob } from './ui.js';
 import { createStyleEditor, LANGS } from './look.js';
 
 const LANG_NAME = { fa: 'Farsi', zh: 'Traditional Chinese' };
@@ -354,7 +354,7 @@ function progress(root, ctx) {
 		head.textContent = failed ? 'Stopped' : shown[at][1];
 		sub.textContent = shown[at][2];
 		bar.hidden = failed;
-		setProgress(bar, typeof job.progress === 'number' ? job.progress : null);
+		setProgress(bar, wholeJob(job));
 		note.replaceChildren(runnerNote(job, ctx.online, ctx.lowDisk) || '');
 		log.update();
 		fail.replaceChildren(

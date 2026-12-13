@@ -183,10 +183,15 @@ def _num(x):
         return None
 
 
+# Within the fetching stage (src/progress.mjs gives the whole stage its share of the job's bar): the copy or
+# download is most of the time, the checks, the sound and the stills the rest.
+FETCH_COPY_END = 0.85
+
+
 class YtProgress:
     """Turns yt-dlp's output into what the job page shows. The picture comes first (most of the
-    bytes), then the sound; the bar runs 0-45% for the picture and 45-50% for the sound, then the
-    checks take it on from there."""
+    bytes), then the sound; within the fetching stage the picture runs 0-80% and the sound 80-85%,
+    then the checks take it on from there."""
 
     def __init__(self, act):
         self.act, self.files = act, 0
@@ -194,7 +199,7 @@ class YtProgress:
     def __call__(self, line):
         if line.startswith("[download] Destination:"):
             self.files += 1
-            self.act.step("Downloading the picture from YouTube" if self.files == 1 else "Downloading the sound from YouTube")
+            self.act.step("Downloading the video from YouTube" if self.files == 1 else "Downloading the sound from YouTube")
             return
         if line.startswith("[Merger]"):
             self.act.step("Putting the picture and the sound together")
@@ -209,10 +214,10 @@ class YtProgress:
         got, total, est, speed, eta = (_num(x) for x in (parts + ["NA"] * 5)[:5])
         size = total or est
         frac = min(got / size, 1.0) if got is not None and size else None
-        part = "picture" if self.files <= 1 else "sound"
+        part = "video" if self.files <= 1 else "sound"
         bits = []
         if frac is not None:
-            bits.append(f"{frac:.0%} of {A.fmt_bytes(size)}")
+            bits.append(f"{A.fmt_of(got, size)}")
         elif got is not None:
             bits.append(f"{A.fmt_bytes(got)} so far")
         if speed:
@@ -221,7 +226,7 @@ class YtProgress:
             bits.append(f"about {A.fmt_secs(eta)} left")
         p = None
         if frac is not None:
-            p = 0.45 * frac if self.files <= 1 else 0.45 + 0.05 * frac
+            p = 0.80 * frac if self.files <= 1 else 0.80 + (FETCH_COPY_END - 0.80) * frac
         self.act.status(f"Downloading the {part}" + (": " + ", ".join(bits) if bits else ""), p)
 
 
@@ -276,7 +281,8 @@ def whisper_progress(audio_sec):
                     last[0] = time.monotonic()
                     frac = min(self.n / self.total, 1.0)
                     done = frac * audio_sec if audio_sec else None
-                    text = f"Writing out the English: {frac:.0%}" + (f" ({A.fmt_secs(done)} of {A.fmt_secs(audio_sec)} listened to)" if done else "")
+                    text = (f"Writing out the English: {round(done / 60)} of {round(audio_sec / 60)} min listened to" if done
+                            else f"Writing out the English: {frac:.0%}")
                     ACT.status(text, 0.02 + 0.97 * frac)
             except StaleEpoch:
                 raise
@@ -438,8 +444,8 @@ def fetch_source(job, work, jc):
         except OSError:
             size = 0
         ACT.step(f"Copying {real.name} ({A.fmt_bytes(size)}) from the recordings folder")
-        with ticker(lambda s: (f"Copying the recording: {A.fmt_bytes(_tree_bytes([tmp]))} of {A.fmt_bytes(size)}",
-                               0.45 * min(_tree_bytes([tmp]) / size, 1.0) if size else None), every=5):
+        with ticker(lambda s: (f"Copying the recording: {A.fmt_of(_tree_bytes([tmp]), size)}",
+                               FETCH_COPY_END * min(_tree_bytes([tmp]) / size, 1.0) if size else None), every=5):
             localfiles.import_recording(folder, sid, tmp)
         tmp.replace(dest)
         return dest, None
@@ -450,8 +456,8 @@ def fetch_source(job, work, jc):
         ACT.step("Downloading the uploaded video from the website")
 
         def on_bytes(done, total):
-            ACT.status(f"Downloading the uploaded video: {A.fmt_bytes(done)}" + (f" of {A.fmt_bytes(total)}" if total else ""),
-                       0.45 * done / total if total else None)
+            ACT.status(f"Downloading the uploaded video: " + (A.fmt_of(done, total) if total else f"{A.fmt_bytes(done)} so far"),
+                       FETCH_COPY_END * done / total if total else None)
         jc.get_file(sid, tmp, on_bytes=on_bytes)
         dest = work / sid
         tmp.replace(dest)
@@ -507,19 +513,20 @@ def stage_fetching(jc, job, work):
     import service
     src, expected = fetch_source(job, work, jc)
     ACT.step(f"Got the video ({A.fmt_bytes(src.stat().st_size)}). Checking it is complete and has sound")
-    ACT.status("Checking the video", 0.5)
+    ACT.status("Checking the video", 0.86)
     with ticker(lambda s: (f"Checking the sound: {A.fmt_secs(s)} so far", None)):
         p = service.verify_source(src, expected)
     ACT.step(f"The video is fine: {A.fmt_secs(p['duration'])} long, sound level {p.get('loudness_lufs', 0):.0f} LUFS")
     ACT.step("Taking out the sound")
-    with ticker(lambda s: (f"Taking out the sound: {A.fmt_secs(s)} so far", 0.55)):
+    ACT.status("Taking out the sound", 0.88)
+    with ticker(lambda s: (f"Taking out the sound: {A.fmt_secs(s)} so far", 0.88)):
         a = service.extract_audio(src, work)
-    ACT.status("Sending the sound to the website", 0.6)
+    ACT.status("Sending the sound to the website", 0.9)
     jc.put_file("audio-32k.m4a", a["m4a"], "audio/mp4")
     ACT.step("Taking still pictures for the style preview")
     for i, f in enumerate(service.frames(src, work)):
         jc.put_file(f"frames/{i + 1:02d}.jpg", f, "image/jpeg")
-        ACT.status(f"Still pictures: {i + 1} of 12 sent", 0.6 + 0.35 * (i + 1) / 12)
+        ACT.status(f"Still pictures: {i + 1} of 12 sent", 0.9 + 0.09 * (i + 1) / 12)
     ACT.flush()
     # An uploaded source stays in R2 under tmp/ (the Worker expires it after 90 days), so a
     # swept copy can be fetched again.
@@ -638,7 +645,7 @@ def stage_translating(jc, job, work):
                     jc.put_translations(lang, items)
                 done += len(b["sentences"])
                 parts_done += 1
-                ACT.status(f"Translating into {LANG_WORDS.get(lang, lang)}: {parts_done} of {len(batches)} parts done", min(done / total, 0.99))
+                ACT.status(f"Translating into {LANG_WORDS.get(lang, lang)}: {done:,} of {total:,} lines ({parts_done} of {len(batches)} parts)", min(done / total, 0.99))
         ACT.step(f"{LANG_WORDS.get(lang, lang)} translated")
     ACT.flush()
     if missing:
@@ -786,7 +793,7 @@ def stage_rendering(jc, job, work):
             frac = min(sec / length, 1.0)
             spent = time.monotonic() - t_start
             left = spent / frac - spent if frac > 0.02 else None
-            ACT.status(f"Making the video: {frac:.0%}" + (f", about {A.fmt_secs(left)} left" if left is not None else ""), frac)
+            ACT.status(f"Making the video: {round(sec / 60)} of {round(length / 60)} min done" + (f", about {A.fmt_secs(left)} left" if left is not None else ""), frac)
         # The skill's delivered-burn settings; VideoToolbox only once an A/B says it's as good.
         bilingual_ass.burn(src, ass, tmp, start, end, crf=18, preset="medium", on_progress=on_progress)
         tmp.replace(out)
@@ -1028,9 +1035,10 @@ def main():
     jc = Client(a.base, keychain_token(a.name)).job(a.job_id, a.epoch)
     work = pathlib.Path(a.workdir)
     global ACT
-    ACT = A.Activity(jc, a.stage)
+    ACT = A.Activity(jc, a.stage, status_path=work / "status.json")
     try:
         job = jc.export()["job"]
+        ACT.title = job.get("title")
         STAGES[a.stage](jc, job, work)
     except StaleEpoch:
         print("lease lost; stopping")

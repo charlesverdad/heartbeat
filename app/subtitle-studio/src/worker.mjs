@@ -13,6 +13,7 @@ import * as L from './limits.mjs';
 import * as R from './runners.mjs';
 import * as LLM from './llm.mjs';
 import * as RET from './retention.mjs';
+import * as PG from './progress.mjs';
 
 const BASE = '/video';
 const MAX_UPLOAD = 8 * 1024 ** 3;
@@ -98,7 +99,7 @@ async function pageApi(request, env, path, who, now) {
 		const { results } = await db
 			.prepare('SELECT id, title, date, source_kind, state, failed_stage, progress, created_by, created_at, updated_at, runner, langs, render_rev, rev, purged_at FROM jobs ORDER BY created_at DESC LIMIT 50')
 			.all();
-		return json({ jobs: results.map((j) => ({ ...j, langs: j.langs ? JSON.parse(j.langs) : null })) });
+		return json({ jobs: results.map((j) => ({ ...j, langs: j.langs ? JSON.parse(j.langs) : null, overall: PG.overall(j), waiting_on: PG.waitingOn(j) })) });
 	}
 	if (path === '/jobs' && method === 'POST') {
 		const body = await readJson(request);

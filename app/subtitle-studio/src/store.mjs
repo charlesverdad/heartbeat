@@ -8,6 +8,7 @@
 
 import { HttpError, textHash } from './util.mjs';
 import { refusePurged } from './retention.mjs';
+import { overall, waitingOn } from './progress.mjs';
 
 export const MACHINE = ['fetching', 'transcribing', 'resolving', 'translating', 'building', 'rendering', 'delivering', 'publishing'];
 /** Stages that load the runner's CPU/GPU; a runner runs one of these at a time. */
@@ -40,7 +41,8 @@ export function parseJob(row) {
 /** What pages see: no runner internals beyond what the job page shows. */
 export function publicJob(job) {
 	const { epoch, lease_until, home, ...rest } = job;
-	return { ...rest, waiting_for_runner: MACHINE.includes(job.state) && !job.runner };
+	// overall: the whole job's bar, 0..1 (src/progress.mjs); waiting_on: 'person', 'computer' or null.
+	return { ...rest, waiting_for_runner: MACHINE.includes(job.state) && !job.runner, overall: overall(job), waiting_on: waitingOn(job) };
 }
 
 export async function getJob(db, id) {
