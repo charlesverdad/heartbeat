@@ -562,3 +562,9 @@ test('report data is merged whole, usage included', async () => {
 	const r = await call('POST', `/api/runner/jobs/${id}/report`, { epoch: a.body.epoch, stage: 'fetching', ok: true, data: { usage: { input_tokens: 10, output_tokens: 5 } } }, { runner: 'mini' });
 	assert.deepEqual(r.body.job.data.usage, { input_tokens: 10, output_tokens: 5 });
 });
+
+test('/video without the slash redirects to the pages at /video/', async () => {
+	const res = await route(new Request(ORIGIN + '/video?x=1'), makeEnv(), {});
+	assert.equal(res.status, 301);
+	assert.equal(res.headers.get('location'), '/video/?x=1');
+});
