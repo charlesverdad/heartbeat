@@ -1522,6 +1522,45 @@ def test_provider():
         P.resolve(fl, many[:10], on_part=lambda i, n, e: seen.append(e))
         check("resolve: a 503 is retried once (2 calls) and then skipped, not raised",
               len(calls) == 2 and isinstance(seen[0], P.ProviderError), (len(calls), seen))
+
+        # --- the AI check decides (2026-12-13): the runner enforces the rules over an over-eager model
+        t = "We read Romans twelve verse two."
+        D = P.decide
+        check("decide: a sure, small fix is applied", D({"decision": "fix", "en": "We read Romans 12:2.", "confidence": "high"}, t) == "fix")
+        check("decide: a fix the model is not sure of is never applied; without a change of meaning it is only a note",
+              D({"decision": "fix", "en": "We read Romans 12:3.", "confidence": "low"}, t) == "note")
+        check("decide: an unsure fix that changes the meaning needs a look",
+              D({"decision": "fix", "en": "We read Romans 11:2.", "confidence": "low", "meaning_changes": True}, t) == "ask")
+        check("decide: 'ask' without a change of meaning is demoted (the model over-flags)",
+              D({"decision": "ask", "en": "We read Romans twelve, verse two.", "confidence": "low", "meaning_changes": False}, t) == "note")
+        check("decide: a sure fix that rewrites too much is not applied silently",
+              D({"decision": "fix", "en": "Today we are going to read together from the book of Romans.", "confidence": "high", "meaning_changes": True}, t) == "ask"
+              and D({"decision": "fix", "en": "Today we are going to read together from the book of Romans.", "confidence": "high"}, t) == "note")
+        check("decide: keep is keep; an older reply (no decision) reads as fix-if-high",
+              D({"decision": "keep", "confidence": "high"}, t) == "keep"
+              and D({"en": "We read Romans 12:2.", "confidence": "high"}, t) == "fix"
+              and D({"en": "We read Romans 12:3.", "confidence": "low"}, t) == "note")
+        over = [{"sid": f"s{i:04d}", "start": i, "text": f"line {i} word", "low": [[1, str(i), 0.2]]} for i in range(1, 201)]
+        class Eager(P.Provider):
+            call_kind = None
+            def complete(self, system, user, max_tokens=0, retries=None):
+                fx = []
+                for ln in user.splitlines():
+                    if ln.startswith("s") and "**" in ln:
+                        sid = ln.split()[0]; i = int(sid[1:])
+                        if i % 10 == 0:
+                            fx.append({"id": sid, "decision": "ask", "en": f"line {i} ward", "confidence": "low", "meaning_changes": True, "options": [f"line {i} word"]})
+                        elif i % 3 == 0:
+                            fx.append({"id": sid, "decision": "fix", "en": f"line {i} world", "confidence": "high"})
+                        else:   # the model flags everything else too, unsure and meaning nothing
+                            fx.append({"id": sid, "decision": "ask", "en": f"line {i} words", "confidence": "low", "meaning_changes": False})
+                return json.dumps({"fixes": fx})
+        e, done = Eager(), set()
+        res = P.resolve(e, over, checked=done)
+        asks = [k for k, v in res.items() if v["decision"] == "ask"]
+        fixes = [k for k, v in res.items() if v["decision"] == "fix"]
+        check("resolve: 200 suspect lines, the model asks about all of them; only 20 need a look, 60 are fixed",
+              len(asks) == 20 and len(fixes) == 60 and len(done) == 200 and e.call_kind == "resolve", (len(asks), len(fixes)))
     finally:
         for k, v in old.items():
             if v is None: os.environ.pop(k, None)

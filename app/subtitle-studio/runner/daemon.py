@@ -35,8 +35,10 @@ import localfiles  # noqa: E402
 from client import Client, StaleEpoch, ApiError, delivery_targets, keychain_token  # noqa: E402
 from redact import redact, safe_traceback  # noqa: E402
 
-VERSION = "0.5.0"
-POLL_S = 15
+VERSION = "0.5.1"
+# Idle: each slot asks for work every POLL_S (two slots, so about one cheap claim every 5 s per computer).
+# "Check for work now" (SIGHUP, from the menu-bar app) and Resume wake both slots at once.
+POLL_S = 10
 RENEW_S = 30
 HEARTBEAT_S = 30
 RECORDINGS_S = 300
@@ -187,6 +189,7 @@ class Runner:
         # Pause (SIGUSR1) and resume (SIGUSR2), from the menu-bar app: a paused runner finishes the stage it is
         # in and takes no new one.
         self.paused = threading.Event()
+        self.wake_gen = 0          # bumped by wake(): a napping slot sees it and asks for work at once
         self.last_ok = None        # time.time() of the last heartbeat the website answered
         self.problem = None        # a short problem the menu-bar app shows (e.g. "the website wants a newer runner")
         self.busy_heavy = False
@@ -295,6 +298,23 @@ class Runner:
             self.stop.wait(CANARY_S)
 
     # -- jobs
+    def wake(self, *_):
+        """Ask for work now (SIGHUP from the app's "Check for work now", and Resume)."""
+        self.wake_gen = getattr(self, "wake_gen", 0) + 1
+
+    def nap(self, seconds):
+        """Wait up to `seconds`, ending early on stop or wake(). Returns True when woken."""
+        gen = getattr(self, "wake_gen", 0)
+        end = time.monotonic() + seconds
+        while not self.stop.is_set():
+            if getattr(self, "wake_gen", 0) != gen:
+                return True
+            left = end - time.monotonic()
+            if left <= 0:
+                return False
+            self.stop.wait(min(0.25, left))
+        return False
+
     def slot_loop(self, heavy):
         name = "heavy" if heavy else "light"
         while not self.stop.is_set():
@@ -307,7 +327,7 @@ class Runner:
     def slot_once(self, heavy, name):
         paused = getattr(self, "paused", None)   # tests build a bare Runner
         if paused is not None and paused.is_set():
-            self.stop.wait(2)
+            self.nap(2)
             return
         if heavy and self.low_disk():
             # Free what the sweep may take; if there is still no room, take no heavy work at all
@@ -320,7 +340,7 @@ class Runner:
                 log.error("sweep failed\n%s", safe_traceback())
             if self.low_disk():
                 log.warning("only %.0f GB free (reserve %.0f GB): not claiming heavy stages", disk_free_gb(self.workdir), min_free_gb())
-                self.stop.wait(POLL_S)
+                self.nap(POLL_S)
                 return
         try:
             job, epoch = self.client.claim(heavy_ok=heavy, version=VERSION)
@@ -330,10 +350,10 @@ class Runner:
             return
         except Exception as e:
             log.warning("%s claim: %s", name, e)
-            self.stop.wait(POLL_S)
+            self.nap(POLL_S)
             return
         if not job:
-            self.stop.wait(POLL_S)
+            self.nap(POLL_S)
             return
         if heavy:
             self.busy_heavy = True
@@ -480,7 +500,8 @@ class Runner:
         signal.signal(signal.SIGTERM, self.shutdown)
         signal.signal(signal.SIGINT, self.shutdown)
         signal.signal(signal.SIGUSR1, lambda *_: (self.paused.set(), log.info("paused: no new work is taken")))
-        signal.signal(signal.SIGUSR2, lambda *_: (self.paused.clear(), log.info("resumed")))
+        signal.signal(signal.SIGUSR2, lambda *_: (self.paused.clear(), self.wake(), log.info("resumed")))
+        signal.signal(signal.SIGHUP, lambda *_: (self.wake(), log.info("checking for work now")))
         if os.environ.get("SUBS_START_PAUSED") == "1":   # the menu-bar app remembers Pause across restarts
             self.paused.set()
         threading.Thread(target=self.status_loop, daemon=True).start()

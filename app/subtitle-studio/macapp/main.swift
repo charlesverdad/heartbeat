@@ -50,6 +50,37 @@ enum Settings {
     }
 }
 
+/// The two folders the runner needs. The defaults are made on first run; a folder someone chose that has
+/// since gone (renamed, deleted, a drive unplugged) is reported in the menu with a "Choose…" item, and the
+/// runner is not started until it is back, so there is no error loop.
+enum Folders {
+    struct Missing { let what: String; let path: String; let choose: Selector }
+
+    static func isDir(_ path: String) -> Bool {
+        var dir: ObjCBool = false
+        return Paths.fm.fileExists(atPath: path, isDirectory: &dir) && dir.boolValue
+    }
+
+    /// Makes the default folders (never a chosen one: a missing chosen folder is a problem to show).
+    static func makeDefaults() {
+        for (key, path) in [("recordings", Settings.recordings), ("output", Settings.output)]
+        where Settings.d.string(forKey: key) == nil && !isDir(path) {
+            try? Paths.fm.createDirectory(atPath: path, withIntermediateDirectories: true)
+        }
+    }
+
+    static func missing() -> Missing? {
+        makeDefaults()
+        if !isDir(Settings.recordings) {
+            return Missing(what: "recordings folder", path: Settings.recordings, choose: #selector(App.chooseRecordings))
+        }
+        if !isDir(Settings.output) {
+            return Missing(what: "finished videos folder", path: Settings.output, choose: #selector(App.chooseOutput))
+        }
+        return nil
+    }
+}
+
 /// What the runner last wrote to runner-status.json (every 2 s).
 struct RunnerStatus {
     var online = false, paused = false, lowDisk = false
@@ -105,11 +136,15 @@ final class Runner {
     private var restarts: [Date] = []
     private var assertion: IOPMAssertionID = 0
     var lastExit: String?
+    /// Not running because a folder is missing: started again as soon as it is back.
+    var folderStopped = false
 
     var running: Bool { process?.isRunning ?? false }
 
     func start() {
         guard !running, let name = Settings.name, haveKey(name) else { return }
+        if Folders.missing() != nil { folderStopped = true; return }   // the menu says which; tick() starts it once back
+        folderStopped = false
         stopping = false
         try? Paths.fm.createDirectory(at: Paths.support, withIntermediateDirectories: true)
         try? Paths.fm.createDirectory(at: Paths.logs, withIntermediateDirectories: true)
@@ -195,7 +230,21 @@ final class Runner {
 
     func setPaused(_ on: Bool) {
         Settings.paused = on
+        // Resume (SIGUSR2) also makes the runner ask for work at once.
         if let p = process, p.isRunning { kill(p.processIdentifier, on ? SIGUSR1 : SIGUSR2) }
+    }
+
+    /// "Check for work now": SIGHUP makes both of the runner's slots ask the website straight away.
+    func checkNow() {
+        if let p = process, p.isRunning { kill(p.processIdentifier, SIGHUP) } else { start() }
+    }
+
+    /// A folder went missing while it ran: stop, rather than let every job fail on it.
+    func stopForMissingFolder() {
+        guard running else { return }
+        log("A folder is missing: stopping the runner until it is back or another is chosen.")
+        stop()
+        folderStopped = true
     }
 
     /// Keep the Mac from idle-sleeping while the runner runs (as caffeinate -i did for the old installer).
@@ -301,6 +350,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// One line for the menu, and the overall % beside the icon while a job runs.
     func summary() -> (String, String) {
         guard let name = Settings.name, haveKey(name) else { return ("Needs its runner key: choose “Set runner key…”", "") }
+        if let m = Folders.missing() {
+            return ("The \(m.what) is missing: \((m.path as NSString).abbreviatingWithTildeInPath)\nChoose it again below; nothing runs until then.", "!")
+        }
         let s = RunnerStatus.read()
         if !runner.running {
             if let p = s?.problem { return ("Problem: \(p)", "!") }
@@ -323,6 +375,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func tick() {
+        if Folders.missing() != nil { runner.stopForMissingFolder() } else if !runner.running && runner.folderStopped { runner.start() }
         let (_, short) = summary()
         item.button?.title = short.isEmpty ? "" : " " + short
     }
@@ -337,6 +390,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(m)
         }
         menu.addItem(.separator())
+        if let m = Folders.missing() {
+            add(menu, "Choose the \(m.what)…", m.choose)
+            menu.addItem(.separator())
+        }
+        add(menu, "Check for work now", #selector(checkNow))
         add(menu, "Show log…", #selector(showLog))
         add(menu, "Open Subtitle Studio website", #selector(openSite))
         menu.addItem(.separator())
@@ -383,6 +441,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         return p.runModal() == .OK ? p.url?.path : nil
     }
+
+    @objc func checkNow() { runner.checkNow() }
 
     @objc func chooseRecordings() {
         guard let f = chooseFolder("Choose the folder the service recordings are saved in", Settings.recordings) else { return }

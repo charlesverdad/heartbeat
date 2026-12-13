@@ -125,10 +125,30 @@ textarea { resize: vertical; line-height: 1.4; }
 
 /* progress */
 .bar { height: 8px; border-radius: 999px; background: var(--muted); overflow: hidden; }
-.bar > span { display: block; height: 100%; width: 0; background: var(--ink); border-radius: 999px; transition: width 0.4s; }
+.bar > span {
+	position: relative; display: block; height: 100%; width: 0; border-radius: 999px; overflow: hidden;
+	/* Warm graphite into ink, with a hint of the accent at the leading edge: still the Studio's palette. */
+	background: linear-gradient(90deg, var(--ink-2), var(--ink) 70%, color-mix(in oklch, var(--ink) 70%, var(--accent)));
+	transition: width 0.6s cubic-bezier(0.22, 1, 0.36, 1);
+}
 .bar.busy > span { width: 35%; animation: slide 1.6s ease-in-out infinite alternate; }
 @keyframes slide { from { margin-left: 0; } to { margin-left: 65%; } }
-@media (prefers-reduced-motion: reduce) { .bar.busy > span { animation: none; margin-left: 30%; } .bar > span { transition: none; } }
+/* While the church computer is at it (ui.js workLog): a soft light wave rolls along the filled part.
+   Two layers at different speeds read as a wave rather than a stripe. Stopped when waiting or done. */
+.bar.active > span::before,
+.bar.active > span::after {
+	content: ''; position: absolute; inset: 0; pointer-events: none;
+	background: linear-gradient(100deg, transparent 20%, oklch(1 0 0 / 0.22) 45%, oklch(1 0 0 / 0.32) 50%, oklch(1 0 0 / 0.22) 55%, transparent 80%);
+	background-size: 250% 100%; background-repeat: no-repeat;
+	animation: wave 2.8s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+.bar.active > span::after { opacity: 0.55; animation-duration: 4.2s; animation-delay: -1.4s; }
+@keyframes wave { from { background-position: 160% 0; } to { background-position: -60% 0; } }
+@media (prefers-reduced-motion: reduce) {
+	.bar.busy > span { animation: none; margin-left: 30%; }
+	.bar > span { transition: none; }
+	.bar.active > span::before, .bar.active > span::after { animation: none; display: none; }
+}
 .live { font-size: 14px; line-height: 1.5; color: var(--text-2); margin-top: -8px; font-variant-numeric: tabular-nums; }
 .live b { color: var(--ink); font-weight: 600; }
 .heard.quiet { color: oklch(0.38 0.15 27); font-weight: 500; }

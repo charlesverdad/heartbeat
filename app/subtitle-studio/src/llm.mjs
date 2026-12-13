@@ -14,11 +14,27 @@ export const MAX_COMPLETION_TOKENS = 16_000;
 export const MAX_MESSAGES_BYTES = 200 * 1024;
 export const MAX_MESSAGES = 40;
 export const DEFAULT_DEPLOYMENT = 'gpt-6.2-astra';
+/** Only when AZURE_OPENAI_API_VERSION is set: the old dated URL. Unset (the default), the v1 GA API is used. */
 export const API_VERSION = '2024-10-21';
 const ROLES = new Set(['system', 'user', 'assistant']);
 /** Paid calls happen in these stages only. */
 const STAGES = ['resolving', 'translating'];
-const UPSTREAM_MS = 110_000;
+
+// Azure is asked to stream, so a long answer is no longer one silent wait (the 110 s total that cut the
+// resolver off). What ends a call now: no bytes for IDLE_MS once it is writing, THINK_MS before the first
+// words (a reasoning model is silent while it thinks), and TOTAL_MS whatever happens.
+export const IDLE_MS = 60_000;
+export const THINK_MS = 180_000;
+export const TOTAL_MS = 10 * 60_000;
+/** How often the runner hears that a streamed call is alive, even while the model is still thinking. */
+export const KEEPALIVE_MS = 10_000;
+
+/**
+ * The call kinds a runner may name, and what each fixes upstream. The runner picks a kind, never a value:
+ * the resolver's checks are simple, so it thinks little (decided by Charles 2026-12-13); translation keeps
+ * the model's default. `reasoning_effort` is the chat-completions name (low is the lowest gpt-6.x takes).
+ */
+export const KINDS = { resolve: { reasoning_effort: 'low' }, translate: {} };
 
 const bad = (m) => new HttpError(400, `llm request: ${m}`, 'bad_llm_request');
 
@@ -30,7 +46,7 @@ const bad = (m) => new HttpError(400, `llm request: ${m}`, 'bad_llm_request');
 export function validateChat(b) {
 	if (!b || typeof b !== 'object' || Array.isArray(b)) throw bad('body');
 	for (const k of Object.keys(b)) {
-		if (!['epoch', 'messages', 'response_format', 'max_completion_tokens'].includes(k)) throw bad(`field "${k}" is not allowed`);
+		if (!['epoch', 'messages', 'response_format', 'max_completion_tokens', 'kind'].includes(k)) throw bad(`field "${k}" is not allowed`);
 	}
 	if (!Array.isArray(b.messages) || b.messages.length < 1 || b.messages.length > MAX_MESSAGES) throw bad(`messages: 1 to ${MAX_MESSAGES}`);
 	let bytes = 0;
@@ -52,6 +68,10 @@ export function validateChat(b) {
 		if (!rf || typeof rf !== 'object' || Object.keys(rf).length !== 1 || !['text', 'json_object'].includes(rf.type)) throw bad('response_format: {"type":"text"} or {"type":"json_object"}');
 		out.response_format = { type: rf.type };
 	}
+	if (b.kind !== undefined) {
+		if (typeof b.kind !== 'string' || !Object.hasOwn(KINDS, b.kind)) throw bad(`kind: ${Object.keys(KINDS).join(' or ')}`);
+		Object.assign(out, KINDS[b.kind]);
+	}
 	return { out, inputBytes: bytes };
 }
 
@@ -70,9 +90,10 @@ function upstreamUrl(env) {
 	if ((base.protocol !== 'https:' && !(base.protocol === 'http:' && loopback)) || base.username || base.password) throw new HttpError(503, 'translation endpoint must be https', 'llm_unconfigured');
 	const dep = String(env.AZURE_OPENAI_DEPLOYMENT || DEFAULT_DEPLOYMENT);
 	if (!/^[A-Za-z0-9._-]{1,64}$/.test(dep)) throw new HttpError(503, 'translation deployment name', 'llm_unconfigured');
-	const ver = String(env.AZURE_OPENAI_API_VERSION || API_VERSION);
+	if (!env.AZURE_OPENAI_API_VERSION) return { url: `${base.origin}/openai/v1/chat/completions`, key, model: dep };
+	const ver = String(env.AZURE_OPENAI_API_VERSION);
 	if (!/^[0-9a-z-]{4,30}$/.test(ver)) throw new HttpError(503, 'translation api version', 'llm_unconfigured');
-	return { url: `${base.origin}/openai/deployments/${dep}/chat/completions?api-version=${ver}`, key };
+	return { url: `${base.origin}/openai/deployments/${dep}/chat/completions?api-version=${ver}`, key, model: null };
 }
 
 /** A conservative token count for a prompt: UTF-8 bytes / 2 (English is ~4 bytes a token, CJK ~1.5) plus a little per message. */
@@ -93,13 +114,13 @@ function redact(text, key) {
  * calls run per job, and whatever the upstream did is charged to the job id alone (not the epoch), so a
  * runner that lost its lease mid-call still pays for it (and gets 409 back).
  */
-export async function chat(request, env, runner, id, now = Date.now()) {
+export async function chat(request, env, runner, id, now = Date.now(), ctx = null) {
 	const b = await readJson(request, 400_000);
 	const job = await S.fenced(env.DB, id, runner.name, b.epoch);
 	if (!STAGES.includes(job.state)) throw new HttpError(409, `job is in ${job.state}: no AI calls now`, 'wrong_stage');
 	const { out, inputBytes } = validateChat(b);
 	const budget = L.limit(env, 'JOB_TOKEN_BUDGET');
-	const { url, key } = upstreamUrl(env);
+	const { url, key, model } = upstreamUrl(env);
 	const worst = estimatePromptTokens(inputBytes, out.messages.length) + out.max_completion_tokens;
 	const r = await S.reserveLlm(env.DB, job, worst, budget, now);
 	if (r.refused === 'stale') throw S.staleEpoch();
@@ -107,43 +128,190 @@ export async function chat(request, env, runner, id, now = Date.now()) {
 	if (r.refused === 'budget') {
 		throw new HttpError(402, `This video has used up its AI budget (${r.used.toLocaleString('en-US')} of ${budget.toLocaleString('en-US')} tokens, counting calls still running), so no more translating or checking is done for it. An admin can raise JOB_TOKEN_BUDGET if more is wanted.`, 'budget_exceeded');
 	}
-	const settle = (tokens) => S.settleLlm(env.DB, job.id, r.id, tokens);
-	let res, text;
+	let settled = false;
+	const settle = async (tokens) => {
+		if (settled) return null;
+		settled = true;
+		return S.settleLlm(env.DB, job.id, r.id, tokens);
+	};
+	const ac = new AbortController();
+	const cap = setTimeout(() => ac.abort(new DOMException('total', 'TimeoutError')), TOTAL_MS);
+	const upstream = { ...(model ? { model } : {}), ...out, stream: true, stream_options: { include_usage: true } };
+	let res;
 	try {
-		res = await (env.LLM_FETCH || fetch)(url, { method: 'POST', headers: { 'content-type': 'application/json', 'api-key': key }, body: JSON.stringify(out), signal: AbortSignal.timeout(UPSTREAM_MS) });
-		text = await res.text();
+		const think = setTimeout(() => ac.abort(new DOMException('think', 'TimeoutError')), THINK_MS);
+		try {
+			res = await (env.LLM_FETCH || fetch)(url, { method: 'POST', headers: { 'content-type': 'application/json', 'api-key': key }, body: JSON.stringify(upstream), signal: ac.signal });
+		} finally {
+			clearTimeout(think);
+		}
 	} catch (e) {
-		// Timeout or a dropped body: Azure may still have run (and billed) it. Charge the full reservation.
+		// Timeout or a dropped connection: Azure may still have run (and billed) it. Charge the full reservation.
+		clearTimeout(cap);
 		console.error('llm upstream', e?.name || 'error'); // never the request, never the key
 		await settle(worst);
 		throw new HttpError(503, 'the AI service did not answer in time: try again', 'llm_upstream');
 	}
 	if (!res.ok) {
+		clearTimeout(cap);
+		let text = '';
+		try {
+			text = await res.text();
+		} catch {}
 		console.error('llm upstream status', res.status, redact(text, key));
 		await settle(0); // an error status is not billed
 		const s = res.status === 429 ? 429 : res.status >= 500 ? 502 : 400;
 		throw new HttpError(s, `AI service error ${res.status}`, 'llm_upstream');
 	}
+
+	/** Read the answer, charge it, and give the reply in Azure's shape (plus the budget). */
+	const answer = async (onTokens) => {
+		let got;
+		try {
+			got = isStream(res) ? await readStream(res, { onTokens, abort: () => ac.abort(), idleMs: env.LLM_IDLE_MS || IDLE_MS, thinkMs: env.LLM_THINK_MS || THINK_MS }) : parseWhole(await res.text());
+		} catch (e) {
+			ac.abort();
+			await settle(worst);
+			if (e?.code === 'unreadable') throw new HttpError(502, 'the AI service sent something unreadable', 'llm_upstream');
+			console.error('llm upstream read', e?.name || 'error');
+			throw new HttpError(503, e?.name === 'TimeoutError' ? 'the AI service stopped answering: try again' : 'the AI reply was cut off: try again', 'llm_upstream');
+		} finally {
+			clearTimeout(cap);
+		}
+		const { content, finish, usage } = got;
+		const pt = Number(usage?.prompt_tokens);
+		const ct = Number(usage?.completion_tokens);
+		// A reply with no usage still costs: charge an estimate rather than let it through free.
+		const prompt = Number.isFinite(pt) && pt >= 0 ? Math.floor(pt) : Math.ceil(inputBytes / 3);
+		const completion = Number.isFinite(ct) && ct >= 0 ? Math.floor(ct) : Math.ceil(content.length / 2);
+		const used = await settle(prompt + completion);
+		// Charged. If the lease was lost meanwhile the runner no longer owns this answer.
+		await S.fenced(env.DB, id, runner.name, b.epoch);
+		return {
+			choices: [{ message: { role: 'assistant', content }, finish_reason: finish ?? null }],
+			usage: { prompt_tokens: prompt, completion_tokens: completion },
+			budget: { used, budget, remaining: Math.max(0, budget - used) },
+		};
+	};
+
+	// A runner from before 0.5.1 wants one JSON reply; a newer one asks for the answer as NDJSON lines:
+	// {"progress":{"tokens":N}} while it comes in, then {"done":{…the JSON reply…}} or {"error":{status,code,message}}.
+	if (!/application\/x-ndjson/.test(request.headers.get('accept') || '')) return json(await answer(null));
+	const { readable, writable } = new TransformStream();
+	const w = writable.getWriter();
+	const enc = new TextEncoder();
+	let gone = false;
+	let last = 0;
+	let tokens = 0;
+	const send = (o) => {
+		if (gone) return;
+		last = Date.now();
+		w.write(enc.encode(JSON.stringify(o) + '\n')).catch(() => {
+			gone = true; // the runner went away: stop the model too (the reservation is charged in full)
+			ac.abort();
+		});
+	};
+	const alive = setInterval(() => {
+		if (Date.now() - last >= KEEPALIVE_MS - 50) send({ progress: { tokens } });
+	}, KEEPALIVE_MS);
+	const pump = (async () => {
+		try {
+			const done = await answer((n) => {
+				tokens = n;
+				if (Date.now() - last >= 1000) send({ progress: { tokens } });
+			});
+			send({ done });
+		} catch (e) {
+			send({ error: { status: e?.status || 500, code: e?.code || 'llm_upstream', message: e?.status ? e.message : 'internal error' } });
+		} finally {
+			clearInterval(alive);
+			w.close().catch(() => {});
+		}
+	})();
+	ctx?.waitUntil?.(pump);
+	send({ progress: { tokens: 0 } });
+	return new Response(readable, { headers: { 'content-type': 'application/x-ndjson; charset=utf-8', 'cache-control': 'no-store' } });
+}
+
+const isStream = (res) => /text\/event-stream/.test(res.headers?.get?.('content-type') || '');
+
+/** A whole (non-streamed) reply: an upstream or a test double that ignored stream:true. */
+function parseWhole(text) {
 	let obj;
 	try {
 		obj = JSON.parse(text);
 	} catch {
-		await settle(worst);
-		throw new HttpError(502, 'the AI service sent something unreadable', 'llm_upstream');
+		throw Object.assign(new Error('unreadable'), { code: 'unreadable' });
 	}
 	const choice = obj?.choices?.[0];
-	const content = typeof choice?.message?.content === 'string' ? choice.message.content : '';
-	const pt = Number(obj?.usage?.prompt_tokens);
-	const ct = Number(obj?.usage?.completion_tokens);
-	// A reply with no usage still costs: charge an estimate rather than let it through free.
-	const prompt = Number.isFinite(pt) && pt >= 0 ? Math.floor(pt) : Math.ceil(inputBytes / 3);
-	const completion = Number.isFinite(ct) && ct >= 0 ? Math.floor(ct) : Math.ceil(content.length / 2);
-	const used = await settle(prompt + completion);
-	// Charged. If the lease was lost meanwhile the runner no longer owns this answer.
-	await S.fenced(env.DB, id, runner.name, b.epoch);
-	return json({
-		choices: [{ message: { role: 'assistant', content }, finish_reason: choice?.finish_reason ?? null }],
-		usage: { prompt_tokens: prompt, completion_tokens: completion },
-		budget: { used, budget, remaining: Math.max(0, budget - used) },
-	});
+	return { content: typeof choice?.message?.content === 'string' ? choice.message.content : '', finish: choice?.finish_reason ?? null, usage: obj?.usage ?? null };
+}
+
+/**
+ * Read Azure's server-sent events: the words as they come, the finish reason, and the usage that
+ * stream_options.include_usage sends in the last chunk. Throws a TimeoutError when nothing arrives for
+ * IDLE_MS (THINK_MS before the first words) and an Error when the stream ends before the model finished
+ * (no finish_reason and no usage: the caller charges the reservation).
+ */
+export async function readStream(res, { onTokens, idleMs = IDLE_MS, thinkMs = THINK_MS, abort } = {}) {
+	const reader = res.body.getReader();
+	const dec = new TextDecoder();
+	let buf = '';
+	let content = '';
+	let finish = null;
+	let usage = null;
+	let tokens = 0;
+	let events = 0;
+	let unreadable = 0;
+	const line = (l) => {
+		if (!l.startsWith('data:')) return;
+		const d = l.slice(5).trim();
+		if (!d || d === '[DONE]') return;
+		let o;
+		try {
+			o = JSON.parse(d);
+		} catch {
+			unreadable++;
+			return;
+		}
+		events++;
+		if (o?.usage && typeof o.usage === 'object') usage = o.usage;
+		const ch = o?.choices?.[0];
+		if (!ch) return;
+		const piece = ch.delta?.content;
+		if (typeof piece === 'string' && piece) {
+			content += piece;
+			tokens++; // one content event is about one token
+		}
+		if (ch.finish_reason) finish = ch.finish_reason;
+	};
+	try {
+		for (;;) {
+			let timer;
+			const wait = tokens ? idleMs : thinkMs;
+			const r = await Promise.race([
+				reader.read(),
+				new Promise((_, rej) => {
+					timer = setTimeout(() => rej(new DOMException('idle', 'TimeoutError')), wait);
+				}),
+			]).finally(() => clearTimeout(timer));
+			if (r.done) break;
+			buf += dec.decode(r.value, { stream: true });
+			let i;
+			while ((i = buf.indexOf('\n')) >= 0) {
+				line(buf.slice(0, i).replace(/\r$/, ''));
+				buf = buf.slice(i + 1);
+			}
+			onTokens?.(tokens);
+		}
+		buf += dec.decode();
+		if (buf) line(buf.replace(/\r$/, ''));
+	} catch (e) {
+		abort?.();
+		reader.cancel().catch(() => {});
+		throw e;
+	}
+	if (!events && unreadable) throw Object.assign(new Error('unreadable'), { code: 'unreadable' });
+	if (!finish && !usage) throw new Error('the stream ended before the answer did');
+	return { content, finish, usage };
 }

@@ -545,6 +545,43 @@ test('stage affinity: a later stage waits for the runner that holds the files, u
 	assert.equal(b.body.job.home, undefined, 'home is not shown to pages');
 });
 
+test('a revoked home holds nothing: its lease goes at once and another runner takes the next stage without waiting', async () => {
+	const { call, tick } = await setup();
+	await seedRecording(call);
+	const id = (await call('POST', '/api/jobs', { source: { kind: 'drive', id: 'driveFileId_0123456789' }, title: 'S' })).body.job.id;
+	const a = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+	await call('POST', `/api/runner/jobs/${id}/report`, { epoch: a.body.epoch, stage: 'fetching', ok: true }, { runner: 'mini' });
+	const t = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+	assert.equal(t.body.job.state, 'transcribing');
+	assert.equal((await call('GET', `/api/jobs/${id}`)).body.wait, null, 'mini is working on it');
+	await call('POST', '/api/runner/heartbeat', {}, { runner: 'mac2' });
+	assert.equal((await call('DELETE', '/api/runners/mini')).status, 200);
+	const page = (await call('GET', `/api/jobs/${id}`)).body;
+	assert.equal(page.job.waiting_on, 'computer', 'the revoked runner no longer holds it');
+	assert.equal(page.wait.reason, 'busy', 'mac2 is on and may take it now');
+	tick(1000);
+	const b = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mac2' });
+	assert.equal(b.status, 200, 'no ten-minute wait for a removed computer');
+	assert.equal(b.body.job.id, id);
+	assert.ok(b.body.epoch > t.body.epoch, 'anything the revoked computer still sends is refused');
+});
+
+test('the job page says the home computer has gone quiet and when another takes over', async () => {
+	const { call, tick } = await setup();
+	await seedRecording(call);
+	const id = (await call('POST', '/api/jobs', { source: { kind: 'drive', id: 'driveFileId_0123456789' }, title: 'S' })).body.job.id;
+	const a = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+	await call('POST', `/api/runner/jobs/${id}/report`, { epoch: a.body.epoch, stage: 'fetching', ok: true }, { runner: 'mini' });
+	assert.equal((await call('GET', `/api/jobs/${id}`)).body.wait.reason, 'home');
+	tick(3 * 60_000);
+	await call('POST', '/api/runner/heartbeat', {}, { runner: 'mac2' });
+	const r = (await call('GET', `/api/jobs/${id}`)).body;
+	assert.equal(r.wait.reason, 'home_quiet');
+	assert.equal(r.wait.home, 'mini');
+	assert.equal(r.wait.others, true);
+	assert.ok(r.wait.takeover_at > r.now);
+});
+
 test('the home runner claims its own next stage straight away', async () => {
 	const { call } = await setup();
 	await seedRecording(call);
@@ -567,4 +604,125 @@ test('/video without the slash redirects to the pages at /video/', async () => {
 	const res = await route(new Request(ORIGIN + '/video?x=1'), makeEnv(), {});
 	assert.equal(res.status, 301);
 	assert.equal(res.headers.get('location'), '/video/?x=1');
+});
+
+// ---------------------------------------------------------------- 0.5.1: the AI check decides, and may run again
+
+/** Fetch → transcribe → resolving, with the runner's claim for resolving returned (not reported yet). */
+async function toResolving(call, texts = ['Hello church.', 'La la la.', 'Jesus loved laser us.', 'Turn to Romans eleven.', 'Amen.']) {
+	await seedRecording(call);
+	const id = (await call('POST', '/api/jobs', { source: { kind: 'drive', id: 'driveFileId_0123456789' }, title: 'Sunday' })).body.job.id;
+	for (const stage of ['fetching', 'transcribing']) {
+		const c = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+		if (stage === 'transcribing') await call('PUT', `/api/runner/jobs/${id}/sentences`, { epoch: c.body.epoch, sentences: sentences(texts) }, { runner: 'mini' });
+		await call('POST', `/api/runner/jobs/${id}/report`, { epoch: c.body.epoch, stage, ok: true, data: stage === 'transcribing' ? { duration: 30, span_guess: [0, 30] } : {} }, { runner: 'mini' });
+	}
+	const c = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+	assert.equal(c.body.job.state, 'resolving');
+	return { id, epoch: c.body.epoch };
+}
+
+test('AI fixes go the way of an edit: applied only over the text it saw, audited as by AI, the original kept, undone with one edit', async () => {
+	const { env, call } = await setup();
+	const { id, epoch } = await toResolving(call);
+	const r = await call('PUT', `/api/runner/jobs/${id}/suggestions`, {
+		epoch,
+		items: [
+			{ sid: 's0003', suggest: { words: ['laser us'], decision: 'fix', suggest: 'Jesus loved Lazarus.', from: 'Jesus loved laser us.', confidence: 'high' } },
+			{ sid: 's0004', suggest: { words: ['eleven'], decision: 'ask', suggest: 'Turn to Romans 12.', options: ['Turn to Romans 11.'], meaning_changes: true } },
+			{ sid: 's0001', suggest: { words: ['church'], decision: 'keep' } },
+		],
+		fixes: [
+			{ sid: 's0003', from: 'Jesus loved laser us.', text: 'Jesus loved Lazarus.' },
+			{ sid: 's0005', from: 'Amen?', text: 'Amen!' }, // not what the line says: a conflict, never applied
+		],
+	}, { runner: 'mini' });
+	assert.equal(r.status, 200, JSON.stringify(r.body));
+	assert.deepEqual(r.body.fixed, ['s0003']);
+	assert.deepEqual(r.body.conflicts, ['s0005']);
+	await call('POST', `/api/runner/jobs/${id}/report`, { epoch, stage: 'resolving', ok: true }, { runner: 'mini' });
+	const s = (await call('GET', `/api/jobs/${id}/sentences`)).body.sentences;
+	const l3 = s.find((x) => x.sid === 's0003');
+	assert.equal(l3.text, 'Jesus loved Lazarus.');
+	assert.equal(l3.base, 'Jesus loved laser us.', 'the original is kept');
+	assert.equal(l3.hash, await textHash('Jesus loved Lazarus.'));
+	assert.equal(s.find((x) => x.sid === 's0005').text, 'Amen.');
+	const audit = (await env.DB.prepare('SELECT sid, field, text, base_hash, author FROM edits WHERE job = ?').bind(id).all()).results;
+	assert.deepEqual(audit, [{ sid: 's0003', field: 'en', text: 'Jesus loved Lazarus.', base_hash: await textHash('Jesus loved laser us.'), author: 'AI' }]);
+	// Undo is one ordinary edit back to the original.
+	const u = await call('POST', `/api/jobs/${id}/edits`, { edits: [{ sid: 's0003', field: 'en', text: l3.base, base_hash: l3.hash }] });
+	assert.deepEqual(u.body.applied, ['s0003']);
+	assert.equal((await call('GET', `/api/jobs/${id}/sentences`)).body.sentences.find((x) => x.sid === 's0003').text, 'Jesus loved laser us.');
+	// Fixes are refused outside resolving.
+	assert.equal((await call('PUT', `/api/runner/jobs/${id}/suggestions`, { epoch, items: [], fixes: [{ sid: 's0001', from: 'Hello church.', text: 'Hi.' }] }, { runner: 'mini' })).status, 409);
+});
+
+test('the translation uses the English the AI fixed', async () => {
+	const { call } = await setup();
+	const { id, epoch } = await toResolving(call);
+	await call('PUT', `/api/runner/jobs/${id}/suggestions`, { epoch, items: [], fixes: [{ sid: 's0003', from: 'Jesus loved laser us.', text: 'Jesus loved Lazarus.' }] }, { runner: 'mini' });
+	await call('POST', `/api/runner/jobs/${id}/report`, { epoch, stage: 'resolving', ok: true }, { runner: 'mini' });
+	await call('POST', `/api/jobs/${id}/advance`, { from: 'english' });
+	await call('POST', `/api/jobs/${id}/advance`, { from: 'style', style: STYLE });
+	const c = await call('POST', '/api/runner/claim', { heavy_ok: false }, { runner: 'mini' });
+	const ex = await call('GET', `/api/runner/jobs/${id}/export`, undefined, { runner: 'mini', headers: { 'x-epoch': String(c.body.epoch) } });
+	const l3 = ex.body.sentences.find((x) => x.sid === 's0003');
+	assert.equal(l3.text, 'Jesus loved Lazarus.');
+	assert.equal(l3.hash, await textHash('Jesus loved Lazarus.'), 'translations are tied to the fixed English');
+});
+
+test('"Run the AI check again": back to resolving with a new epoch; a person\'s edits stay, open suggestions go', async () => {
+	const { call } = await setup();
+	const id = await toEnglish(call);
+	const before = (await call('GET', `/api/jobs/${id}/sentences`)).body.sentences;
+	const l1 = before.find((x) => x.sid === 's0001');
+	await call('POST', `/api/jobs/${id}/edits`, { edits: [{ sid: 's0001', field: 'en', text: 'Hello, church!', base_hash: l1.hash }] });
+	const r = await call('POST', `/api/jobs/${id}/recheck`, {});
+	assert.equal(r.status, 200, JSON.stringify(r.body));
+	assert.equal(r.body.job.state, 'resolving');
+	const s = (await call('GET', `/api/jobs/${id}/sentences`)).body.sentences;
+	assert.equal(s.find((x) => x.sid === 's0001').text, 'Hello, church!', "the person's edit survives");
+	assert.equal(s.find((x) => x.sid === 's0003').suggest, null, 'the unaccepted suggestion is dropped: the new check replaces it');
+	const c = await call('POST', '/api/runner/claim', { heavy_ok: true }, { runner: 'mini' });
+	assert.equal(c.body.job.state, 'resolving');
+	const ex = await call('GET', `/api/runner/jobs/${id}/export`, undefined, { runner: 'mini', headers: { 'x-epoch': String(c.body.epoch) } });
+	const mine = ex.body.sentences.find((x) => x.sid === 's0001');
+	assert.notEqual(mine.text, mine.base, "the runner sees the line is a person's, and leaves it alone");
+	await call('PUT', `/api/runner/jobs/${id}/suggestions`, { epoch: c.body.epoch, items: [{ sid: 's0003', suggest: { decision: 'ask', suggest: 'Jesus loved Lazarus.', meaning_changes: true } }] }, { runner: 'mini' });
+	await call('POST', `/api/runner/jobs/${id}/report`, { epoch: c.body.epoch, stage: 'resolving', ok: true }, { runner: 'mini' });
+	assert.equal((await call('GET', `/api/jobs/${id}/sentences`)).body.sentences.find((x) => x.sid === 's0003').suggest.decision, 'ask');
+	assert.equal((await call('GET', `/api/jobs/${id}`)).body.job.state, 'english');
+});
+
+test('"Run the AI check again" is refused once the video has moved past the English check', async () => {
+	const { call } = await setup();
+	const id = await toCheck(call);
+	const r = await call('POST', `/api/jobs/${id}/recheck`, {});
+	assert.equal(r.status, 409);
+	assert.equal(r.body.code, 'wrong_state');
+	assert.equal((await call('GET', `/api/jobs/${id}`)).body.job.state, 'check');
+});
+
+test('languages and look can be chosen while the machine stages run, without disturbing the runner', async () => {
+	const { call } = await setup();
+	const { id, epoch } = await toResolving(call);
+	const r = await call('PUT', `/api/jobs/${id}/choices`, { style: STYLE });
+	assert.equal(r.status, 200, JSON.stringify(r.body));
+	assert.deepEqual(r.body.job.langs, ['fa', 'zh']);
+	assert.equal(r.body.job.runner, 'mini', 'the running stage keeps its lease');
+	assert.equal((await call('PUT', `/api/jobs/${id}/choices`, { style: { ...STYLE, layout: 'nope' } })).status, 400);
+	// The runner's next write still lands: same epoch.
+	assert.equal((await call('POST', `/api/runner/jobs/${id}/report`, { epoch, stage: 'resolving', ok: true }, { runner: 'mini' })).status, 200);
+	// Changed again in the English check: the last choice is the one used.
+	const one = { layout: 'custom', subs: [STYLE.subs[1]] };
+	const r2 = await call('PUT', `/api/jobs/${id}/choices`, { style: one });
+	assert.equal(r2.status, 200, JSON.stringify(r2.body));
+	await call('POST', `/api/jobs/${id}/advance`, { from: 'english' });
+	const st = (await call('GET', `/api/jobs/${id}`)).body.job;
+	assert.equal(st.state, 'style');
+	assert.deepEqual(st.langs, ['zh'], 'the style step opens with what was chosen');
+	await call('POST', `/api/jobs/${id}/advance`, { from: 'style', style: st.style });
+	const c = await call('POST', '/api/runner/claim', { heavy_ok: false }, { runner: 'mini' });
+	assert.deepEqual(c.body.job.langs, ['zh'], 'translating reads the last choice');
+	assert.equal((await call('PUT', `/api/jobs/${id}/choices`, { style: STYLE })).status, 409, 'fixed once translating starts');
 });

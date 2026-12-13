@@ -696,7 +696,18 @@ def stage_resolving(jc, job, work):
         sus = service.suspects(work, vs, rehear=rehear)
     ACT.step(f"{len(sus)} lines may have a misheard word")
     sents = service.make_sentences(work)
-    suggestions = {sid: {"words": v["words"]} for sid, v in sus.items()}
+    # "Run the AI check again": a line a person already changed (or left out) is theirs: not asked
+    # about, not fixed, its suggestion left as it was.
+    try:
+        cur = jc.export().get("sentences") or []
+    except StaleEpoch:
+        raise
+    except Exception:
+        cur = []
+    locked = {s["sid"] for s in cur if s.get("text") != s.get("base") or s.get("kind") == "dropped"}
+    # Until the AI has answered for a line, its unsure words need a look (as before 0.5.1).
+    suggestions = {sid: {"words": v["words"], "decision": "unchecked"} for sid, v in sus.items() if sid not in locked}
+    fixes = []
     try:
         prov = provider(jc)
     except Exception as e:  # no key configured: suspects alone still help the person
@@ -706,7 +717,7 @@ def stage_resolving(jc, job, work):
         guard(prov, jc)      # outside the try above: a lost lease must stop the stage, not skip the resolver
         lines = []
         for s in sents:
-            if s["kind"] != "speech":
+            if s["kind"] != "speech" or s["sid"] in locked:
                 continue
             v = sus.get(s["sid"], {})
             toks = [t.strip(".,!?;:\"'").lower() for t in s["text"].split()]
@@ -715,23 +726,47 @@ def stage_resolving(jc, job, work):
         nparts = max(1, -(-len(lines) // P.RESOLVE_CHUNK))
         ACT.step(f"Asking the AI for likely fixes ({len(lines):,} lines in {nparts} part{'s' if nparts > 1 else ''})")
 
+        live = {"part": 1, "n": nparts, "tokens": 0}
+        if hasattr(prov, "on_progress"):   # the answer streams in: show it is alive
+            prov.on_progress = lambda n: live.update(tokens=n)
+
         def on_part(i, n, err):
             # Only suggestions: a part the AI could not do is skipped, never the job.
             if err is not None:
                 ACT.step(f"AI suggestions skipped for part {i} of {n}: {resolver_reason(err)}")
+            live.update(part=min(i + 1, n), n=n, tokens=0)
             ACT.status(f"Asking the AI for likely fixes: {i} of {n} parts done", i / n * 0.95)
 
+        def alive(_s):
+            p, n, t = live["part"], live["n"], live["tokens"]
+            what = f"writing ({t:,} tokens so far)" if t else "thinking"
+            return (f"AI checking part {p} of {n}: {what}", None)
+
+        checked, res = set(), {}
         try:
-            with ticker(lambda s: (f"Asking the AI for likely fixes: {A.fmt_secs(s)} so far", None), every=20):
-                fixes = P.resolve(prov, lines, vs, on_part=on_part)
+            with ticker(alive, every=5):
+                res = P.resolve(prov, lines, vs, on_part=on_part, checked=checked)
         except BudgetExceeded:
             ACT.step("AI suggestions stopped: this video's AI budget is used up (the unsure words are still marked)")
-            fixes = {}
-        for sid, fix in fixes.items():
-            suggestions.setdefault(sid, {}).update(fix)
+        for sid in checked:
+            if suggestions.get(sid, {}).get("decision") == "unchecked":
+                suggestions[sid]["decision"] = "keep"   # the AI read it and found it fine
+        text_of = {ln["sid"]: ln["text"] for ln in lines}
+        for sid, fix in res.items():
+            entry = suggestions.setdefault(sid, {})
+            entry.update(fix)
+            if fix["decision"] == "fix":
+                entry["from"] = text_of[sid]
+                fixes.append({"sid": sid, "from": text_of[sid], "text": fix["suggest"]})
+        n_ask = sum(1 for v in suggestions.values() if v.get("decision") in ("ask", "unchecked"))
+        ACT.step(f"AI check: {len(fixes)} fixed by the AI, {n_ask} need a look, "
+                 f"{sum(1 for v in suggestions.values() if v.get('decision') == 'keep')} unsure words were fine")
     ACT.flush()
-    jc.put_suggestions([{"sid": sid, "suggest": v} for sid, v in suggestions.items()])
-    jc.report("resolving", ok=True, data={"suspects": len(sus), "suggestions": sum(1 for v in suggestions.values() if "suggest" in v)})
+    r = jc.put_suggestions([{"sid": sid, "suggest": v} for sid, v in suggestions.items()], fixes) or {}
+    jc.report("resolving", ok=True, data={
+        "suspects": len(sus), "suggestions": sum(1 for v in suggestions.values() if "suggest" in v),
+        "ai_fixed": len((r or {}).get("fixed", [])) if isinstance(r, dict) else 0,
+        "needs_look": sum(1 for v in suggestions.values() if v.get("decision") in ("ask", "unchecked"))})
 
 
 # ---------------------------------------------------------------- translating

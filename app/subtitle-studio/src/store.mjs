@@ -8,7 +8,7 @@
 
 import { HttpError, textHash } from './util.mjs';
 import { refusePurged } from './retention.mjs';
-import { overall, waitingOn } from './progress.mjs';
+import { overall, waitingOn, held } from './progress.mjs';
 
 export const MACHINE = ['fetching', 'transcribing', 'resolving', 'translating', 'building', 'rendering', 'delivering', 'publishing'];
 /** Stages that load the runner's CPU/GPU; a runner runs one of these at a time. */
@@ -39,10 +39,11 @@ export function parseJob(row) {
 }
 
 /** What pages see: no runner internals beyond what the job page shows. */
-export function publicJob(job) {
+export function publicJob(job, now = Date.now()) {
 	const { epoch, lease_until, home, ...rest } = job;
 	// overall: the whole job's bar, 0..1 (src/progress.mjs); waiting_on: 'person', 'computer' or null.
-	return { ...rest, waiting_for_runner: MACHINE.includes(job.state) && !job.runner, overall: overall(job), waiting_on: waitingOn(job) };
+	// A runner whose lease ran out no longer holds the job, even though its name is still on it.
+	return { ...rest, runner: held(job, now) ? job.runner : null, waiting_for_runner: MACHINE.includes(job.state) && !held(job, now), overall: overall(job), waiting_on: waitingOn(job, now) };
 }
 
 export async function getJob(db, id) {
@@ -70,7 +71,7 @@ export async function claim(db, runner, { heavyOk, now }) {
 			   home = CASE WHEN state = 'fetching' THEN ? ELSE home END
 			 WHERE id = (SELECT j.id FROM jobs j WHERE j.state IN (${inList(states)}) AND j.lease_until < ?
 			     AND (j.state = 'fetching' OR j.home IS NULL OR j.home = ?
-			          OR NOT EXISTS (SELECT 1 FROM runners r WHERE r.name = j.home AND r.last_seen > ?))
+			          OR NOT EXISTS (SELECT 1 FROM runners r WHERE r.name = j.home AND r.revoked = 0 AND r.last_seen > ?))
 			   ORDER BY j.created_at LIMIT 1)
 			   AND lease_until < ?
 			 RETURNING *`,
@@ -140,7 +141,7 @@ export async function addUsage(db, job, tokens) {
 }
 
 export const LLM_MAX_INFLIGHT = 2;
-export const LLM_RESERVATION_TTL_MS = 5 * 60_000;
+export const LLM_RESERVATION_TTL_MS = 12 * 60_000; // longer than a streamed call may run (llm.mjs TOTAL_MS)
 
 /**
  * Settle reservations older than the TTL at their full cost (the Worker that held them may have
@@ -331,10 +332,51 @@ export async function putSentences(db, job, sentences, now = Date.now()) {
 	return sentences.length;
 }
 
-/** Resolver suggestions, per sid (resolving only). */
-export async function putSuggestions(db, job, items, now = Date.now()) {
+/** Who the edits audit names for a fix the AI check applied itself (DESIGN.md "The AI check decides"). */
+export const AI_AUTHOR = 'AI';
+
+/**
+ * Resolver suggestions, per sid (resolving only), and the fixes the AI was sure of.
+ *
+ * A fix ({sid, from, text}) goes the way a person's edit does: it lands only if the line is still
+ * `from` (the base-hash rule: a line someone changed is never overwritten), the line keeps its
+ * original in `base`, and the edits audit records it, by AI_AUTHOR. Undo is an ordinary edit back
+ * to `from`. Returns {count, fixed: [sid], conflicts: [sid]}.
+ */
+export async function putSuggestions(db, job, items, now = Date.now(), fixes = []) {
 	if (job.state !== 'resolving') throw new HttpError(409, 'suggestions are set while resolving');
 	if (!Array.isArray(items)) throw new HttpError(400, 'items');
+	if (!Array.isArray(fixes) || fixes.length > 5000) throw new HttpError(400, 'fixes');
+	const clean = [];
+	for (const fx of fixes) {
+		if (!fx || typeof fx.sid !== 'string' || typeof fx.from !== 'string' || typeof fx.text !== 'string') throw new HttpError(400, 'fix');
+		const text = fx.text.replace(/\s+/g, ' ').trim();
+		if (!text || text.length > 2000 || text === fx.from) throw new HttpError(400, 'fix text');
+		clean.push({ sid: fx.sid, text, hash: await textHash(text), base: await textHash(fx.from) });
+	}
+	const fixed = [];
+	const conflicts = [];
+	for (let i = 0; i < clean.length; i += 200) {
+		const part = clean.slice(i, i + 200);
+		const [rs] = await fencedBatches(db, job, ['resolving'], now, [
+			(f) => [
+				db.prepare(`UPDATE jobs SET rev = rev + 1 WHERE id = ? AND ${f.sql}`).bind(job.id, ...f.args),
+				...part.flatMap((fx) => [
+					db
+						.prepare(`UPDATE sentences SET text = ?, hash = ?, rev = (SELECT rev FROM jobs WHERE id = ?) WHERE job = ? AND sid = ? AND hash = ? AND kind = 'speech' AND ${f.sql}`)
+						.bind(fx.text, fx.hash, job.id, job.id, fx.sid, fx.base, ...f.args),
+					db
+						.prepare(
+							`INSERT INTO edits (job, sid, field, text, base_hash, rev, author, at)
+							 SELECT ?, ?, 'en', ?, ?, j.rev, ?, ? FROM jobs j
+							 WHERE j.id = ? AND ${f.sql} AND EXISTS (SELECT 1 FROM sentences s WHERE s.job = j.id AND s.sid = ? AND s.rev = j.rev AND s.hash = ?)`,
+						)
+						.bind(job.id, fx.sid, fx.text, fx.base, AI_AUTHOR, now, job.id, ...f.args, fx.sid, fx.hash),
+				]),
+			],
+		]);
+		part.forEach((fx, k) => (rs[1 + 2 * k].meta.changes ? fixed : conflicts).push(fx.sid));
+	}
 	const chunks = [];
 	for (let i = 0; i < Math.max(items.length, 1); i += 400) {
 		chunks.push((f) =>
@@ -348,7 +390,45 @@ export async function putSuggestions(db, job, items, now = Date.now()) {
 		);
 	}
 	await fencedBatches(db, job, ['resolving'], now, chunks);
-	return items.length;
+	return { count: items.length, fixed, conflicts };
+}
+
+/**
+ * "Run the AI check again" (English check only): back to resolving, for any runner (the next claim
+ * bumps the epoch). What a person changed stays, and the runner leaves those lines alone (their text
+ * is no longer their base). Suggestions on untouched lines are dropped: the new check replaces them.
+ */
+export async function recheck(db, id, now) {
+	const job = await getJob(db, id);
+	refusePurged(job);
+	if (job.state !== 'english') throw new HttpError(409, job.state === 'style' ? 'go back to the English check first' : `the AI check can only run again during the English check (the video is ${job.state})`, 'wrong_state');
+	const rs = await db.batch([
+		db.prepare(`UPDATE jobs SET state = 'resolving', runner = NULL, lease_until = 0, rev = rev + 1, updated_at = ? WHERE id = ? AND state = 'english'`).bind(now, id),
+		db.prepare(`UPDATE sentences SET suggest = NULL WHERE job = ? AND text = base AND kind = 'speech' AND EXISTS (SELECT 1 FROM jobs WHERE id = ? AND state = 'resolving' AND runner IS NULL)`).bind(id, id),
+	]);
+	if (!rs[0].meta.changes) throw new HttpError(409, 'state changed', 'wrong_state');
+	return getJob(db, id);
+}
+
+/** States in which the languages and the subtitle look may be chosen ahead of the style step. */
+export const CHOICE_STATES = ['fetching', 'transcribing', 'resolving', 'english', 'style'];
+
+/**
+ * "While you wait": keep the person's choice of languages and look now. Only the style and langs
+ * columns change, never the runner, lease or epoch, so a running stage is not disturbed; translating
+ * and rendering read them when they are claimed, so the last choice made is the one used.
+ */
+export async function saveChoices(db, id, style, now) {
+	const langs = style.subs.map((x) => x.lang);
+	const r = await db
+		.prepare(`UPDATE jobs SET style = ?, langs = ?, updated_at = ? WHERE id = ? AND state IN (${inList(CHOICE_STATES)})`)
+		.bind(JSON.stringify(style), JSON.stringify(langs), now, id, ...CHOICE_STATES)
+		.run();
+	if (!r.meta.changes) {
+		const job = await getJob(db, id);
+		throw new HttpError(409, `the languages are fixed once translating starts (the video is ${job.state})`, 'wrong_state');
+	}
+	return getJob(db, id);
 }
 
 /**

@@ -2,7 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { route, MAC_APP_PREFIX } from '../src/worker.mjs';
+import { route } from '../src/worker.mjs';
+import { MAC_APP_PREFIX } from '../src/macapp.mjs';
 import { HttpError } from '../src/util.mjs';
 import { env as makeEnv, ORIGIN } from './fakes.mjs';
 
@@ -49,4 +50,9 @@ test('the app never puts the runner key in argv: security -i on stdin only', () 
 	assert.ok(calls.length >= 2);
 	for (const a of calls) assert.ok(!/key|-w/.test(a.replace(/keychainService/g, '')), a);
 	assert.match(s, /run\("\/usr\/bin\/security", \["-i"\], stdin:/);
+});
+
+test('the Worker entry exports only functions (workerd refuses to start on an exported string)', async () => {
+	const mod = await import('../src/worker.mjs');
+	for (const [k, v] of Object.entries(mod)) if (k !== 'default') assert.equal(typeof v, 'function', k);
 });

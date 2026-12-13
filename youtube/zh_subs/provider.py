@@ -148,11 +148,14 @@ class WorkerProvider(Provider):
             raise ProviderError("the worker provider needs a job to talk through")
         self.post = post
         self.on_budget = None   # called with the Worker's {used, budget, remaining} after each reply
+        self.on_progress = None  # called with tokens written so far while a streamed answer comes in
+        self.call_kind = None   # "resolve" | "translate": the Worker fixes what each means (reasoning effort)
         self.http = self._via_worker
 
     def _via_worker(self, url, headers, body):
         try:
-            reply = self.post(json.loads(body))
+            reply = self.post(json.loads(body), on_progress=self.on_progress) if self.on_progress \
+                else self.post(json.loads(body))
         except Exception as e:
             status = getattr(e, "status", None)
             if not isinstance(status, int):
@@ -168,9 +171,11 @@ class WorkerProvider(Provider):
         return 200, json.dumps(reply).encode("utf-8")
 
     def _request(self, system, user, max_tokens):
-        return ("worker", {}, {"messages": [{"role": "system", "content": system},
-                                            {"role": "user", "content": user}],
-                               "max_completion_tokens": min(int(max_tokens), 16000)})
+        body = {"messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "max_completion_tokens": min(int(max_tokens), 16000)}
+        if self.call_kind:
+            body["kind"] = self.call_kind
+        return ("worker", {}, body)
 
     def _parse(self, obj):
         u = obj.get("usage") or {}
@@ -283,9 +288,18 @@ RESOLVER_RUNTIME = """
 There is no file system here. The user message is the transcript (`asr_review.md`
 style) with ids that are strings like `s0042`. Reply with ONLY the JSON object
 described under Output, no prose and no code fence; `id` is the string id exactly
-as given. List only lines you change or doubt."""
+as given. Give a `decision` for every line marked `**`, and list any other line
+only if you fix or doubt it."""
 
-RESOLVE_CHUNK = 120    # speech lines asked about per call: one call for a whole sermon outran the Worker's 110 s
+# The AI check decides (decided by Charles 2026-12-13: "make the AI figure out more of the words and only
+# give it to me if it really makes sense, and if the meaning changes drastically"; thresholds by Opus-5.5,
+# DESIGN.md "The AI check decides"). Whatever the model says, the runner enforces:
+FIX_CONFIDENCE = ("high",)    # a fix is applied by itself only at these confidences
+FIX_MAX_CHANGED_WORDS = 6     # ...and only if it rewrites at most this many words (else it is offered, not applied)
+ASK_NEEDS_MEANING_CHANGE = True   # "needs a look" only when the readings differ in meaning (names, numbers,
+                                  # verses, negations, claims) and the model is not sure which is right
+
+RESOLVE_CHUNK = 250    # speech lines asked about per call (120 while the Worker cut calls off at 110 s; now streamed)
 RESOLVE_CONTEXT = 6    # lines either side, shown as context only
 
 RESOLVER_PART = """
@@ -310,7 +324,36 @@ def _resolver_rows(lines):
     return rows
 
 
-def resolve(provider, lines, vocab=None, chunk=RESOLVE_CHUNK, context=RESOLVE_CONTEXT, on_part=None, retries=2):
+def changed_words(a, b):
+    """How many words a rewrite touches (the larger side of every changed span)."""
+    import difflib
+    x, y = a.split(), b.split()
+    return sum(max(i2 - i1, j2 - j1) for op, i1, i2, j1, j2 in
+               difflib.SequenceMatcher(a=x, b=y, autojunk=False).get_opcodes() if op != "equal")
+
+
+def decide(f, text):
+    """The runner's rule over the model's answer for one line -> keep | fix | ask | note.
+
+    fix: applied by itself (and listed under "Fixed by AI"); ask: "Needs a look"; note: kept as it
+    is but the idea is shown under "All unsure words"; keep: nothing to show. A reply without a
+    `decision` (an older brief) reads as fix when high, else ask, and then goes through the same rules."""
+    conf = str(f.get("confidence") or "low").lower()
+    d = str(f.get("decision") or ("fix" if conf in FIX_CONFIDENCE else "ask")).lower()
+    en = f.get("en").strip() if isinstance(f.get("en"), str) else ""
+    changed = bool(en) and en != text.strip()
+    meaning = f.get("meaning_changes") is True
+    if d == "keep" and not changed:
+        return "keep"
+    if d == "fix" and changed and conf in FIX_CONFIDENCE and changed_words(text, en) <= FIX_MAX_CHANGED_WORDS:
+        return "fix"
+    if d in ("fix", "ask") and (meaning or not ASK_NEEDS_MEANING_CHANGE) and (conf not in FIX_CONFIDENCE or changed):
+        return "ask"
+    return "note" if changed or f.get("options") else "keep"
+
+
+def resolve(provider, lines, vocab=None, chunk=RESOLVE_CHUNK, context=RESOLVE_CONTEXT, on_part=None, retries=2,
+            checked=None):
     """Ask the model to fix mishearings -> {sid: {suggest, why, confidence, options}}.
 
     `lines` is every speech line in order: {sid, start, text, low?:[[k,word,p]],
@@ -322,7 +365,12 @@ def resolve(provider, lines, vocab=None, chunk=RESOLVE_CHUNK, context=RESOLVE_CO
     The sermon goes in parts of `chunk` lines (with `context` lines either side, context only),
     one call at a time. These are only suggestions, so a part whose call fails (ProviderError,
     after one retry on 429/5xx) is skipped, not fatal: on_part(i, n, error_or_None) hears about
-    every part. A lost lease (StaleEpoch) is not a ProviderError and still stops the stage."""
+    every part. A lost lease (StaleEpoch) is not a ProviderError and still stops the stage.
+
+    Each result carries `decision` (fix | ask | note, see decide(); keep is left out), and
+    `meaning_changes`. `checked`, a set if given, gets the sid of every line in a part that was answered."""
+    if hasattr(provider, "call_kind"):
+        provider.call_kind = "resolve"   # the Worker sets a low reasoning effort for these
     brief = (HERE / "ASR_RESOLVER_BRIEF.md").read_text(encoding="utf-8")
     base = brief + ("\n\n## Known names (asr_vocab.txt)\n\n" + "\n".join(vocab) if vocab else "") \
         + RESOLVER_RUNTIME
@@ -346,12 +394,24 @@ def resolve(provider, lines, vocab=None, chunk=RESOLVE_CHUNK, context=RESOLVE_CO
             continue
         except ValueError:
             obj = {}
+        if checked is not None:
+            checked.update(by_sid)
         for f in obj.get("fixes") or []:
-            sid, en = f.get("id"), f.get("en")
-            if sid in by_sid and isinstance(en, str) and en.strip() and en.strip() != by_sid[sid].strip():
-                out[sid] = {"suggest": en.strip(), "why": str(f.get("why", ""))[:200],
-                            "confidence": f.get("confidence", "low"),
-                            "options": [o for o in f.get("options", []) if isinstance(o, str)]}
+            sid = f.get("id") if isinstance(f, dict) else None
+            if sid not in by_sid:
+                continue
+            d = decide(f, by_sid[sid])
+            if d == "keep":
+                continue
+            en = f.get("en").strip() if isinstance(f.get("en"), str) else ""
+            opts = [o.strip() for o in f.get("options") or [] if isinstance(o, str) and o.strip()]
+            if en == by_sid[sid].strip():
+                en = ""
+            if not en and not opts:
+                continue
+            out[sid] = {"suggest": en or None, "why": str(f.get("why", ""))[:200],
+                        "confidence": f.get("confidence", "low"), "options": opts, "decision": d,
+                        "meaning_changes": f.get("meaning_changes") is True}
         if on_part:
             on_part(k, len(parts), None)
     return out

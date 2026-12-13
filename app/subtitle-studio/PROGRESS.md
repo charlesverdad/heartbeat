@@ -219,4 +219,20 @@ Deploy (Charles's OK): `deploy.sh --secret` (sets AZURE_SPEECH_KEY), then `scrip
 - [x] Production bug: resolving failed on a 503 timeout (whole sermon in one AI call). Now 120-line parts with context,
       one retry, and a failed part is skipped with an activity line; the job goes on. Translation calls 200 -> 80 lines.
 - [x] The .dmg is published to R2 in 200 MB parts and served as one file.
+
+### 0.5.1: after the first install at church (2026-12-13, Opus-5.5; asked for by Charles)
+
+- [x] A revoked runner holds nothing: revoking frees its leases, and home affinity treats a revoked home as gone at once
+      (no ten-minute wait).
+- [x] The job page says why a machine stage waits (`wait` on `GET /api/jobs/:id`, `waitReason` in `src/progress.mjs`):
+      the home computer has the files / has gone quiet or been removed, another takes over by HH:MM / none is on.
+      An expired lease no longer shows as "working".
+- [x] Mac app: the default folders are made on first run; a chosen folder that disappears shows "The … folder is
+      missing" with a "Choose the … folder…" item, and the runner stops until it is back (then starts by itself).
+- [x] Progress bar: a soft light wave on the filled part only while the computer is at it; off for person waits and
+      idle, and under prefers-reduced-motion. The menu-bar app shows text and %, no bar, so nothing to animate there.
+- [x] Idle polling 15 s -> 10 s per slot (one indexed claim query each). "Check for work now" in the menu (SIGHUP) and
+      Resume wake both slots at once.
+- [x] `MAC_APP_PREFIX` moved out of the Worker entry into `src/macapp.mjs`: local `wrangler dev` refused to start on an
+      exported string. A test now checks the entry exports only functions.
 - [x] Tests: Worker 134, runner 110, pipeline 313.

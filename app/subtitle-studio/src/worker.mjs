@@ -15,6 +15,7 @@ import * as LLM from './llm.mjs';
 import * as RET from './retention.mjs';
 import * as PG from './progress.mjs';
 import * as ASR from './asr.mjs';
+import { MAC_APP_PREFIX } from './macapp.mjs';
 
 const BASE = '/video';
 const MAX_UPLOAD = 8 * 1024 ** 3;
@@ -78,8 +79,6 @@ export async function route(request, env, ctx, now = Date.now()) {
 
 const m = (path, re) => path.match(re);
 
-/** The .dmg is stored in parts (wrangler uploads at most ~300 MB an object): app/SubtitleStudio.dmg.part000, 001, … */
-export const MAC_APP_PREFIX = 'app/SubtitleStudio.dmg.part';
 
 /** The Mac app as one download: its parts, in order, streamed back to back. Whole file only (no ranges). */
 async function serveMacApp(env, request) {
@@ -137,9 +136,11 @@ async function pageApi(request, env, path, who, now) {
 
 	if (path === '/jobs' && method === 'GET') {
 		const { results } = await db
-			.prepare('SELECT id, title, date, source_kind, state, failed_stage, progress, created_by, created_at, updated_at, runner, langs, render_rev, rev, purged_at FROM jobs ORDER BY created_at DESC LIMIT 50')
+			.prepare('SELECT id, title, date, source_kind, state, failed_stage, progress, created_by, created_at, updated_at, runner, lease_until, langs, render_rev, rev, purged_at FROM jobs ORDER BY created_at DESC LIMIT 50')
 			.all();
-		return json({ jobs: results.map((j) => ({ ...j, langs: j.langs ? JSON.parse(j.langs) : null, overall: PG.overall(j), waiting_on: PG.waitingOn(j) })) });
+		return json({
+			jobs: results.map(({ lease_until, ...j }) => ({ ...j, runner: PG.held({ ...j, lease_until }, now) ? j.runner : null, langs: j.langs ? JSON.parse(j.langs) : null, overall: PG.overall(j), waiting_on: PG.waitingOn({ ...j, lease_until }, now) })),
+		});
 	}
 	if (path === '/jobs' && method === 'POST') {
 		const body = await readJson(request);
@@ -152,8 +153,11 @@ async function pageApi(request, env, path, who, now) {
 		// "Last heard from the church computer": the runner holding the job, else the one that holds its files.
 		const who = job.runner || job.home;
 		const seen = who ? await db.prepare('SELECT last_seen FROM runners WHERE name = ?').bind(who).first('last_seen') : null;
+		const home = job.home ? await db.prepare('SELECT name, last_seen, revoked FROM runners WHERE name = ?').bind(job.home).first() : null;
 		return json({
-			job: S.publicJob(job),
+			job: S.publicJob(job, now),
+			// Why a machine stage is waiting (src/progress.mjs waitReason), so the page never shows a silent bar.
+			wait: PG.waitReason(job, home, online, now, S.HOME_STALE_MS),
 			activity: await S.recentActivity(db, job.id),
 			runner_seen_at: seen ?? null,
 			now,
@@ -200,6 +204,13 @@ async function pageApi(request, env, path, who, now) {
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/replace$/)) && method === 'POST') {
 		const body = await readJson(request);
 		return json(await S.replaceAll(db, r[1], body.find, body.replace, { remember: !!body.remember, author: who.email, now }));
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/recheck$/)) && method === 'POST') {
+		return json({ job: S.publicJob(await S.recheck(db, r[1], now), now) });
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/choices$/)) && method === 'PUT') {
+		const body = await readJson(request);
+		return json({ job: S.publicJob(await S.saveChoices(db, r[1], validateStyle(body.style), now), now) });
 	}
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/span$/)) && method === 'POST') {
 		const body = await readJson(request);
@@ -566,7 +577,7 @@ async function runnerApi(request, env, path, now, ctx) {
 	if (rest === 'suggestions' && method === 'PUT') {
 		const b = await readJson(request, 20_000_000);
 		const job = await S.fenced(db, id, runner.name, b.epoch);
-		return json({ count: await S.putSuggestions(db, job, b.items, now) });
+		return json(await S.putSuggestions(db, job, b.items, now, b.fixes ?? []));
 	}
 	if (rest === 'translations' && method === 'PUT') {
 		const b = await readJson(request, 20_000_000);
@@ -608,7 +619,7 @@ async function runnerApi(request, env, path, now, ctx) {
 		if (!r.meta.changes) throw S.staleEpoch();
 		return json({ ok: true, rev });
 	}
-	if (rest === 'llm' && method === 'POST') return LLM.chat(request, env, runner, id, now);
+	if (rest === 'llm' && method === 'POST') return LLM.chat(request, env, runner, id, now, ctx);
 	if (rest === 'transcribe' && method === 'POST') return ASR.transcribe(request, env, runner, id, r2Key(id, 'audio-32k.m4a'), now);
 	if (rest === 'video' && method === 'POST') return D.startVideo(request, env, runner, id, now);
 	if (rest === 'video/complete' && method === 'POST') return D.completeVideo(request, env, runner, id, now);

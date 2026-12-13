@@ -1559,8 +1559,38 @@ class ActivityReports(unittest.TestCase):
             r.paused.set()
             r.stop = __import__("threading").Event()
             r.client = None   # a paused runner must not even try to claim
+            r.wake()   # Resume / "Check for work now" ends the nap at once
             r.slot_once(True, "heavy")
             self.assertTrue(r.status()["paused"])
+
+    def test_idle_polling_is_short_and_check_for_work_now_wakes_both_slots(self):
+        import threading
+        self.assertLessEqual(daemon.POLL_S, 15)
+        r = daemon.Runner.__new__(daemon.Runner)
+        r.stop = threading.Event()
+        r.wake_gen = 0
+        got = []
+        ts = [threading.Thread(target=lambda: got.append(r.nap(30))) for _ in range(2)]
+        t0 = time.monotonic()
+        for t in ts:
+            t.start()
+        time.sleep(0.1)
+        r.wake()
+        for t in ts:
+            t.join(5)
+        self.assertEqual(got, [True, True])
+        self.assertLess(time.monotonic() - t0, 2)
+        self.assertFalse(r.nap(0.05), "no wake: the nap simply ends")
+
+    def test_claim_with_no_work_naps_for_the_poll_interval_not_longer(self):
+        r = daemon.Runner.__new__(daemon.Runner)
+        r.stop = __import__("threading").Event()
+        r.paused = __import__("threading").Event()
+        r.client = type("C", (), {"claim": lambda self, **kw: (None, None)})()
+        naps = []
+        r.nap = naps.append
+        r.slot_once(False, "light")
+        self.assertEqual(naps, [daemon.POLL_S])
 
 
 class AzureTranscription(unittest.TestCase):
@@ -1670,7 +1700,7 @@ class AzureTranscription(unittest.TestCase):
 class ResolverNeverFailsTheJob(unittest.TestCase):
     """2026-12-13: the whole sermon in one /llm call timed out (503) and failed the job at resolving."""
 
-    def run_stage(self, http):
+    def run_stage(self, http, sus=None, current=None):
         import provider as P, service, activity
 
         class Prov(P.Provider):
@@ -1679,7 +1709,11 @@ class ResolverNeverFailsTheJob(unittest.TestCase):
             def _parse(self, obj): return obj["choices"][0]["message"]["content"]
 
         class J(FakeJob):
-            def put_suggestions(self, items): self.suggestions = items
+            def put_suggestions(self, items, fixes=()):
+                self.suggestions, self.fixes = items, list(fixes)
+                return {"count": len(items), "fixed": [f["sid"] for f in fixes], "conflicts": []}
+            def export(self):
+                return {"sentences": current or []}
         jc = J()
         lines = []
         out = []
@@ -1692,7 +1726,7 @@ class ResolverNeverFailsTheJob(unittest.TestCase):
                 mock.patch.object(stages, "have_local_whisper", lambda: False), \
                 mock.patch.object(stages, "guard", lambda p, jc: p), \
                 mock.patch.object(stages, "provider", lambda jc: Prov(http=http, sleep=lambda s: None)), \
-                mock.patch.object(service, "suspects", lambda *a, **k: {"s0002": {"words": ["line"]}}), \
+                mock.patch.object(service, "suspects", lambda *a, **k: sus or {"s0002": {"words": ["line"]}}), \
                 mock.patch.object(service, "make_sentences", lambda w: sents):
             stages.stage_resolving(jc, {}, pathlib.Path(d))
         return jc, act
@@ -1706,17 +1740,49 @@ class ResolverNeverFailsTheJob(unittest.TestCase):
                 return 503, b"the AI service did not answer in time: try again"
             return 200, _json.dumps({"choices": [{"message": {"content": '{"fixes": []}'}}]}).encode()
         jc, act = self.run_stage(http)
-        self.assertEqual(len(calls), 4, "3 parts of at most 120 lines; part 2 tried twice")
+        self.assertEqual(len(calls), 3, "2 parts of at most 250 lines; part 2 tried twice")
         self.assertEqual(jc.reports[-1][0], "resolving")
         self.assertTrue(jc.reports[-1][1].get("ok"))
         lines = [a if isinstance(a, str) else a.get("text") for _, kw in jc.reports for a in (kw.get("activity") or [])]
-        self.assertIn("AI suggestions skipped for part 2 of 3: the AI service timed out", lines)
-        self.assertEqual(jc.suggestions, [{"sid": "s0002", "suggest": {"words": ["line"]}}])
+        self.assertIn("AI suggestions skipped for part 2 of 2: the AI service timed out", lines)
+        # s0002 is in part 1, which the AI answered (with nothing to fix): its unsure word was fine.
+        self.assertEqual(jc.suggestions, [{"sid": "s0002", "suggest": {"words": ["line"], "decision": "keep"}}])
 
     def test_every_part_failing_still_keeps_the_suspects(self):
         jc, _ = self.run_stage(lambda u, h, b: (503, b"the website could not be reached"))
         self.assertTrue(jc.reports[-1][1].get("ok"))
         self.assertEqual(len(jc.suggestions), 1)
+        self.assertEqual(jc.suggestions[0]["suggest"]["decision"], "unchecked", "nobody checked it: it still needs a look")
+
+    def test_the_ai_decides_sure_fixes_are_applied_and_only_meaningful_doubts_need_a_look(self):
+        sus = {f"s{i:04d}": {"words": ["line"]} for i in range(1, 301)}
+        # A person already changed s0005: it is theirs, so not asked about and not fixed.
+        current = [{"sid": "s0005", "text": "line five, fixed by hand", "base": "line 5", "kind": "speech"}]
+        fx = []
+        for i in range(1, 301):
+            sid = f"s{i:04d}"
+            if i % 50 == 0:
+                fx.append({"id": sid, "decision": "ask", "en": f"line {i + 1}", "confidence": "low", "meaning_changes": True})
+            elif i % 5 == 0:
+                fx.append({"id": sid, "decision": "fix", "en": f"line {i}!", "confidence": "high"})
+            else:
+                fx.append({"id": sid, "decision": "ask", "en": f"lines {i}", "confidence": "low", "meaning_changes": False})
+
+        class Http:
+            def __call__(self, url, headers, body):
+                return 200, _json.dumps({"choices": [{"message": {"content": _json.dumps({"fixes": fx})}}]}).encode()
+        jc, _ = self.run_stage(Http(), sus=sus, current=current)
+        by = {it["sid"]: it["suggest"] for it in jc.suggestions}
+        asks = [k for k, v in by.items() if v.get("decision") == "ask"]
+        self.assertEqual(len(asks), 6, "tens, not hundreds: only unsure AND meaning-changing doubts")
+        self.assertEqual(len(jc.fixes), 300 // 5 - 6 - 1, "sure fixes applied (every 5th, less the asks and the person's line)")
+        self.assertNotIn("s0005", by)
+        self.assertNotIn("s0005", [f["sid"] for f in jc.fixes])
+        f = jc.fixes[0]
+        self.assertEqual(f, {"sid": "s0010", "from": "line 10", "text": "line 10!"})
+        self.assertEqual(by["s0010"]["from"], "line 10")
+        self.assertEqual(jc.reports[-1][1]["data"]["needs_look"], 6)
+        self.assertEqual(jc.reports[-1][1]["data"]["ai_fixed"], len(jc.fixes))
 
 
 if __name__ == "__main__":

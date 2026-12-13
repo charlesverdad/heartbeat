@@ -140,6 +140,23 @@ const WAITING_WORDS = {
 	person: 'Waiting for you: nothing moves until you go on',
 };
 
+/** A clock time on the server's clock, shown in this browser's time zone ("3:42 pm"). */
+const clockAt = (ms, skew = 0) => new Date(ms - skew).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+
+/** Why a machine stage is waiting, in plain words (wait: the Worker's waitReason). Exported for tests. */
+export function waitWords(wait, skew = 0) {
+	if (!wait) return WAITING_WORDS.computer;
+	if (wait.reason === 'home') return `Waiting for the church computer (${wait.home}), which has the video’s files: it takes this next.`;
+	if (wait.reason === 'home_quiet') {
+		const what = wait.revoked ? `The computer that downloaded the video (${wait.home}) has been removed` : `The computer that downloaded the video (${wait.home}) has gone quiet`;
+		if (!wait.others) return `Waiting for the church computer. ${what}, and no other church computer is on right now.`;
+		const soon = wait.takeover_at - (Date.now() + skew) < 30_000;
+		return `Waiting for the church computer. ${what}; another one will take over ${soon ? 'now' : `by ${clockAt(wait.takeover_at, skew)}`}.`;
+	}
+	if (wait.reason === 'none') return 'Waiting for the church computer: none is switched on right now.';
+	return 'Waiting for the church computer: it will pick this up as soon as it is free.';
+}
+
 /**
  * The whole job's progress, 0..1: the Worker's `overall` (stage shares in src/progress.mjs). An older Worker
  * sends none: then the stage's own progress, or null for the moving bar.
@@ -168,10 +185,12 @@ export function workLog(ctx) {
 
 	function update() {
 		const job = ctx.job;
-		const working = !!job.runner && job.state !== 'failed';
+		const working = !!job.runner && !job.waiting_on && job.state !== 'failed';
 		const whole = wholeJob(job);
 		const pct = job.state !== 'failed' && whole != null ? `${Math.round(whole * 100)}% of the whole job` : '';
-		const now = working ? job.data?.now || '' : WAITING_WORDS[job.waiting_on] || '';
+		const now = working ? job.data?.now || '' : job.waiting_on === 'computer' ? waitWords(ctx.wait, ctx.skew) : WAITING_WORDS[job.waiting_on] || '';
+		// The bar's gentle wave runs only while the computer is actually at it (style.css .bar.active).
+		live.parentElement?.querySelector('.bar')?.classList.toggle('active', working);
 		live.replaceChildren(...(pct ? [h('b', { text: pct })] : []), ...(pct && now ? [' · '] : []), now);
 		live.hidden = !pct && !now;
 		if (ctx.seenAt && (working || job.waiting_for_runner)) {

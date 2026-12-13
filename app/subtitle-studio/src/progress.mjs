@@ -48,9 +48,39 @@ export function overall(job) {
 	return Math.round((start + w * p) * 1000) / 1000;
 }
 
+/** A runner holds the job: named, and its lease has not run out (a job row without lease_until counts as held). */
+export function held(job, now = Date.now()) {
+	return !!job.runner && (job.lease_until == null || job.lease_until >= now);
+}
+
 /** Who the job is waiting on: 'person' (a check), 'computer' (a machine stage nobody holds), or null (working or finished). */
-export function waitingOn(job) {
+export function waitingOn(job, now = Date.now()) {
 	if (PERSON_WAITS[job.state]) return 'person';
-	if (STAGE_WEIGHTS[job.state] && !job.runner) return 'computer';
+	if (STAGE_WEIGHTS[job.state] && !held(job, now)) return 'computer';
 	return null;
+}
+
+/**
+ * Why a machine stage nobody holds is waiting, for the job page (null when it is not waiting on a computer).
+ * home: the runners row of the job's home ({name, last_seen, revoked}) or null; online: the runners online now.
+ *   {reason:'home', home}                  the computer with the video's files is on: it will take it
+ *   {reason:'home_quiet', home, revoked, takeover_at, others}  that computer is quiet or removed; after
+ *                                          takeover_at any computer may take it (others: one is on now)
+ *   {reason:'busy'}                        computers are on but none has taken it yet (busy, or low on disk)
+ *   {reason:'none'}                        no church computer is on
+ */
+export function waitReason(job, home, online, now, homeStaleMs) {
+	if (waitingOn(job, now) !== 'computer') return null;
+	const others = online.filter((r) => r.name !== job.home).length > 0;
+	if (job.state !== 'fetching' && job.home && home) {
+		const revoked = !!home.revoked;
+		const takeover = revoked ? now : (home.last_seen || 0) + homeStaleMs;
+		const homeOnline = !revoked && online.some((r) => r.name === job.home);
+		if (homeOnline) return { reason: 'home', home: job.home };
+		// Quiet (or removed): until takeover_at only it may take the job; after that anyone, so with another
+		// computer on it is just waiting its turn, and with none it still says why.
+		if (takeover > now || !others) return { reason: 'home_quiet', home: job.home, revoked, takeover_at: takeover, others };
+		return { reason: 'busy' };
+	}
+	return online.length ? { reason: 'busy' } : { reason: 'none' };
 }

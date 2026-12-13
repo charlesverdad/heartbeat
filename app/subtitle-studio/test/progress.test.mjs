@@ -1,7 +1,7 @@
 // One bar for the whole job (src/progress.mjs).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { STAGE_WEIGHTS, ORDER, PERSON_WAITS, overall, startOf, waitingOn } from '../src/progress.mjs';
+import { STAGE_WEIGHTS, ORDER, PERSON_WAITS, overall, startOf, waitingOn, waitReason } from '../src/progress.mjs';
 import { MACHINE, HUMAN, publicJob } from '../src/store.mjs';
 
 test('the stage shares add up to the whole bar, and every machine stage but publishing has one', () => {
@@ -36,8 +36,28 @@ test('who the job waits on: a person at the checks, the computer when no runner 
 	assert.equal(waitingOn({ state: 'fetching', runner: null }), 'computer');
 	assert.equal(waitingOn({ state: 'fetching', runner: 'mini' }), null);
 	assert.equal(waitingOn({ state: 'done' }), null);
-	const pj = publicJob({ state: 'translating', progress: 0.5, runner: 'mini', epoch: 3, lease_until: 1, home: 'mini' });
+	const pj = publicJob({ state: 'translating', progress: 0.5, runner: 'mini', epoch: 3, lease_until: 9e15, home: 'mini' });
 	assert.equal(pj.overall, 0.66);
 	assert.equal(pj.waiting_on, null);
 	assert.equal(pj.epoch, undefined);
+	// A lease that ran out: the name is still on the row, but nobody holds the job (it used to look busy and blank).
+	const gone = publicJob({ state: 'translating', runner: 'mini', lease_until: 1000 }, 2000);
+	assert.equal(gone.waiting_on, 'computer');
+	assert.equal(gone.waiting_for_runner, true);
+	assert.equal(gone.runner, null);
+});
+
+test('why a job waits for a computer: home on, home quiet (takeover time), home removed, busy, none', () => {
+	const now = 10_000_000;
+	const job = { state: 'transcribing', runner: null, home: 'mini' };
+	const STALE = 600_000;
+	assert.deepEqual(waitReason(job, { name: 'mini', last_seen: now - 5000, revoked: 0 }, [{ name: 'mini' }], now, STALE), { reason: 'home', home: 'mini' });
+	const quiet = waitReason(job, { name: 'mini', last_seen: now - 120_000, revoked: 0 }, [{ name: 'other' }], now, STALE);
+	assert.deepEqual(quiet, { reason: 'home_quiet', home: 'mini', revoked: false, takeover_at: now - 120_000 + STALE, others: true });
+	assert.deepEqual(waitReason(job, { name: 'mini', last_seen: now - 5000, revoked: 1 }, [{ name: 'other' }], now, STALE), { reason: 'busy' }, 'removed: anyone may take it now');
+	assert.equal(waitReason(job, { name: 'mini', last_seen: now - 5000, revoked: 1 }, [], now, STALE).reason, 'home_quiet');
+	assert.deepEqual(waitReason(job, { name: 'mini', last_seen: now - 2 * STALE, revoked: 0 }, [{ name: 'other' }], now, STALE), { reason: 'busy' });
+	assert.deepEqual(waitReason({ state: 'fetching', runner: null }, null, [], now, STALE), { reason: 'none' });
+	assert.equal(waitReason({ state: 'english' }, null, [], now, STALE), null);
+	assert.equal(waitReason({ state: 'fetching', runner: 'mini', lease_until: now + 1 }, null, [], now, STALE), null);
 });

@@ -93,6 +93,7 @@ function takeActivity(r) {
 	ctx.activity = Array.isArray(r.activity) ? r.activity : [];
 	ctx.seenAt = typeof r.runner_seen_at === 'number' ? r.runner_seen_at : null;
 	ctx.skew = typeof r.now === 'number' ? r.now - Date.now() : 0;
+	ctx.wait = r.wait && typeof r.wait === 'object' ? r.wait : null; // why a machine stage waits (src/progress.mjs waitReason)
 }
 
 function apply(job, online, more) {
