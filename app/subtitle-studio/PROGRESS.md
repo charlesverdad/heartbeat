@@ -157,3 +157,110 @@ Still to do (for people, after deploy):
 - [ ] On the Mac mini: make a key on `/video/#/setup`, download and run the installer (steps on that page).
 - [ ] Confirm macOS permissions for the Movies folder on first run (an Allow prompt).
 - [ ] Remove the old `launchd.plist` / `add-runner.sh` path from any developer Mac that had it.
+
+## Live progress and activity (2026-12-13, Opus-5.5)
+
+Charles: "i want to see logs. right now i just see a bar moving saying it's getting the video but i have no idea if it actually works."
+
+- [x] Runner 0.5.0 (`runner/activity.py`): every stage tells the job page what it is doing. Steps ("Asking YouTube about the video",
+      "Saved as …") become list lines at once; rolling status ("Downloading the picture: 45% of 1.2 GB, at 8 MB/s, about 2 min left")
+      moves the bar and the live line every 4 s and is kept as a list line at most every 30 s. Measured progress: yt-dlp
+      (`--progress-template`), uploaded-video download bytes, local copy bytes, Whisper (mlx's own tqdm), translation parts, the
+      burn (ffmpeg `-progress`), R2 parts. Steps with no measure of their own get a "still at it" line every 20-60 s.
+      yt-dlp failures now say why in plain words (`yt_reason`: bot check, 403, private, unavailable, too many requests).
+- [x] Worker: `report` takes `activity` (fenced in the same batch, last 50 kept, migration `0009_job_activity.sql`); the claim
+      adds "The church computer (name) started …", done/failed add "Finished: …"/"Stopped while …"; `GET /api/jobs/:id`
+      returns `activity`, `runner_seen_at` and `now`; the 30-day purge deletes the lines. Backward compatible: 0.4.0 runners still
+      work (MIN_RUNNER_VERSION unchanged).
+- [x] Pages: the percentage and live line under the bar, "Last heard from the church computer N s ago" (red after 2 min), and an
+      open-by-default "What the church computer is doing" list (newest first) on the three progress screens.
+- [x] Tests: Worker 122 (node; 6 new), runner 100 (10 new), pipeline 308. Checked in a browser against a local Worker.
+Deploy: `deploy.sh` (applies `0009`). Runners update by downloading again.
+
+## One bar for the whole job (2026-12-13, Opus-5.5; asked for by Charles)
+
+- [x] `src/progress.mjs` `STAGE_WEIGHTS` (the only copy): fetching 33, transcribing 20, resolving 7, translating 12, building 6,
+      rendering 19, delivering 3. The Worker adds `overall` and `waiting_on` to every job; the pages show "37% of the whole job ·
+      Downloading the video: 1.0 of 1.2 GB, at 7.9 MB/s, about 20 s left", and say "Waiting for you" / "Waiting for the church
+      computer to pick this up" instead of a moving bar. DESIGN.md "Progress".
+- [x] The runner keeps `status.json` per job (title, stage, overall, live line) and the daemon writes `runner-status.json` every
+      2 s and pauses on SIGUSR1 / resumes on SIGUSR2, for the menu-bar app.
+
+## Subtitle Studio.app and Azure transcription (2026-12-13, Opus-5.5; Whisper default decided by Charles)
+
+Charles: "i prefer a single dmg package that has everything we need. transcription can also be via azure api if needed" and
+"background service can be installed too, but make it visible, like adding a toolbar icon in the top bar."
+
+- [x] `POST /api/runner/jobs/:id/transcribe`: Azure fast transcription through the Worker (the Mac holds no key). Uses the
+      existing `speech-hb-live-translate` resource (terraform/live-translate; no new terraform). `AZURE_SPEECH_REGION`
+      australiaeast in wrangler.jsonc; key via `deploy.sh --secret`. The runner's default (`SUBS_ASR=azure`); `install.command`
+      sets `SUBS_ASR=local` so the old install keeps Whisper. Without Whisper the suspects pass marks unsure words but cannot
+      listen again (no `alts`).
+- [x] `macapp/main.swift` + `scripts/build-mac-app.sh` -> `dist/Subtitle Studio.dmg` (232 MB): menu-bar app (LSUIElement) that
+      runs the bundled runner as its child (stops with it, even after a crash: `SUBS_PARENT_PID`), with status and the
+      whole-job %, Show log…, website, Recordings folder…, Finished videos folder…, Set runner key… (`security -i` on stdin),
+      Start at login (SMAppService), Pause/Resume, Quit. Bundles python-build-standalone 3.13.18, yt-dlp 2026.12.12, deno 2.9.9,
+      ffmpeg/ffprobe 9.1 (static arm64, libass), fonts. Ad-hoc signed.
+- [x] Setup page: the .dmg download and its steps; `install.command` folded under "The old way".
+- [x] `scripts/publish-mac-app.sh` uploads the .dmg to R2 `app/` (not run).
+- [x] Tests: Worker 134, runner 107, pipeline 308. Built the .dmg locally; the app launched (no key, so no runner) and was
+      stopped; the bundled runner ran with a fake key against an unreachable site, wrote its status file, paused and stopped.
+- [ ] Not yet tried: a real Azure transcription (needs `deploy.sh --secret`), Start at login with an ad-hoc signature, a real
+      job end to end from the app.
+
+Deploy (Charles's OK): `deploy.sh --secret` (sets AZURE_SPEECH_KEY), then `scripts/build-mac-app.sh && scripts/publish-mac-app.sh`.
+
+### Changes from Charles (2026-12-13)
+
+- [x] Whisper on the Mac is the app's default again (menu › Transcription; Azure stays an option). mlx-whisper 0.4.3 is
+      bundled; the models download on first use into the app's folder with % on the job page. The runner without
+      `SUBS_ASR` uses Whisper when it is installed. .dmg now 432 MB (torch removed: unused at run time); rebuilt, launched,
+      stopped.
+- [x] Production bug: resolving failed on a 503 timeout (whole sermon in one AI call). Now 120-line parts with context,
+      one retry, and a failed part is skipped with an activity line; the job goes on. Translation calls 200 -> 80 lines.
+- [x] The .dmg is published to R2 in 200 MB parts and served as one file.
+
+### 0.5.2: go back, do a step again, the stage cache (2026-12-13, Opus-5.5; asked for by Charles)
+
+- [x] Go back to the English check, languages and style, or the translation check from any later state, failed
+      included (`POST /jobs/:id/back`). Edits kept; only lines whose English changes are translated again; the render
+      and delivery are invalidated; a running stage is fenced (epoch) and stopped.
+- [x] Do again: download the video, write the English (keep my edits where the lines match), translate (untouched
+      lines / all lines), burn (`POST /jobs/:id/redo`). The panel "Go back, or do a step again" under every job
+      screen says what each keeps and redoes.
+- [x] Stage cache on the church computer (`runner/stagecache.py`, DESIGN.md "0.5.2"): source, audio, frames, ASR,
+      second listen and renders keyed by their inputs, reused by default, bypassed only by a redo. Jobs from
+      0.5.0/0.5.1 adopt their existing files. Mac menu: "Cached jobs: … — Clear…".
+- [x] Tests: Worker 159, runner 122.
+
+### 0.5.1: after the first install at church (2026-12-13, Opus-5.5; asked for by Charles)
+
+- [x] A revoked runner holds nothing: revoking frees its leases, and home affinity treats a revoked home as gone at once
+      (no ten-minute wait).
+- [x] The job page says why a machine stage waits (`wait` on `GET /api/jobs/:id`, `waitReason` in `src/progress.mjs`):
+      the home computer has the files / has gone quiet or been removed, another takes over by HH:MM / none is on.
+      An expired lease no longer shows as "working".
+- [x] Mac app: the default folders are made on first run; a chosen folder that disappears shows "The … folder is
+      missing" with a "Choose the … folder…" item, and the runner stops until it is back (then starts by itself).
+- [x] Progress bar: a soft light wave on the filled part only while the computer is at it; off for person waits and
+      idle, and under prefers-reduced-motion. The menu-bar app shows text and %, no bar, so nothing to animate there.
+- [x] Idle polling 15 s -> 10 s per slot (one indexed claim query each). "Check for work now" in the menu (SIGHUP) and
+      Resume wake both slots at once.
+- [x] `MAC_APP_PREFIX` moved out of the Worker entry into `src/macapp.mjs`: local `wrangler dev` refused to start on an
+      exported string. A test now checks the entry exports only functions.
+- [x] AI calls stream (DESIGN.md "Streamed AI calls"): idle timeout instead of 110 s total; NDJSON progress to the
+      runner ("AI checking part 2 of 3: writing (1,240 tokens so far)"); resolver kind → reasoning_effort low;
+      resolver parts 120 -> 250 lines. **Deploy check:** the Worker now calls Azure's v1 API; try one resolve on
+      production before relying on it (set AZURE_OPENAI_API_VERSION to a dated version to fall back).
+- [x] The AI check decides (DESIGN.md "The AI check decides"): sure fixes applied and audited as by AI (Undo);
+      "Needs a look" only for unsure, meaning-changing lines; "Fixed by AI" and "All unsure words" filters.
+- [x] "Run the AI check again" on the English check page (sends the job back to resolving; a person's lines stay).
+- [x] While the computer works: the Relay loader (copied from live-translate) beside the stage heading, and
+      "While you wait: choose the languages and how the subtitles look" (PUT /jobs/:id/choices).
+- [x] Tests: Worker 150, runner 114, pipeline 320. Earlier rounds: Worker 134, runner 110, pipeline 313.
+
+## Urgent fixes from job 418bd5c8 (2026-12-13, Opus-5.5)
+
+- [x] Change it everywhere: names only, never pre-checked, preview + "Change all n", Undo (also for older replaces), word list Remove on the setup page. Worker tests.
+- [x] A line with no translation no longer fails the job; it waits on the translation check for a person to type it.
+- [x] Translation in parallel: ~200-line parts, 4 in flight; 854 lines x 2 languages 13.2 min -> 2.7 min in the fake-upstream test.

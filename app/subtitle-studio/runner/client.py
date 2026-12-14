@@ -7,6 +7,7 @@ import json, subprocess, time, urllib.error, urllib.request
 
 KEYCHAIN_SERVICE = "heartbeat-subtitle-runner"
 UA = "heartbeat-subtitle-runner/1"
+LLM_IDLE_S = 90   # the Worker sends a line at least every 10 s while an AI call runs
 
 
 class StaleEpoch(Exception):
@@ -132,8 +133,10 @@ class JobClient:
     def renew(self):
         return self.c._req("POST", self.p + "/renew", {"epoch": self.epoch}, retries=1)
 
-    def report(self, stage, ok=None, progress=None, error=None, data=None, goto=None):
+    def report(self, stage, ok=None, progress=None, error=None, data=None, goto=None, activity=None):
         body = {"epoch": self.epoch, "stage": stage}
+        if activity:           # plain lines for the job page's "What the church computer is doing"
+            body["activity"] = activity
         if ok is not None:
             body["ok"] = ok
         if progress is not None:
@@ -157,8 +160,13 @@ class JobClient:
     def put_sentences(self, sentences):
         return self.c._req("PUT", self.p + "/sentences", {"epoch": self.epoch, "sentences": sentences}, timeout=300)
 
-    def put_suggestions(self, items):
-        return self.c._req("PUT", self.p + "/suggestions", {"epoch": self.epoch, "items": items}, timeout=300)
+    def put_suggestions(self, items, fixes=()):
+        """Suggestions per line, and the fixes the AI check applies itself ({sid, from, text}: the
+        Worker applies each only if the line is still `from`, and audits it as by "AI")."""
+        body = {"epoch": self.epoch, "items": items}
+        if fixes:
+            body["fixes"] = list(fixes)
+        return self.c._req("PUT", self.p + "/suggestions", body, timeout=300)
 
     def put_translations(self, lang, items):
         return self.c._req("PUT", self.p + "/translations", {"epoch": self.epoch, "lang": lang, "items": items}, timeout=300)
@@ -181,11 +189,55 @@ class JobClient:
             body["size"], body["md5"] = size, md5
         return self.c._req("POST", self.p + "/delivery", body)
 
-    def llm(self, body):
+    def llm(self, body, on_progress=None):
         """Translation through the Worker: the chat request a provider would have sent
-        (messages, max_completion_tokens, response_format). The Worker adds the model and key,
-        and charges the job's token budget. Returns the Azure-shaped reply plus a `budget` object."""
-        return self.c._req("POST", self.p + "/llm", {"epoch": self.epoch, **body}, timeout=180, retries=0)
+        (messages, max_completion_tokens, response_format, kind). The Worker adds the model and key,
+        and charges the job's token budget. Returns the Azure-shaped reply plus a `budget` object.
+
+        The answer is streamed (Worker 0.5.1+): NDJSON lines {"progress": {"tokens": n}} at least every
+        10 s while the model works, then {"done": reply} or {"error": {status, code, message}}.
+        on_progress(tokens_so_far) hears each progress line. A Worker that answers with one JSON
+        object (older) is read as before. The timeout is per read, so it is an idle timeout."""
+        c = self.c
+        h = {"Authorization": c._auth, "User-Agent": UA, "Content-Type": "application/json",
+             "Accept": "application/x-ndjson, application/json"}
+        req = urllib.request.Request(c.base + self.p + "/llm", data=json.dumps({"epoch": self.epoch, **body}).encode(),
+                                     method="POST", headers=h)
+        try:
+            res = c._open(req, timeout=LLM_IDLE_S)
+        except urllib.error.HTTPError as e:
+            text = e.read().decode(errors="replace")[:500]
+            if e.code == 409 and "stale_epoch" in text:
+                raise StaleEpoch(text)
+            raise ApiError(e.code, text)
+        with res:
+            if "ndjson" not in res.headers.get("content-type", ""):
+                return json.loads(res.read())
+            for raw in res:
+                if not raw.strip():
+                    continue
+                msg = json.loads(raw)
+                if "progress" in msg:
+                    if on_progress:
+                        try:
+                            on_progress(int((msg["progress"] or {}).get("tokens") or 0))
+                        except Exception:
+                            pass   # a progress line must never fail the call
+                elif "done" in msg:
+                    return msg["done"]
+                elif "error" in msg:
+                    err = msg["error"] or {}
+                    text = json.dumps({"error": str(err.get("message", ""))[:300], "code": err.get("code")})
+                    if err.get("code") == "stale_epoch":
+                        raise StaleEpoch(text)
+                    raise ApiError(int(err.get("status") or 502), text)
+        raise ApiError(503, json.dumps({"error": "the website's answer was cut off"}))
+
+    def transcribe(self, vocab=()):
+        """Speech to text through the Worker (Azure fast transcription) of the audio-32k.m4a this job
+        already uploaded. Returns {segments, model, seconds} with segments in asr.py's shape."""
+        return self.c._req("POST", self.p + "/transcribe", {"epoch": self.epoch, "vocab": list(vocab)[:1000]},
+                           timeout=960, retries=0)
 
     def deliveries(self):
         return self.c._req("GET", self.p + "/deliveries", headers={"X-Epoch": str(self.epoch)})["deliveries"]
@@ -196,17 +248,25 @@ class JobClient:
         return self.c._req("PUT", f"{self.p}/artifact/{key}", raw=data, timeout=600,
                            headers={"X-Epoch": str(self.epoch), "Content-Type": ctype})
 
-    def get_file(self, key, dest, chunk=8 << 20):
-        """Stream an artifact (e.g. an uploaded source) to disk."""
+    def get_file(self, key, dest, chunk=8 << 20, on_bytes=None):
+        """Stream an artifact (e.g. an uploaded source) to disk. on_bytes(done, total or None)."""
         req = urllib.request.Request(f"{self.c.base}{self.p}/artifact/{key}",
                                      headers={"Authorization": self.c._auth, "User-Agent": UA,
                                               "X-Epoch": str(self.epoch)})
         with self.c._open(req, timeout=600) as res, open(dest, "wb") as out:
+            try:
+                total = int(res.headers.get("content-length") or 0) or None
+            except (TypeError, ValueError, AttributeError):
+                total = None
+            done = 0
             while True:
                 b = res.read(chunk)
                 if not b:
                     break
                 out.write(b)
+                done += len(b)
+                if on_bytes:
+                    on_bytes(done, total)
         return dest
 
     def delete_file(self, key):

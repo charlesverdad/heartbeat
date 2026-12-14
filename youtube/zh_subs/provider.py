@@ -69,14 +69,15 @@ class Provider:
     def _parse(self, obj):
         raise NotImplementedError
 
-    def complete(self, system, user, max_tokens=16000):
+    def complete(self, system, user, max_tokens=16000, retries=None):
         url, headers, body = self._request(system, user, max_tokens)
-        for attempt in range(self.retries):
+        tries = self.retries if retries is None else max(1, int(retries))
+        for attempt in range(tries):
             if self.before_call:
                 self.before_call()
             self._tl.last = 0
             status, raw = self.http(url, headers, json.dumps(body).encode("utf-8"))
-            if status in (429, 500, 502, 503, 529) and attempt + 1 < self.retries:
+            if status in (429, 500, 502, 503, 529) and attempt + 1 < tries:
                 self.sleep(2 ** attempt * 5)
                 continue
             if status != 200:
@@ -147,11 +148,14 @@ class WorkerProvider(Provider):
             raise ProviderError("the worker provider needs a job to talk through")
         self.post = post
         self.on_budget = None   # called with the Worker's {used, budget, remaining} after each reply
+        self.on_progress = None  # called with tokens written so far while a streamed answer comes in
+        self.call_kind = None   # "resolve" | "translate": the Worker fixes what each means (reasoning effort)
         self.http = self._via_worker
 
     def _via_worker(self, url, headers, body):
         try:
-            reply = self.post(json.loads(body))
+            reply = self.post(json.loads(body), on_progress=self.on_progress) if self.on_progress \
+                else self.post(json.loads(body))
         except Exception as e:
             status = getattr(e, "status", None)
             if not isinstance(status, int):
@@ -167,9 +171,11 @@ class WorkerProvider(Provider):
         return 200, json.dumps(reply).encode("utf-8")
 
     def _request(self, system, user, max_tokens):
-        return ("worker", {}, {"messages": [{"role": "system", "content": system},
-                                            {"role": "user", "content": user}],
-                               "max_completion_tokens": min(int(max_tokens), 16000)})
+        body = {"messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "max_completion_tokens": min(int(max_tokens), 16000)}
+        if self.call_kind:
+            body["kind"] = self.call_kind
+        return ("worker", {}, body)
 
     def _parse(self, obj):
         u = obj.get("usage") or {}
@@ -234,6 +240,13 @@ def head_matches(en, head):
         return True                              # nothing to compare against
     return 1 <= len(h) <= 5 and e[:len(h)] == h
 
+# Lines missing after the first answer are asked for one by one when there are at most this many.
+ALONE_MAX = 10
+ONE_LINE = ("Translate this one sentence. It is short, but it still needs a translation: an interjection or a "
+            "tag question such as \"Right?\", \"Amen.\" or \"Isn't it?\" is translated too. Reply with the same JSON "
+            "object, with exactly this one item in translations.")
+
+
 def translate_batch(provider, lang, batch, brief, glossary, max_retries=2):
     """Translate one batch -> {sid: text}.
 
@@ -252,21 +265,33 @@ def translate_batch(provider, lang, batch, brief, glossary, max_retries=2):
               "en": s["en"]} for s in batch["sentences"]]
     ask = {s["id"]: s["en"] for s in items}
     got = {}
-    for _ in range(1 + max_retries):
-        todo = [s for s in items if s["id"] not in got]
-        if not todo:
-            break
+
+    def attempt(todo, note=None):
         payload = {k: v for k, v in batch.items() if k.startswith("context_")}
+        if note:
+            payload["instruction"] = note
         payload["sentences"] = todo
         try:
             obj = _json_object(provider.complete(system, json.dumps(payload, ensure_ascii=False)))
         except ValueError:                       # bad JSON: counts as an attempt, nothing kept
-            continue
+            return
         for t in obj.get("translations") or []:
             sid, text = t.get("id"), t.get(lang)
             if (sid in ask and sid not in got and isinstance(text, str) and text.strip()
                     and head_matches(ask[sid], t.get("en_head"))):
                 got[sid] = text.strip()
+
+    attempt(items)
+    for _ in range(max_retries):
+        todo = [s for s in items if s["id"] not in got]
+        if not todo:
+            break
+        if len(todo) > ALONE_MAX:                # a lost part: ask for it again as a part
+            attempt(todo)
+            continue
+        # A few lines the model skipped (a short "Right?" is the usual one): each alone, told plainly.
+        for s in todo:
+            attempt([s], ONE_LINE)
     return got
 
 # ---------------------------------------------------------------- ASR resolver
@@ -282,22 +307,29 @@ RESOLVER_RUNTIME = """
 There is no file system here. The user message is the transcript (`asr_review.md`
 style) with ids that are strings like `s0042`. Reply with ONLY the JSON object
 described under Output, no prose and no code fence; `id` is the string id exactly
-as given. List only lines you change or doubt."""
+as given. Give a `decision` for every line marked `**`, and list any other line
+only if you fix or doubt it."""
 
-def resolve(provider, lines, vocab=None):
-    """Ask the model to fix mishearings -> {sid: {suggest, why, confidence, options}}.
+# The AI check decides (decided by Charles 2026-12-13: "make the AI figure out more of the words and only
+# give it to me if it really makes sense, and if the meaning changes drastically"; thresholds by Opus-5.5,
+# DESIGN.md "The AI check decides"). Whatever the model says, the runner enforces:
+FIX_CONFIDENCE = ("high",)    # a fix is applied by itself only at these confidences
+FIX_MAX_CHANGED_WORDS = 6     # ...and only if it rewrites at most this many words (else it is offered, not applied)
+ASK_NEEDS_MEANING_CHANGE = True   # "needs a look" only when the readings differ in meaning (names, numbers,
+                                  # verses, negations, claims) and the model is not sure which is right
 
-    `lines` is every speech line in order: {sid, start, text, low?:[[k,word,p]],
-    alts?:{decoder: text}}. Lines with low-confidence words or alternative
-    hearings are marked like asr_suspects.py marks them. The answer is never
-    applied here: these are suggestions for a person. A `suggest` identical to
-    the line's own text is dropped, as are ids that were not asked about."""
-    brief = (HERE / "ASR_RESOLVER_BRIEF.md").read_text(encoding="utf-8")
-    system = brief + ("\n\n## Known names (asr_vocab.txt)\n\n" + "\n".join(vocab) if vocab else "") \
-        + RESOLVER_RUNTIME
-    by_sid, rows = {}, []
+RESOLVE_CHUNK = 250    # speech lines asked about per call (120 while the Worker cut calls off at 110 s; now streamed)
+RESOLVE_CONTEXT = 6    # lines either side, shown as context only
+
+RESOLVER_PART = """
+
+This is part {i} of {n} of the sermon. Lines under "Context only" are there so you can read
+across the cut: do not list fixes for them."""
+
+
+def _resolver_rows(lines):
+    rows = []
     for ln in lines:
-        by_sid[ln["sid"]] = ln["text"]
         toks = ln["text"].split()
         low = ln.get("low") or []
         for k, _w, _p in low:
@@ -308,15 +340,97 @@ def resolve(provider, lines, vocab=None):
         for name, t in (ln.get("alts") or {}).items():
             if t and t.lower().strip(" .,") != ln["text"].lower().strip(" .,"):
                 rows.append(f"    alt {name}: {t}")
-    try:
-        obj = _json_object(provider.complete(system, "\n".join(rows)))
-    except ValueError:
-        return {}
+    return rows
+
+
+def changed_words(a, b):
+    """How many words a rewrite touches (the larger side of every changed span)."""
+    import difflib
+    x, y = a.split(), b.split()
+    return sum(max(i2 - i1, j2 - j1) for op, i1, i2, j1, j2 in
+               difflib.SequenceMatcher(a=x, b=y, autojunk=False).get_opcodes() if op != "equal")
+
+
+def decide(f, text):
+    """The runner's rule over the model's answer for one line -> keep | fix | ask | note.
+
+    fix: applied by itself (and listed under "Fixed by AI"); ask: "Needs a look"; note: kept as it
+    is but the idea is shown under "All unsure words"; keep: nothing to show. A reply without a
+    `decision` (an older brief) reads as fix when high, else ask, and then goes through the same rules."""
+    conf = str(f.get("confidence") or "low").lower()
+    d = str(f.get("decision") or ("fix" if conf in FIX_CONFIDENCE else "ask")).lower()
+    en = f.get("en").strip() if isinstance(f.get("en"), str) else ""
+    changed = bool(en) and en != text.strip()
+    meaning = f.get("meaning_changes") is True
+    if d == "keep" and not changed:
+        return "keep"
+    if d == "fix" and changed and conf in FIX_CONFIDENCE and changed_words(text, en) <= FIX_MAX_CHANGED_WORDS:
+        return "fix"
+    if d in ("fix", "ask") and (meaning or not ASK_NEEDS_MEANING_CHANGE) and (conf not in FIX_CONFIDENCE or changed):
+        return "ask"
+    return "note" if changed or f.get("options") else "keep"
+
+
+def resolve(provider, lines, vocab=None, chunk=RESOLVE_CHUNK, context=RESOLVE_CONTEXT, on_part=None, retries=2,
+            checked=None):
+    """Ask the model to fix mishearings -> {sid: {suggest, why, confidence, options}}.
+
+    `lines` is every speech line in order: {sid, start, text, low?:[[k,word,p]],
+    alts?:{decoder: text}}. Lines with low-confidence words or alternative
+    hearings are marked like asr_suspects.py marks them. The answer is never
+    applied here: these are suggestions for a person. A `suggest` identical to
+    the line's own text is dropped, as are ids that were not asked about.
+
+    The sermon goes in parts of `chunk` lines (with `context` lines either side, context only),
+    one call at a time. These are only suggestions, so a part whose call fails (ProviderError,
+    after one retry on 429/5xx) is skipped, not fatal: on_part(i, n, error_or_None) hears about
+    every part. A lost lease (StaleEpoch) is not a ProviderError and still stops the stage.
+
+    Each result carries `decision` (fix | ask | note, see decide(); keep is left out), and
+    `meaning_changes`. `checked`, a set if given, gets the sid of every line in a part that was answered."""
+    if hasattr(provider, "call_kind"):
+        provider.call_kind = "resolve"   # the Worker sets a low reasoning effort for these
+    brief = (HERE / "ASR_RESOLVER_BRIEF.md").read_text(encoding="utf-8")
+    base = brief + ("\n\n## Known names (asr_vocab.txt)\n\n" + "\n".join(vocab) if vocab else "") \
+        + RESOLVER_RUNTIME
+    parts = [(i, min(i + chunk, len(lines))) for i in range(0, len(lines), chunk)]
     out = {}
-    for f in obj.get("fixes") or []:
-        sid, en = f.get("id"), f.get("en")
-        if sid in by_sid and isinstance(en, str) and en.strip() and en.strip() != by_sid[sid].strip():
-            out[sid] = {"suggest": en.strip(), "why": str(f.get("why", ""))[:200],
-                        "confidence": f.get("confidence", "low"),
-                        "options": [o for o in f.get("options", []) if isinstance(o, str)]}
+    for k, (lo, hi) in enumerate(parts, 1):
+        part = lines[lo:hi]
+        by_sid = {ln["sid"]: ln["text"] for ln in part}
+        before, after = lines[max(0, lo - context):lo], lines[hi:hi + context]
+        user = "\n".join(_resolver_rows(part))
+        if before:
+            user = "Context only (before):\n" + "\n".join(_resolver_rows(before)) + "\n\nLines to check:\n" + user
+        if after:
+            user += "\n\nContext only (after):\n" + "\n".join(_resolver_rows(after))
+        system = base + (RESOLVER_PART.format(i=k, n=len(parts)) if len(parts) > 1 else "")
+        try:
+            obj = _json_object(provider.complete(system, user, retries=retries))
+        except ProviderError as e:
+            if on_part:
+                on_part(k, len(parts), e)
+            continue
+        except ValueError:
+            obj = {}
+        if checked is not None:
+            checked.update(by_sid)
+        for f in obj.get("fixes") or []:
+            sid = f.get("id") if isinstance(f, dict) else None
+            if sid not in by_sid:
+                continue
+            d = decide(f, by_sid[sid])
+            if d == "keep":
+                continue
+            en = f.get("en").strip() if isinstance(f.get("en"), str) else ""
+            opts = [o.strip() for o in f.get("options") or [] if isinstance(o, str) and o.strip()]
+            if en == by_sid[sid].strip():
+                en = ""
+            if not en and not opts:
+                continue
+            out[sid] = {"suggest": en or None, "why": str(f.get("why", ""))[:200],
+                        "confidence": f.get("confidence", "low"), "options": opts, "decision": d,
+                        "meaning_changes": f.get("meaning_changes") is True}
+        if on_part:
+            on_part(k, len(parts), None)
     return out

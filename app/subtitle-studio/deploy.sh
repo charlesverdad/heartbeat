@@ -5,7 +5,7 @@
 #
 #   app/subtitle-studio/deploy.sh            # tests, runner bundle, D1 migrations, deploy
 #   app/subtitle-studio/deploy.sh --force    # also on a Sunday (Sydney time)
-#   app/subtitle-studio/deploy.sh --secret   # also set the Worker's AI key (AZURE_OPENAI_KEY)
+#   app/subtitle-studio/deploy.sh --secret   # also set the Worker's Azure keys (AZURE_OPENAI_KEY, AZURE_SPEECH_KEY)
 #
 # --secret pipes `tofu output -raw openai_key` (terraform/live-translate; plain tofu, not bin/tf,
 # which logs to stdout) straight into `wrangler secret put`. The key is never echoed, never in
@@ -71,4 +71,7 @@ if [[ "$SECRET" == "1" ]]; then
 	# stdout of tofu goes straight into wrangler's stdin: the key is in no variable and no argv.
 	(cd ../../terraform/live-translate && tofu output -raw openai_key) | $W secret put AZURE_OPENAI_KEY -c wrangler.deploy.jsonc
 	echo "AZURE_OPENAI_KEY set on the Worker."
+	# The Speech key for transcription through the Worker (the Mac app's default), the same way.
+	(cd ../../terraform/live-translate && tofu output -raw speech_key) | $W secret put AZURE_SPEECH_KEY -c wrangler.deploy.jsonc
+	echo "AZURE_SPEECH_KEY set on the Worker."
 fi

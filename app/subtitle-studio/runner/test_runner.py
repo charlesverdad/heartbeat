@@ -449,6 +449,46 @@ class R2Delivery(unittest.TestCase):
         jc.video_start("a.mp4", 5, "m" * 32)
         self.assertIn(b'"epoch": 4', seen[1].data)
 
+    def test_llm_reads_the_streamed_answer_and_its_progress(self):
+        def res(body, ctype):
+            class Res(io.BytesIO):
+                status = 200
+                headers = {"content-type": ctype}
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+            return Res(body)
+        reply = {"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 3, "completion_tokens": 1}}
+        lines = [{"progress": {"tokens": 0}}, {"progress": {"tokens": 120}}, {"progress": {"tokens": 1240}}, {"done": reply}]
+        seen, ticks = [], []
+
+        def opener(req, timeout=None):
+            seen.append((req, timeout))
+            return res(b"".join(_json.dumps(x).encode() + b"\n" for x in lines), "application/x-ndjson; charset=utf-8")
+        jc = client.Client("https://x.test", "tok", opener=opener).job("j1", 4)
+        self.assertEqual(jc.llm({"messages": [], "kind": "resolve"}, on_progress=ticks.append), reply)
+        self.assertEqual(ticks, [0, 120, 1240])
+        self.assertIn("x-ndjson", seen[0][0].get_header("Accept"))
+        self.assertEqual(seen[0][1], client.LLM_IDLE_S, "the timeout is per read: an idle timeout")
+        # An error line becomes the same ApiError a plain HTTP error would.
+        lines[:] = [{"progress": {"tokens": 5}}, {"error": {"status": 503, "code": "llm_upstream", "message": "the AI service stopped answering: try again"}}]
+        with self.assertRaises(client.ApiError) as e:
+            jc.llm({"messages": []})
+        self.assertEqual(e.exception.status, 503)
+        lines[:] = [{"error": {"status": 409, "code": "stale_epoch", "message": "lease lost"}}]
+        with self.assertRaises(client.StaleEpoch):
+            jc.llm({"messages": []})
+        lines[:] = [{"progress": {"tokens": 5}}]   # the stream stopped without an answer
+        with self.assertRaises(client.ApiError) as e:
+            jc.llm({"messages": []})
+        self.assertEqual(e.exception.status, 503)
+        # An older Worker answers with one JSON object.
+        jc2 = client.Client("https://x.test", "tok", opener=lambda req, timeout=None: res(_json.dumps(reply).encode(), "application/json")).job("j1", 4)
+        self.assertEqual(jc2.llm({"messages": []}), reply)
+
 
 class Inputs(unittest.TestCase):
     def test_missing_audio_is_re_extracted_from_the_source(self):
@@ -1399,6 +1439,644 @@ class SymlinkAndRaceSafety(unittest.TestCase):
             dest = pathlib.Path(d) / "job.mp4"
             localfiles.import_recording(f, localfiles.local_id("Sunday.mp4"), dest)
             self.assertEqual(os.stat(dest).st_ino, os.stat(f / "Sunday.mp4").st_ino)
+
+
+class ActivityReports(unittest.TestCase):
+    """What the church computer is doing, told to the job page (activity.py)."""
+
+    def make(self):
+        import activity
+        jc = FakeJob()
+        t = [100.0]
+        act = activity.Activity(jc, "fetching", clock=lambda: t[0], out=lambda *a, **k: None)
+        return act, jc, t
+
+    def test_steps_go_at_once_and_statuses_at_most_every_few_seconds(self):
+        act, jc, t = self.make()
+        act.step("Asking YouTube about the video")
+        self.assertEqual(jc.reports[-1], ("fetching", {"data": {"now": "Asking YouTube about the video"}, "activity": ["Asking YouTube about the video"]}))
+        t[0] += 1.5
+        act.status("Downloading the picture: 1%", 0.01)
+        n = len(jc.reports)
+        for k in range(2, 20):   # a burst within the same second sends nothing more
+            act.status(f"Downloading the picture: {k}%", k / 100)
+        self.assertEqual(len(jc.reports), n)
+        t[0] += 5
+        act.status("Downloading the picture: 30%", 0.3)
+        stage, kw = jc.reports[-1]
+        self.assertEqual(kw["progress"], 0.3)
+        self.assertEqual(kw["data"]["now"], "Downloading the picture: 30%")
+
+    def test_a_rolling_status_becomes_a_list_line_only_every_30_seconds(self):
+        act, jc, t = self.make()
+        for _ in range(40):        # 40 statuses, 5 s apart: 200 s
+            t[0] += 5
+            act.status("Downloading", 0.1)
+        lines = [l for _, kw in jc.reports for l in kw.get("activity", [])]
+        self.assertLessEqual(len(lines), 8)
+        self.assertGreaterEqual(len(lines), 6)
+
+    def test_progress_is_never_reported_as_finished_and_text_is_redacted(self):
+        act, jc, t = self.make()
+        act.status("Bearer abcdefghijklmnopqrstuvwxyz0123456789", 1.0)
+        _, kw = jc.reports[-1]
+        self.assertEqual(kw["progress"], 0.99)
+        self.assertNotIn("abcdefghijklmnop", kw["data"]["now"])
+
+    def test_a_lost_lease_stops_the_stage_but_a_network_blip_does_not(self):
+        import activity
+
+        class Flaky(FakeJob):
+            mode = "blip"
+
+            def report(self, stage, **kw):
+                if self.mode == "blip":
+                    raise OSError("network down")
+                raise client.StaleEpoch("lease lost")
+        jc = Flaky()
+        t = [0.0]
+        act = activity.Activity(jc, "fetching", clock=lambda: t[0], out=lambda *a, **k: None)
+        act.step("one")                       # swallowed, kept for the next send
+        self.assertEqual(act.lines, ["one"])
+        jc.mode = "stale"
+        t[0] += 5
+        with self.assertRaises(client.StaleEpoch):
+            act.step("two")
+
+    def test_yt_dlp_progress_lines_become_plain_words_and_a_bar(self):
+        act, jc, t = self.make()
+        yp = stages.YtProgress(act)
+        yp("[download] Destination: /w/tmp-yt.f137.mp4")
+        t[0] += 10
+        yp("YTPROG 600000000 NA 1200000000 8000000 75")
+        _, kw = jc.reports[-1]
+        self.assertEqual(kw["data"]["now"], "Downloading the video: 0.6 of 1.2 GB, at 8.0 MB/s, about 1 min 15 s left")
+        self.assertAlmostEqual(kw["progress"], 0.4)
+        yp("[download] Destination: /w/tmp-yt.f140.m4a")
+        t[0] += 10
+        yp("YTPROG 1000 2000 NA NA NA")
+        _, kw = jc.reports[-1]
+        self.assertTrue(kw["data"]["now"].startswith("Downloading the sound: 1.0 of 2.0 KB"))
+        self.assertAlmostEqual(kw["progress"], 0.825)
+        t[0] += 10
+        yp("[Merger] Merging formats into \"/w/tmp-yt.mp4\"")
+        self.assertIn("Putting the picture and the sound together", jc.reports[-1][1]["activity"])
+
+    def test_yt_dlp_errors_become_a_short_reason(self):
+        self.assertIn("not a robot", stages.yt_reason("ERROR: [youtube] x: Sign in to confirm you're not a bot."))
+        self.assertIn("403", stages.yt_reason("ERROR: unable to download video data: HTTP Error 403: Forbidden"))
+        self.assertEqual(stages.yt_reason("ERROR: something new"), "something new")
+        self.assertIn("log", stages.yt_reason(""))
+
+    def test_run_bounded_streams_lines_and_keeps_the_tail_for_errors(self):
+        got = []
+        r = stages.run_bounded([sys.executable, "-c", "import sys; print('a'); print('b', file=sys.stderr)"], timeout=10, on_line=got.append)
+        self.assertEqual(sorted(got), ["a", "b"])
+        self.assertIn("a", r.stdout)
+        with self.assertRaises(subprocess.CalledProcessError) as cm:
+            stages.run_bounded([sys.executable, "-c", "print('ERROR: nope'); raise SystemExit(1)"], timeout=10, on_line=lambda l: None)
+        self.assertIn("ERROR: nope", cm.exception.output)
+
+    def test_a_callback_that_raises_stops_the_command(self):
+        def boom(line):
+            raise client.StaleEpoch("lease lost")
+        t0 = time.monotonic()
+        with self.assertRaises(client.StaleEpoch):
+            stages.run_bounded([sys.executable, "-c", "import time; print('x', flush=True); time.sleep(60)"], timeout=30, poll=0.1, on_line=boom)
+        self.assertLess(time.monotonic() - t0, 10)
+
+    def test_ticker_speaks_only_when_the_step_is_quiet(self):
+        act, jc, t = self.make()
+        old = stages.ACT
+        stages.ACT = act
+        try:
+            t[0] += 100
+            with stages.ticker(lambda s: ("still going", None), every=0.05):
+                time.sleep(0.3)
+            self.assertTrue(any(kw.get("data", {}).get("now") == "still going" for _, kw in jc.reports))
+        finally:
+            stages.ACT = old
+
+    def test_sizes_and_times_read_plainly(self):
+        import activity
+        self.assertEqual(activity.fmt_bytes(1_234_000_000), "1.2 GB")
+        self.assertEqual(activity.fmt_bytes(512), "512 bytes")
+        self.assertEqual(activity.fmt_secs(75), "1 min 15 s")
+        self.assertEqual(activity.fmt_secs(5400), "1 h 30 min")
+        self.assertEqual(activity.fmt_of(1_200_000_000, 3_400_000_000), "1.2 of 3.4 GB")
+        self.assertEqual(activity.fmt_of(5_000_000, 80_000_000), "5.0 of 80.0 MB")
+
+    def test_the_whole_job_percent_from_the_website_lands_in_status_json_for_the_menu_bar(self):
+        import activity, json as _json
+
+        class Answers(FakeJob):
+            def report(self, stage, **kw):
+                super().report(stage, **kw)
+                return {"job": {"title": "Sunday", "overall": 0.31}}
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "status.json"
+            act = activity.Activity(Answers(), "fetching", out=lambda *a, **k: None, status_path=path)
+            act.status("Downloading the video: 1.0 of 1.2 GB", 0.7)
+            st = _json.loads(path.read_text())
+        self.assertEqual((st["title"], st["stage"], st["overall"], st["now"]), ("Sunday", "fetching", 0.31, "Downloading the video: 1.0 of 1.2 GB"))
+
+    def test_the_daemon_reports_its_jobs_and_pauses_on_request(self):
+        import json as _json
+        with tempfile.TemporaryDirectory() as d:
+            r = daemon.Runner.__new__(daemon.Runner)
+            r.args = type("A", (), {"name": "mini"})()
+            r.workdir = pathlib.Path(d)
+            r.lock = __import__("threading").Lock()
+            r.active = {"a" * 32}
+            r.paused = __import__("threading").Event()
+            r.last_ok, r.problem = time.time(), None
+            (r.workdir / ("a" * 32)).mkdir()
+            (r.workdir / ("a" * 32) / "status.json").write_text(_json.dumps({"title": "Sunday", "overall": 0.5, "now": "Making the video"}))
+            st = r.status()
+            self.assertTrue(st["online"])
+            self.assertFalse(st["paused"])
+            self.assertEqual(st["jobs"][0]["overall"], 0.5)
+            r.paused.set()
+            r.stop = __import__("threading").Event()
+            r.client = None   # a paused runner must not even try to claim
+            r.wake()   # Resume / "Check for work now" ends the nap at once
+            r.slot_once(True, "heavy")
+            self.assertTrue(r.status()["paused"])
+
+    def test_idle_polling_is_short_and_check_for_work_now_wakes_both_slots(self):
+        import threading
+        self.assertLessEqual(daemon.POLL_S, 15)
+        r = daemon.Runner.__new__(daemon.Runner)
+        r.stop = threading.Event()
+        r.wake_gen = 0
+        got = []
+        ts = [threading.Thread(target=lambda: got.append(r.nap(30))) for _ in range(2)]
+        t0 = time.monotonic()
+        for t in ts:
+            t.start()
+        time.sleep(0.1)
+        r.wake()
+        for t in ts:
+            t.join(5)
+        self.assertEqual(got, [True, True])
+        self.assertLess(time.monotonic() - t0, 2)
+        self.assertFalse(r.nap(0.05), "no wake: the nap simply ends")
+
+    def test_claim_with_no_work_naps_for_the_poll_interval_not_longer(self):
+        r = daemon.Runner.__new__(daemon.Runner)
+        r.stop = __import__("threading").Event()
+        r.paused = __import__("threading").Event()
+        r.client = type("C", (), {"claim": lambda self, **kw: (None, None)})()
+        naps = []
+        r.nap = naps.append
+        r.slot_once(False, "light")
+        self.assertEqual(naps, [daemon.POLL_S])
+
+
+class AzureTranscription(unittest.TestCase):
+    """Speech to text through the Worker: the default; local Whisper only when asked for."""
+
+    SEGS = [{"start": 0.96, "end": 1.6, "text": "Good morning.", "words": [
+        {"w": " Good", "s": 0.96, "e": 1.2, "p": 0.93}, {"w": " morning.", "s": 1.2, "e": 1.6, "p": 0.93}]}]
+
+    def test_whisper_is_the_default_when_installed_and_azure_can_be_chosen(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SUBS_ASR", None)
+            with mock.patch.object(stages, "have_local_whisper", lambda: True):
+                self.assertEqual(stages.asr_engine(), "local")
+            with mock.patch.object(stages, "have_local_whisper", lambda: False):
+                self.assertEqual(stages.asr_engine(), "azure")
+            os.environ["SUBS_ASR"] = "azure"
+            with mock.patch.object(stages, "have_local_whisper", lambda: True):
+                self.assertEqual(stages.asr_engine(), "azure")
+            os.environ["SUBS_ASR"] = "local"
+            self.assertEqual(stages.asr_engine(), "local")
+
+    def test_a_missing_model_is_downloaded_once_with_its_progress_shown(self):
+        import types, activity
+        calls = []
+        with tempfile.TemporaryDirectory() as d:
+            cache = pathlib.Path(d)
+            target = cache / "models--org--tiny"
+
+            def snapshot_download(repo, local_files_only=False):
+                calls.append(local_files_only)
+                if local_files_only:
+                    if (target / "done").exists():
+                        return str(target)
+                    raise OSError("not cached")
+                target.mkdir(parents=True, exist_ok=True)
+                (target / "blob").write_bytes(b"x" * 600)
+                time.sleep(0.15)
+                (target / "done").write_text("")
+                return str(target)
+
+            class Api:
+                def model_info(self, repo, files_metadata=False):
+                    return types.SimpleNamespace(siblings=[types.SimpleNamespace(size=1000)])
+            hub = types.SimpleNamespace(snapshot_download=snapshot_download, HfApi=Api,
+                                        constants=types.SimpleNamespace(HF_HUB_CACHE=str(cache)))
+            jc = FakeJob()
+            act = activity.Activity(jc, "transcribing", out=lambda *a, **k: None, clock=lambda: time.monotonic() * 1000)
+            with mock.patch.dict(sys.modules, {"huggingface_hub": hub}), mock.patch.object(stages, "ACT", act):
+                self.assertEqual(stages.ensure_model("org/tiny", every=0.05), str(target))
+                act.flush()
+                self.assertEqual(stages.ensure_model("org/tiny"), str(target))   # cached now: no download
+            self.assertEqual(calls, [True, False, True])
+            lines = [a for _, kw in jc.reports for a in (kw.get("activity") or [])]
+            texts = [a if isinstance(a, str) else a.get("text") for a in lines]
+            self.assertTrue(any("Downloading the speech model tiny (1 KB): first time only" in t for t in texts)
+                            and any("0.6 of 1.0 KB (60%)" in t for t in texts), texts)
+            self.assertTrue(any("The speech model tiny is ready" in t for t in texts), texts)
+
+    def test_the_websites_answer_becomes_asr_en_json_that_sentences_read(self):
+        import sentences
+
+        class J(FakeJob):
+            def transcribe(self, vocab=()):
+                self.vocab = list(vocab)
+                return {"segments": AzureTranscription.SEGS, "model": "azure-fast-transcription:x", "seconds": 42}
+        jc = J()
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            (work / "meta.json").write_text(_json.dumps({"offset": 12.5, "audio_sec": 60}))
+            stages.transcribe_azure(jc, work, 60, ["Hebrews"])
+            got = _json.loads((work / "asr_en.json").read_text())
+            self.assertEqual(jc.vocab, ["Hebrews"])
+            self.assertEqual((got["offset"], got["engine"]), (12.5, "azure-fast-transcription:x"))
+            self.assertEqual([w["w"] for w in sentences.flatten(got)], [" Good", " morning."])
+            # Already there: not sent again (each call costs money).
+            jc.transcribe = None
+            stages.transcribe_azure(jc, work, 60, [])
+
+    def test_no_words_back_is_a_plain_failure(self):
+        class J(FakeJob):
+            def transcribe(self, vocab=()):
+                return {"segments": [], "model": "m"}
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaisesRegex(RuntimeError, "no words"):
+                stages.transcribe_azure(J(), pathlib.Path(d), 60, [])
+            self.assertFalse((pathlib.Path(d) / "asr_en.json").exists())
+
+    def test_local_asr_without_whisper_is_refused_at_start(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"SUBS_ASR": "local"}), \
+                mock.patch("importlib.util.find_spec", return_value=None):
+            self.assertTrue(any("mlx-whisper" in p for p in daemon.preflight(pathlib.Path(d))))
+
+    def test_suspects_without_whisper_mark_words_and_hear_nothing_again(self):
+        import asr_suspects, argparse
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            (work / "sentences_marked.json").write_text(_json.dumps({"offset": 0, "sentences": [
+                {"kind": "speech", "text": "Turn to Hebrews", "en": "Turn to Hebrews", "start": 1, "end": 2,
+                 "min_p": 0.3, "mean_p": 0.6, "low": [[2, "Hebrews", 0.3]]}]}))
+            with contextlib.redirect_stdout(io.StringIO()):
+                asr_suspects.main(argparse.Namespace(workdir=d, vocab="", low_p=0.45, mean_p=0.75, model=None, model2=None))
+            got = _json.loads((work / "asr_suspects.json").read_text())
+            self.assertEqual(got["suspects"]["0"]["alts"], {})
+            self.assertIn("{?Hebrews?}", (work / "asr_review.md").read_text())
+
+
+class ResolverNeverFailsTheJob(unittest.TestCase):
+    """2026-12-13: the whole sermon in one /llm call timed out (503) and failed the job at resolving."""
+
+    def run_stage(self, http, sus=None, current=None):
+        import provider as P, service, activity
+
+        class Prov(P.Provider):
+            name = "worker"
+            def _request(self, system, user, max_tokens): return ("u", {}, {})
+            def _parse(self, obj): return obj["choices"][0]["message"]["content"]
+
+        class J(FakeJob):
+            def put_suggestions(self, items, fixes=()):
+                self.suggestions, self.fixes = items, list(fixes)
+                return {"count": len(items), "fixed": [f["sid"] for f in fixes], "conflicts": []}
+            def export(self):
+                return {"sentences": current or []}
+        jc = J()
+        lines = []
+        out = []
+        sents = [{"sid": f"s{i:04d}", "start": i, "end": i + 1, "kind": "speech", "text": f"line {i}"} for i in range(1, 301)]
+        act = activity.Activity(jc, "resolving", out=lambda *a, **k: out.append(a))
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(stages, "ACT", act), \
+                mock.patch.object(stages, "vocab", lambda jc: []), \
+                mock.patch.object(stages, "ensure_asr", lambda *a: None), \
+                mock.patch.object(stages, "have_local_whisper", lambda: False), \
+                mock.patch.object(stages, "guard", lambda p, jc: p), \
+                mock.patch.object(stages, "provider", lambda jc: Prov(http=http, sleep=lambda s: None)), \
+                mock.patch.object(service, "suspects", lambda *a, **k: sus or {"s0002": {"words": ["line"]}}), \
+                mock.patch.object(service, "make_sentences", lambda w: sents):
+            stages.stage_resolving(jc, {}, pathlib.Path(d))
+        return jc, act
+
+    def test_a_timed_out_part_is_skipped_with_a_plain_line_and_the_stage_finishes(self):
+        calls = []
+
+        def http(url, headers, body):
+            calls.append(1)
+            if len(calls) in (2, 3):   # part 2, and its one retry
+                return 503, b"the AI service did not answer in time: try again"
+            return 200, _json.dumps({"choices": [{"message": {"content": '{"fixes": []}'}}]}).encode()
+        jc, act = self.run_stage(http)
+        self.assertEqual(len(calls), 3, "2 parts of at most 250 lines; part 2 tried twice")
+        self.assertEqual(jc.reports[-1][0], "resolving")
+        self.assertTrue(jc.reports[-1][1].get("ok"))
+        lines = [a if isinstance(a, str) else a.get("text") for _, kw in jc.reports for a in (kw.get("activity") or [])]
+        self.assertIn("AI suggestions skipped for part 2 of 2: the AI service timed out", lines)
+        # s0002 is in part 1, which the AI answered (with nothing to fix): its unsure word was fine.
+        self.assertEqual(jc.suggestions, [{"sid": "s0002", "suggest": {"words": ["line"], "decision": "keep"}}])
+
+    def test_every_part_failing_still_keeps_the_suspects(self):
+        jc, _ = self.run_stage(lambda u, h, b: (503, b"the website could not be reached"))
+        self.assertTrue(jc.reports[-1][1].get("ok"))
+        self.assertEqual(len(jc.suggestions), 1)
+        self.assertEqual(jc.suggestions[0]["suggest"]["decision"], "unchecked", "nobody checked it: it still needs a look")
+
+    def test_the_ai_decides_sure_fixes_are_applied_and_only_meaningful_doubts_need_a_look(self):
+        sus = {f"s{i:04d}": {"words": ["line"]} for i in range(1, 301)}
+        # A person already changed s0005: it is theirs, so not asked about and not fixed.
+        current = [{"sid": "s0005", "text": "line five, fixed by hand", "base": "line 5", "kind": "speech"}]
+        fx = []
+        for i in range(1, 301):
+            sid = f"s{i:04d}"
+            if i % 50 == 0:
+                fx.append({"id": sid, "decision": "ask", "en": f"line {i + 1}", "confidence": "low", "meaning_changes": True})
+            elif i % 5 == 0:
+                fx.append({"id": sid, "decision": "fix", "en": f"line {i}!", "confidence": "high"})
+            else:
+                fx.append({"id": sid, "decision": "ask", "en": f"lines {i}", "confidence": "low", "meaning_changes": False})
+
+        class Http:
+            def __call__(self, url, headers, body):
+                return 200, _json.dumps({"choices": [{"message": {"content": _json.dumps({"fixes": fx})}}]}).encode()
+        jc, _ = self.run_stage(Http(), sus=sus, current=current)
+        by = {it["sid"]: it["suggest"] for it in jc.suggestions}
+        asks = [k for k, v in by.items() if v.get("decision") == "ask"]
+        self.assertEqual(len(asks), 6, "tens, not hundreds: only unsure AND meaning-changing doubts")
+        self.assertEqual(len(jc.fixes), 300 // 5 - 6 - 1, "sure fixes applied (every 5th, less the asks and the person's line)")
+        self.assertNotIn("s0005", by)
+        self.assertNotIn("s0005", [f["sid"] for f in jc.fixes])
+        f = jc.fixes[0]
+        self.assertEqual(f, {"sid": "s0010", "from": "line 10", "text": "line 10!"})
+        self.assertEqual(by["s0010"]["from"], "line 10")
+        self.assertEqual(jc.reports[-1][1]["data"]["needs_look"], 6)
+        self.assertEqual(jc.reports[-1][1]["data"]["ai_fixed"], len(jc.fixes))
+
+
+# ---------------------------------------------------------------- 0.5.2: the stage cache
+
+import stagecache  # noqa: E402
+
+JOB = {"source_kind": "drive", "source_id": "fileA", "data": {}}
+
+
+def touch(work, *names):
+    for n in names:
+        p = pathlib.Path(work) / n
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(n)
+
+
+class StageCache(unittest.TestCase):
+    def test_hit_miss_and_a_folder_from_before_the_cache_is_adopted(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            c = stagecache.Cache(work)
+            self.assertFalse(c.hit("asr", "k1", ["asr_en.json"]), "no file: a miss")
+            touch(work, "asr_en.json")
+            self.assertTrue(c.hit("asr", "k1", ["asr_en.json"]), "a file with no record is adopted")
+            self.assertTrue(stagecache.Cache(work).m["asr"]["adopted"])
+            self.assertTrue(stagecache.Cache(work).hit("asr", "k1", ["asr_en.json"]), "the record is kept on disk")
+            self.assertFalse(stagecache.Cache(work).hit("asr", "k2", ["asr_en.json"]), "other inputs: a miss")
+
+    def test_dropping_a_group_drops_what_was_made_from_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            touch(work, "source.mp4", "sermon16k.wav", "audio-32k.m4a", "meta.json", "frames/01.jpg",
+                  "asr_en.json", "sentences.json", "asr_suspects.json", "render-r3.mp4", "notes.log")
+            c = stagecache.Cache(work)
+            c.drop("asr")
+            self.assertFalse((work / "asr_en.json").exists() or (work / "sentences.json").exists() or (work / "asr_suspects.json").exists())
+            self.assertTrue((work / "sermon16k.wav").exists() and (work / "source.mp4").exists())
+            c.drop("source")
+            left = sorted(str(p.relative_to(work)) for p in work.rglob("*") if p.is_file())
+            self.assertEqual(left, ["cache.json", "notes.log", "render-r3.mp4"])
+
+    def test_fetching_reuses_this_computers_copy_unless_asked_or_the_source_changed(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            got = []
+
+            def download(job, w, jc):
+                got.append(job["source_id"])
+                touch(w, "source.mp4")
+                return w / "source.mp4", None
+            with mock.patch.object(stages, "download_source", download):
+                stages.fetch_source(JOB, work, None)
+                touch(work, "sermon16k.wav", "asr_en.json")
+                stages.fetch_source(JOB, work, None)
+                self.assertEqual(got, ["fileA"], "the second time is a cache hit")
+                self.assertTrue((work / "asr_en.json").exists())
+                stages.fetch_source(JOB, work, None, redo=True)
+                self.assertEqual(got, ["fileA", "fileA"], "download again bypasses the cache")
+                self.assertFalse((work / "sermon16k.wav").exists() or (work / "asr_en.json").exists(), "and what came from the old copy goes")
+                stages.fetch_source({**JOB, "source_id": "fileB"}, work, None)
+                self.assertEqual(got, ["fileA", "fileA", "fileB"], "another source: a miss")
+
+    def test_a_legacy_folder_keeps_its_video_and_audio(self):
+        import service
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            touch(work, "source.mp4", "sermon16k.wav", "audio-32k.m4a", "meta.json")
+            with mock.patch.object(stages, "download_source", side_effect=AssertionError("downloaded")), \
+                    mock.patch.object(service, "extract_audio", side_effect=AssertionError("extracted")):
+                stages.ensure_audio(JOB, work, None)
+                self.assertEqual(stages.ensure_source(JOB, work, None).name, "source.mp4")
+
+    def test_audio_is_made_again_after_a_new_download(self):
+        import service
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            made = []
+
+            def extract(src, w):
+                made.append(1)
+                touch(w, "sermon16k.wav", "audio-32k.m4a", "meta.json")
+
+            def download(job, w, jc):
+                touch(w, "source.mp4")
+                return w / "source.mp4", None
+            with mock.patch.object(stages, "download_source", download), mock.patch.object(service, "extract_audio", extract):
+                stages.ensure_audio(JOB, work, None)
+                stages.ensure_audio(JOB, work, None)
+                self.assertEqual(len(made), 1)
+                stages.fetch_source(JOB, work, None, redo=True)
+                stages.ensure_audio(JOB, work, None)
+                self.assertEqual(len(made), 2)
+
+    def test_the_english_here_is_used_only_while_it_is_the_websites(self):
+        class Jc:
+            fetched = 0
+
+            def get_file(self, key, dest):
+                Jc.fetched += 1
+                pathlib.Path(dest).write_text('{"segments": "website"}')
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d)
+            touch(work, "asr_en.json", "sentences.json")
+            mine = stagecache.file_sha(work / "asr_en.json")
+            stages.ensure_asr({"data": {"asr_sha": mine}}, work, Jc())
+            stages.ensure_asr({"data": {}}, work, Jc())   # a job from before 0.5.2
+            self.assertEqual(Jc.fetched, 0)
+            stages.ensure_asr({"data": {"asr_sha": "another computer's"}}, work, Jc())
+            self.assertEqual(Jc.fetched, 1)
+            self.assertIn("website", (work / "asr_en.json").read_text())
+            self.assertFalse((work / "sentences.json").exists(), "the sentences made from the old English go too")
+
+    def test_a_burn_with_the_same_text_and_look_is_reused_and_burn_again_bypasses_it(self):
+        import types
+        burns = []
+        fake = types.ModuleType("bilingual_ass")
+        fake.ass = lambda cues, start, style=None: "ass"
+
+        def burn(src, ass, tmp, start, end, **kw):
+            burns.append(tmp.name)
+            pathlib.Path(tmp).write_bytes(b"video")
+        fake.burn = burn
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(sys.modules, {"bilingual_ass": fake}), \
+                mock.patch.object(stages, "text_qa", lambda cues: ([], [])), \
+                mock.patch.object(stages, "current_cues", lambda ex: [{"t": "hello"}]), \
+                mock.patch.object(stages, "probe_duration", lambda f: 10.0), \
+                mock.patch.object(stages, "ensure_source", lambda job, work, jc: work / "source.mp4"):
+            work = pathlib.Path(d)
+
+            def render(rev, redo=False, style=None):
+                job = {**JOB, "langs": ["fa"], "span_start": 0, "span_end": 10, "render_rev": rev, "style": style or {"a": 1},
+                       "data": {"redo": {"rendering": 1}} if redo else {}}
+                jc = FakeJob({"job": job, "sentences": [], "translations": []})
+                stages.stage_rendering(jc, job, work)
+                return jc.reports[-1][1]
+            render(1)
+            self.assertEqual(len(burns), 1)
+            self.assertEqual(render(2)["data"]["render"]["rev"], 2)
+            self.assertEqual(len(burns), 1, "went back, changed nothing, sent again: the burn is reused")
+            self.assertTrue((work / "render-r2.mp4").exists() and (work / "render-r2.done").exists())
+            render(3, redo=True)
+            self.assertEqual(len(burns), 2, "burn again bypasses the cache")
+            render(4, style={"a": 2})
+            self.assertEqual(len(burns), 3, "a new look is a new burn")
+
+
+class CacheMenu(unittest.TestCase):
+    def test_cache_size_and_clear_leave_running_jobs_and_other_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d)
+            r = bare_runner(d)
+            idle, busy = "a" * 32, "b" * 32
+            for j in (idle, busy):
+                (p / j).mkdir()
+                (p / j / "source.mp4").write_bytes(b"x" * 1000)
+            (p / "runner.log").write_text("keep")
+            r.active.add(busy)
+            self.assertEqual(r.cache_info(), {"bytes": 2000, "jobs": 2})
+            (p / daemon.CLEAR_REQUEST).write_text("")
+            r.clear_requested()
+            self.assertFalse((p / idle).exists())
+            self.assertTrue((p / busy).exists() and (p / "runner.log").exists())
+            self.assertFalse((p / daemon.CLEAR_REQUEST).exists())
+            self.assertEqual(r.cache_info(), {"bytes": 1000, "jobs": 1})
+
+
+# ---------------------------------------------------------------- 0.5.2: translation that never fails on a gap, and fast
+
+class TimedProvider:
+    """A fake upstream: each call takes OVERHEAD + PER_LINE * lines (scaled by SCALE), and leaves out
+    any line whose English is in `skip`. Calibrated on production 2026-12-13: 854 lines took ~6 min
+    per language in 80-line parts one after another (~34 s a part)."""
+    OVERHEAD, PER_LINE, SCALE = 10.0, 0.30, 0.002
+
+    def __new__(cls, skip=()):
+        import provider as P
+
+        class Prov(P.Provider):
+            server_metered = True
+
+            def __init__(self):
+                super().__init__()
+                self.calls, self.lock, self.live, self.peak = [], threading.Lock(), 0, 0
+                self.call_kind = None
+
+            def complete(self, system, user, max_tokens=0):
+                req = _json.loads(user)
+                lang = "zh" if '"lang": "zh"' in system or "Chinese" in system[-400:] else "fa"
+                with self.lock:
+                    self.live += 1
+                    self.peak = max(self.peak, self.live)
+                    self.calls.append((len(req["sentences"]), req.get("instruction")))
+                time.sleep((cls.OVERHEAD + cls.PER_LINE * len(req["sentences"])) * cls.SCALE)
+                with self.lock:
+                    self.live -= 1
+                out = [{"id": s["id"], "zh": "譯", "fa": "ترجمه", "en_head": " ".join(s["en"].split()[:3])}
+                       for s in req["sentences"] if s["en"] not in skip]
+                return _json.dumps({"translations": out})
+        return Prov()
+
+
+class TrJob(FakeUsageJob):
+    def __init__(self, n, langs=("fa", "zh"), texts=None):
+        sents = [{"sid": f"s{i:04d}", "start": i * 3, "end": i * 3 + 2, "kind": "speech",
+                  "text": (texts or {}).get(i, f"Line number {i} of the sermon."), "hash": f"h{i}"} for i in range(1, n + 1)]
+        job = {"langs": list(langs)}
+        super().__init__(ex={"job": job, "todo": {l: [s["sid"] for s in sents] for l in langs}, "sentences": sents})
+        self.put = {l: {} for l in langs}
+
+    def put_translations(self, lang, items):
+        for it in items:
+            self.put[lang][it["sid"]] = it["text"]
+
+
+def run_translating(jc, prov, parallel=None, batch=None):
+    patches = [mock.patch.object(stages, "provider", lambda *_a: prov), mock.patch.object(stages, "to_traditional", lambda t: t)]
+    if parallel:
+        patches.append(mock.patch.object(stages, "PARALLEL", parallel))
+    if batch:
+        patches.append(mock.patch.object(stages, "BATCH", batch))
+    with contextlib.ExitStack() as st:
+        for p in patches:
+            st.enter_context(p)
+        t = time.monotonic()
+        stages.stage_translating(jc, jc.ex["job"], pathlib.Path(tempfile.gettempdir()))
+        return (time.monotonic() - t) / TimedProvider.SCALE
+
+
+class Translating(unittest.TestCase):
+    def test_a_line_the_model_never_translates_does_not_fail_the_job(self):
+        jc = TrJob(30, langs=("zh",), texts={7: "Right?", 19: "Right?"})
+        prov = TimedProvider(skip={"Right?"})
+        run_translating(jc, prov)
+        stage, kw = jc.reports[-1]
+        self.assertEqual((stage, kw["ok"]), ("translating", True))
+        self.assertEqual(kw["data"]["untranslated"], {"zh": ["s0007", "s0019"]})
+        self.assertEqual(len(jc.put["zh"]), 28)
+        singles = [c for c in prov.calls if c[1]]
+        self.assertEqual(len(singles), 4, "each missing line asked alone, twice")
+        self.assertTrue(all(n == 1 and "Right?" in note for n, note in singles))
+        self.assertEqual(prov.call_kind, "translate")
+
+    def test_two_languages_of_a_long_sermon_translate_in_parallel_parts(self):
+        old = run_translating(TrJob(854), TimedProvider(), parallel=1, batch=80)   # as production ran it
+        prov = TimedProvider()
+        jc = TrJob(854)
+        new = run_translating(jc, prov)
+        self.assertEqual({l: len(v) for l, v in jc.put.items()}, {"fa": 854, "zh": 854})
+        self.assertLessEqual(prov.peak, stages.PARALLEL)
+        self.assertEqual(sorted(n for n, _ in prov.calls), [212] * 2 + [214] * 6, "4 even parts per language: two full rounds")
+        print(f"\n[timing] 854 lines x 2 languages, fake upstream {TimedProvider.OVERHEAD:g} s + {TimedProvider.PER_LINE:g} s/line:"
+              f" before {old / 60:.1f} min (80-line parts, one at a time), now {new / 60:.1f} min"
+              f" (~{stages.BATCH}-line parts, {stages.PARALLEL} in flight)", file=sys.stderr)
+        self.assertLess(new, old / 3)
 
 
 if __name__ == "__main__":

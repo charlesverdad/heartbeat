@@ -34,9 +34,12 @@ sys.path.insert(0, str(HERE))
 import localfiles  # noqa: E402
 from client import Client, StaleEpoch, ApiError, delivery_targets, keychain_token  # noqa: E402
 from redact import redact, safe_traceback  # noqa: E402
+import stagecache  # noqa: E402
 
-VERSION = "0.4.0"
-POLL_S = 15
+VERSION = "0.5.2"
+# Idle: each slot asks for work every POLL_S (two slots, so about one cheap claim every 5 s per computer).
+# "Check for work now" (SIGHUP, from the menu-bar app) and Resume wake both slots at once.
+POLL_S = 10
 RENEW_S = 30
 HEARTBEAT_S = 30
 RECORDINGS_S = 300
@@ -45,6 +48,8 @@ CANARY_S = 24 * 3600
 EXPIRED_S = 3600
 KEEP_FREE_GB = 30          # default of SUBS_MIN_FREE_GB
 JOB_ID = re.compile(r"[0-9a-f]{32}")
+# The Mac app's "Cached jobs: … Clear…" leaves this file in the working folder; the daemon clears and deletes it.
+CLEAR_REQUEST = "clear-cache.request"
 
 log = logging.getLogger("runner")
 
@@ -80,7 +85,11 @@ def preflight(workdir):
             problems.append("rclone is not installed (SUBS_DELIVER_TO or SUBS_RECORDINGS names a Drive path)")
     if not shutil.which("yt-dlp"):
         log.warning("yt-dlp is not installed: YouTube links will fail (Drive and uploads still work)")
-    fonts = HERE.parent.parent.parent / "youtube" / "zh_subs" / "fonts"
+    if os.environ.get("SUBS_ASR", "").strip().lower() == "local":
+        import importlib.util
+        if importlib.util.find_spec("mlx_whisper") is None:
+            problems.append("SUBS_ASR=local but mlx-whisper is not installed (set SUBS_ASR=azure to use Azure)")
+    fonts =HERE.parent.parent.parent / "youtube" / "zh_subs" / "fonts"
     if not fonts.is_dir() or not any(fonts.iterdir()):
         problems.append(f"no burn fonts in {fonts}: run youtube/zh_subs/fetch_fonts.py")
     if disk_free_gb(workdir) < min_free_gb() / 2:
@@ -180,8 +189,15 @@ class Runner:
         self.workdir.mkdir(parents=True, exist_ok=True)
         self.client = Client(args.base, keychain_token(args.name))
         self.stop = threading.Event()
+        # Pause (SIGUSR1) and resume (SIGUSR2), from the menu-bar app: a paused runner finishes the stage it is
+        # in and takes no new one.
+        self.paused = threading.Event()
+        self.wake_gen = 0          # bumped by wake(): a napping slot sees it and asks for work at once
+        self.last_ok = None        # time.time() of the last heartbeat the website answered
+        self.problem = None        # a short problem the menu-bar app shows (e.g. "the website wants a newer runner")
         self.busy_heavy = False
         self.active = set()
+        self._cache_info = None
         self.children = set()   # pids of running stage processes (each leads its own group)
         self.lock = threading.Lock()
 
@@ -206,6 +222,44 @@ class Runner:
                 n += 1
         return n
 
+    def job_folders(self):
+        """The job folders in the working folder (named like a job id, real folders only)."""
+        try:
+            return [d for d in self.workdir.iterdir() if JOB_ID.fullmatch(d.name) and d.is_dir() and not d.is_symlink()]
+        except OSError:
+            return []
+
+    def cache_info(self, max_age=60):
+        """{bytes, jobs}: what the job folders (the stage cache) hold, for the app's menu. Walked at
+        most once a minute, or at once after a clear."""
+        now = time.time()
+        if getattr(self, "_cache_info", None) is None or now - self._cache_info[0] > max_age:
+            folders = self.job_folders()
+            self._cache_info = (now, {"bytes": sum(stagecache.folder_bytes(d) for d in folders), "jobs": len(folders)})
+        return self._cache_info[1]
+
+    def clear_cache(self):
+        """The app's "Cached jobs: … Clear…": delete every job folder no stage is running in. A job
+        that runs again later gets its video and English from the website (or its source) again."""
+        n = 0
+        for d in self.job_folders():
+            with self.lock:
+                if d.name in self.active:
+                    continue
+            kill_stale_stage(d)
+            log.info("clearing the cache: deleting the working folder of job %s", d.name[:8])
+            shutil.rmtree(d, ignore_errors=True)
+            n += 1
+        self._cache_info = None
+        return n
+
+    def clear_requested(self):
+        """The app asks for a clear by leaving CLEAR_REQUEST in the working folder."""
+        req = self.workdir / CLEAR_REQUEST
+        if req.exists():
+            req.unlink(missing_ok=True)
+            log.info("cache cleared: %d job folders", self.clear_cache())
+
     def cleanup_loop(self):
         while not self.stop.is_set():
             try:
@@ -223,10 +277,16 @@ class Runner:
                                           low_disk=self.low_disk(), delivers=delivers(),
                                           local_dir=delivery_targets()[0],
                                           recordings_dir=str(recordings_folder() or "") or None)
+                self.last_ok, self.problem = time.time(), None
                 if r and r.get("min_version") and version_tuple(r["min_version"]) > version_tuple(VERSION):
                     log.error("the server wants runner %s or newer (this is %s): pull and restart", r["min_version"], VERSION)
+                    self.problem = f"The website wants a newer version of this app ({r['min_version']}). Download it again from the setup page."
+            except ApiError as e:
+                log.warning("heartbeat: %s", redact(e))
+                self.problem = "The website refused this computer's key. Set the key again from the menu." if e.status in (401, 403) else f"The website answered {e.status}."
             except Exception as e:  # keep beating through network blips
                 log.warning("heartbeat: %s", redact(e))
+                self.problem = "Can't reach the website. Is the internet on?"
             self.stop.wait(HEARTBEAT_S)
 
     def recordings_loop(self):
@@ -280,6 +340,23 @@ class Runner:
             self.stop.wait(CANARY_S)
 
     # -- jobs
+    def wake(self, *_):
+        """Ask for work now (SIGHUP from the app's "Check for work now", and Resume)."""
+        self.wake_gen = getattr(self, "wake_gen", 0) + 1
+
+    def nap(self, seconds):
+        """Wait up to `seconds`, ending early on stop or wake(). Returns True when woken."""
+        gen = getattr(self, "wake_gen", 0)
+        end = time.monotonic() + seconds
+        while not self.stop.is_set():
+            if getattr(self, "wake_gen", 0) != gen:
+                return True
+            left = end - time.monotonic()
+            if left <= 0:
+                return False
+            self.stop.wait(min(0.25, left))
+        return False
+
     def slot_loop(self, heavy):
         name = "heavy" if heavy else "light"
         while not self.stop.is_set():
@@ -290,6 +367,10 @@ class Runner:
                 self.stop.wait(POLL_S)
 
     def slot_once(self, heavy, name):
+        paused = getattr(self, "paused", None)   # tests build a bare Runner
+        if paused is not None and paused.is_set():
+            self.nap(2)
+            return
         if heavy and self.low_disk():
             # Free what the sweep may take; if there is still no room, take no heavy work at all
             # (a download or burn could fill the disk the rest of the machine lives on).
@@ -301,7 +382,7 @@ class Runner:
                 log.error("sweep failed\n%s", safe_traceback())
             if self.low_disk():
                 log.warning("only %.0f GB free (reserve %.0f GB): not claiming heavy stages", disk_free_gb(self.workdir), min_free_gb())
-                self.stop.wait(POLL_S)
+                self.nap(POLL_S)
                 return
         try:
             job, epoch = self.client.claim(heavy_ok=heavy, version=VERSION)
@@ -311,10 +392,10 @@ class Runner:
             return
         except Exception as e:
             log.warning("%s claim: %s", name, e)
-            self.stop.wait(POLL_S)
+            self.nap(POLL_S)
             return
         if not job:
-            self.stop.wait(POLL_S)
+            self.nap(POLL_S)
             return
         if heavy:
             self.busy_heavy = True
@@ -387,6 +468,38 @@ class Runner:
             except Exception as e:
                 log.warning("report crash: %s", redact(e))
 
+    def status(self):
+        """What the menu-bar app shows: online or not, paused, a problem, and each job being worked on (its
+        stage's status.json: title, stage, the whole job's % from the website, the live line)."""
+        with self.lock:
+            active = sorted(self.active)
+        jobs = []
+        for jid in active:
+            try:
+                jobs.append(json.loads((self.workdir / jid / "status.json").read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                jobs.append({"job": jid})
+        online = self.last_ok is not None and time.time() - self.last_ok < 3 * HEARTBEAT_S
+        return {"version": VERSION, "name": self.args.name, "online": online, "paused": self.paused.is_set(),
+                "problem": self.problem, "jobs": jobs, "low_disk": self.low_disk(), "cache": self.cache_info(),
+                "at": time.time()}
+
+    def status_loop(self):
+        """runner-status.json, every 2 s (SUBS_STATUS_FILE, default next to the job folders)."""
+        path = pathlib.Path(os.environ.get("SUBS_STATUS_FILE") or self.workdir / "runner-status.json").expanduser()
+        while not self.stop.is_set():
+            try:
+                self.clear_requested()
+            except Exception as e:
+                log.warning("clearing the cache: %s", redact(e))
+            try:
+                tmp = path.with_name("tmp-" + path.name)
+                tmp.write_text(json.dumps(self.status()), encoding="utf-8")
+                tmp.replace(path)
+            except Exception as e:
+                log.debug("status: %s", e)
+            self.stop.wait(2)
+
     @staticmethod
     def kill(child):
         try:
@@ -418,6 +531,12 @@ class Runner:
         if problems:
             for p in problems:
                 log.error("preflight: %s", p)
+            self.problem = "Can't start: " + "; ".join(problems)
+            try:
+                path = pathlib.Path(os.environ.get("SUBS_STATUS_FILE") or self.workdir / "runner-status.json").expanduser()
+                path.write_text(json.dumps(self.status()), encoding="utf-8")
+            except Exception:
+                pass
             sys.exit(1)
         threads = [threading.Thread(target=f, daemon=True) for f in
                    (self.heartbeat_loop, self.recordings_loop, self.canary_loop, self.cleanup_loop)]
@@ -427,7 +546,19 @@ class Runner:
             t.start()
         signal.signal(signal.SIGTERM, self.shutdown)
         signal.signal(signal.SIGINT, self.shutdown)
+        signal.signal(signal.SIGUSR1, lambda *_: (self.paused.set(), log.info("paused: no new work is taken")))
+        signal.signal(signal.SIGUSR2, lambda *_: (self.paused.clear(), self.wake(), log.info("resumed")))
+        signal.signal(signal.SIGHUP, lambda *_: (self.wake(), log.info("checking for work now")))
+        if os.environ.get("SUBS_START_PAUSED") == "1":   # the menu-bar app remembers Pause across restarts
+            self.paused.set()
+        threading.Thread(target=self.status_loop, daemon=True).start()
+        # Started by the menu-bar app: stop with it, even if it crashed and could not say so.
+        parent = os.environ.get("SUBS_PARENT_PID", "")
         while not self.stop.is_set():
+            if parent.isdigit() and os.getppid() != int(parent):
+                log.info("the Subtitle Studio app has gone: stopping")
+                self.shutdown()
+                break
             self.stop.wait(1)
 
 

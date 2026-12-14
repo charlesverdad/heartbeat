@@ -51,13 +51,32 @@ Write JSON to the path you are given, and nothing else:
 
 ```json
 {"fixes": [
-  {"id": 12, "en": "Welcome to Heartbeat Church.", "confidence": "high",
-   "why": "church name"},
-  {"id": 44, "en": "And our pastoral team, Yoonah, me, and Deborah ...", "confidence": "low",
+  {"id": 12, "decision": "fix", "en": "Welcome to Heartbeat Church.", "confidence": "high",
+   "meaning_changes": false, "why": "church name"},
+  {"id": 30, "decision": "keep", "confidence": "high", "why": "reads fine in context"},
+  {"id": 44, "decision": "ask", "en": "And our pastoral team, Yoonah, me, and Deborah ...", "confidence": "low",
+   "meaning_changes": true,
    "why": "'you and I' doesn't fit a list of names; Yoonah is on the team",
    "options": ["And our pastoral team, you and I, me, and Deborah ..."]}
 ]}
 ```
 
-Only list lines you change or doubt. Keep `why` under 15 words. It is shown
-to the reviewer on a phone.
+## Decide every unsure line yourself
+
+The reviewer wants tens of questions, not hundreds. Work out as much as you can;
+ask only when it really matters. Give every line marked `**` a `decision`:
+
+- `keep`: the line is right as heard (Whisper was unsure, but it fits). Most are.
+- `fix`: it is clearly misheard and you are sure of the fix (`high`). It is
+  applied without asking and listed for a quick skim, so be honest.
+- `ask`: you are **not** sure which reading is right **and** the choice changes
+  the meaning: a name, a number, a verse reference, a negation, a claim about
+  God or the Bible. Give `options`. A doubt that changes nothing important
+  (filler, a small word, spelling of a common word) is `keep`, or `fix` if sure.
+
+`meaning_changes` is true when the readings would say materially different
+things. The runner applies only `fix` with `high` confidence (and at most a few
+words changed), and asks only when `meaning_changes` is true and you are not sure.
+
+List unmarked lines only if you fix or doubt them. Keep `why` under 15 words.
+It is shown to the reviewer on a phone.

@@ -376,7 +376,7 @@ test('"remember" stores only words in the shared word list, never a per-job sent
 	const { env, call } = await setup();
 	await seedJob(env, idOf('a'), { state: 'english' });
 	await env.DB.prepare(`UPDATE sentences SET text = 'Wongi spoke', hash = 'hx' WHERE job = ?`).bind(idOf('a')).run();
-	assert.equal((await call('POST', `/api/jobs/${idOf('a')}/replace`, { find: 'Wongi', replace: 'Wonki', remember: true })).status, 200);
+	assert.equal((await call('POST', `/api/jobs/${idOf('a')}/replace`, { find: 'Wongi', replace: 'Wonki', remember: true, confirm: 1 })).status, 200);
 	const w = (await env.DB.prepare('SELECT from_text, to_text FROM words').all()).results;
 	assert.deepEqual(w, [{ from_text: 'Wongi', to_text: 'Wonki' }]);
 	await env.DB.prepare(`UPDATE jobs SET state = 'done' WHERE id = ?`).bind(idOf('a')).run();

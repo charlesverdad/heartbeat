@@ -23,6 +23,10 @@
 		// AZURE_OPENAI_KEY (deploy.sh --secret), the church computer holds none.
 		"AZURE_OPENAI_ENDPOINT": "https://hb-live-translate-oai.openai.azure.com/",
 		"AZURE_OPENAI_DEPLOYMENT": "gpt-6.2-astra",
+		// Speech to text through the Worker (src/asr.mjs): the live-translate Speech resource, key in the
+		// secret AZURE_SPEECH_KEY (deploy.sh --secret). The Mac app uses it by default.
+		"AZURE_SPEECH_REGION": "australiaeast",
+		"AZURE_SPEECH_LOCALE": "en-AU",
 		// Job, spend and storage limits (decided by Opus 5.5; see DESIGN.md "Security review").
 		// Unfinished = not done and not failed.
 		"MAX_OPEN_JOBS": "3",

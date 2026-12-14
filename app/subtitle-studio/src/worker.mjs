@@ -8,11 +8,15 @@
 import { verifyAccess } from './access.mjs';
 import { HttpError, json, readJson, randomId, sha256hex, safeEqual, validateStyle, checkKey, YOUTUBE_ID, DRIVE_ID, LOCAL_ID } from './util.mjs';
 import * as S from './store.mjs';
+import * as RW from './rewind.mjs';
 import * as D from './delivery.mjs';
 import * as L from './limits.mjs';
 import * as R from './runners.mjs';
 import * as LLM from './llm.mjs';
 import * as RET from './retention.mjs';
+import * as PG from './progress.mjs';
+import * as ASR from './asr.mjs';
+import { MAC_APP_PREFIX, macAppVersion, macAppFilename } from './macapp.mjs';
 
 const BASE = '/video';
 const MAX_UPLOAD = 8 * 1024 ** 3;
@@ -61,6 +65,9 @@ export async function route(request, env, ctx, now = Date.now()) {
 		}
 		return pageApi(request, env, path.slice(4), who, now);
 	}
+	// The Mac app (scripts/build-mac-app.sh, uploaded by scripts/publish-mac-app.sh): too big for static
+	// assets (25 MiB a file), so it lives in R2 under app/, which no retention rule touches.
+	if (path === '/runner/SubtitleStudio.dmg' && (request.method === 'GET' || request.method === 'HEAD')) return serveMacApp(env, request);
 	if (env.ASSETS) {
 		// Pages: /video/ -> /video/index.html etc. Assets live under public/video/.
 		const assetUrl = new URL(url);
@@ -72,6 +79,42 @@ export async function route(request, env, ctx, now = Date.now()) {
 }
 
 const m = (path, re) => path.match(re);
+
+
+/** The Mac app as one download: its parts, in order, streamed back to back. Whole file only (no ranges). */
+async function serveMacApp(env, request) {
+	const parts = [];
+	let cursor;
+	do {
+		const page = await env.MEDIA.list({ prefix: MAC_APP_PREFIX, cursor });
+		parts.push(...page.objects.filter((o) => /\.part\d{3}$/.test(o.key)));
+		cursor = page.truncated ? page.cursor : undefined;
+	} while (cursor);
+	if (!parts.length) throw new HttpError(404, 'the Mac app has not been published yet');
+	parts.sort((a, b) => (a.key < b.key ? -1 : 1));
+	const length = parts.reduce((n, o) => n + o.size, 0);
+	const version = await macAppVersion(env);
+	const headers = {
+		'content-type': 'application/x-apple-diskimage',
+		'content-disposition': `attachment; filename="${macAppFilename(version)}"`,
+		...(version ? { 'x-app-version': version } : {}),
+		'content-length': String(length),
+		'cache-control': 'no-store',
+		'x-content-type-options': 'nosniff',
+	};
+	if (request.method === 'HEAD') return new Response(null, { headers });
+	// eslint-disable-next-line no-undef
+	const { readable, writable } = typeof FixedLengthStream === 'function' ? new FixedLengthStream(length) : new TransformStream();
+	(async () => {
+		for (const p of parts) {
+			const obj = await env.MEDIA.get(p.key);
+			if (!obj) throw new Error('a part of the Mac app went missing');
+			await obj.body.pipeTo(writable, { preventClose: true });
+		}
+		await writable.close();
+	})().catch((e) => writable.abort(e).catch(() => {}));
+	return new Response(readable, { headers });
+}
 
 /** The installer and the runner bundle: a download, never cached, never sniffed into something else. */
 function downloadOf(res, path) {
@@ -96,9 +139,11 @@ async function pageApi(request, env, path, who, now) {
 
 	if (path === '/jobs' && method === 'GET') {
 		const { results } = await db
-			.prepare('SELECT id, title, date, source_kind, state, failed_stage, progress, created_by, created_at, updated_at, runner, langs, render_rev, rev, purged_at FROM jobs ORDER BY created_at DESC LIMIT 50')
+			.prepare('SELECT id, title, date, source_kind, state, failed_stage, progress, created_by, created_at, updated_at, runner, lease_until, langs, render_rev, rev, purged_at FROM jobs ORDER BY created_at DESC LIMIT 50')
 			.all();
-		return json({ jobs: results.map((j) => ({ ...j, langs: j.langs ? JSON.parse(j.langs) : null })) });
+		return json({
+			jobs: results.map(({ lease_until, ...j }) => ({ ...j, runner: PG.held({ ...j, lease_until }, now) ? j.runner : null, langs: j.langs ? JSON.parse(j.langs) : null, overall: PG.overall(j), waiting_on: PG.waitingOn({ ...j, lease_until }, now) })),
+		});
 	}
 	if (path === '/jobs' && method === 'POST') {
 		const body = await readJson(request);
@@ -108,8 +153,17 @@ async function pageApi(request, env, path, who, now) {
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})$/)) && method === 'GET') {
 		const job = await S.getJob(db, r[1]);
 		const online = await onlineRunners(db, now);
+		// "Last heard from the church computer": the runner holding the job, else the one that holds its files.
+		const who = job.runner || job.home;
+		const seen = who ? await db.prepare('SELECT last_seen FROM runners WHERE name = ?').bind(who).first('last_seen') : null;
+		const home = job.home ? await db.prepare('SELECT name, last_seen, revoked FROM runners WHERE name = ?').bind(job.home).first() : null;
 		return json({
-			job: S.publicJob(job),
+			job: S.publicJob(job, now),
+			// Why a machine stage is waiting (src/progress.mjs waitReason), so the page never shows a silent bar.
+			wait: PG.waitReason(job, home, online, now, S.HOME_STALE_MS),
+			activity: await S.recentActivity(db, job.id),
+			runner_seen_at: seen ?? null,
+			now,
 			runner_online: online.length > 0,
 			runner_low_disk: online.length > 0 && online.every((x) => x.low_disk),
 			delivers: deliverTargets(online),
@@ -152,7 +206,28 @@ async function pageApi(request, env, path, who, now) {
 	}
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/replace$/)) && method === 'POST') {
 		const body = await readJson(request);
-		return json(await S.replaceAll(db, r[1], body.find, body.replace, { remember: !!body.remember, author: who.email, now }));
+		if (body.preview === true) return json(await S.previewReplace(db, r[1], body.find, body.replace));
+		const confirm = Number.isInteger(body.confirm) ? body.confirm : null;
+		return json(await S.replaceAll(db, r[1], body.find, body.replace, { remember: body.remember === true, confirm, author: who.email, now }));
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/replaces$/)) && method === 'GET') {
+		return json({ replaces: await S.listReplaces(db, r[1]) });
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/replaces\/([^/]{1,300})\/undo$/)) && method === 'POST') {
+		let op;
+		try {
+			op = decodeURIComponent(r[2]);
+		} catch {
+			throw new HttpError(400, 'op');
+		}
+		return json(await S.undoReplace(db, r[1], op, who.email, now));
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/recheck$/)) && method === 'POST') {
+		return json({ job: S.publicJob(await S.recheck(db, r[1], now), now) });
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/choices$/)) && method === 'PUT') {
+		const body = await readJson(request);
+		return json({ job: S.publicJob(await S.saveChoices(db, r[1], validateStyle(body.style), now), now) });
 	}
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/span$/)) && method === 'POST') {
 		const body = await readJson(request);
@@ -163,6 +238,15 @@ async function pageApi(request, env, path, who, now) {
 		const clean = { publish_tracks: !!body.publish_tracks };
 		if (body.from === 'style') clean.style = validateStyle(body.style);
 		return json({ job: S.publicJob(await S.advance(db, r[1], String(body.from), clean, now)) });
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/back$/)) && method === 'POST') {
+		const body = await readJson(request);
+		return json({ job: S.publicJob(await RW.goBack(db, r[1], String(body.to), now), now) });
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/redo$/)) && method === 'POST') {
+		const body = await readJson(request);
+		const opts = { keep_edits: body.keep_edits === true, lines: body.lines === 'all' ? 'all' : 'untouched' };
+		return json({ job: S.publicJob(await RW.redo(db, r[1], String(body.what), opts, now), now) });
 	}
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/retry$/)) && method === 'POST') {
 		return json({ job: S.publicJob(await S.retry(db, r[1], now)) });
@@ -190,8 +274,13 @@ async function pageApi(request, env, path, who, now) {
 		return json({ items: row ? JSON.parse(row.value) : [], at: row?.at ?? null, folder: online.find((x) => x.recordings_dir)?.recordings_dir ?? null });
 	}
 	if (path === '/words' && method === 'GET') {
-		const { results } = await db.prepare('SELECT from_text, to_text, added_by, at FROM words ORDER BY at DESC').all();
+		const { results } = await db.prepare('SELECT id, from_text, to_text, added_by, at FROM words ORDER BY at DESC').all();
 		return json({ words: results });
+	}
+	if ((r = m(path, /^\/words\/(\d{1,12})$/)) && method === 'DELETE') {
+		const d = await db.prepare('DELETE FROM words WHERE id = ?').bind(Number(r[1])).run();
+		if (!d.meta.changes) throw new HttpError(404, 'no such word');
+		return json({ ok: true });
 	}
 	if (path === '/runners' && method === 'GET') {
 		return json(await R.list(env, now));
@@ -465,6 +554,7 @@ async function runnerApi(request, env, path, now, ctx) {
 		await db.prepare('UPDATE runners SET last_seen = ?, version = ? WHERE name = ?').bind(now, version, runner.name).run();
 		const job = await S.claim(db, runner.name, { heavyOk: !!b.heavy_ok, now });
 		if (!job) return new Response(null, { status: 204 });
+		await S.addActivity(db, job.id, job.state, `The church computer (${runner.name}) started ${S.STAGE_WORDS[job.state] || job.state}.`, now);
 		return json({ job: { ...S.publicJob(job), epoch: job.epoch }, epoch: job.epoch });
 	}
 	if (path === '/recordings' && method === 'PUT') {
@@ -513,12 +603,12 @@ async function runnerApi(request, env, path, now, ctx) {
 	if (rest === 'sentences' && method === 'PUT') {
 		const b = await readJson(request, 20_000_000);
 		const job = await S.fenced(db, id, runner.name, b.epoch);
-		return json({ count: await S.putSentences(db, job, b.sentences, now) });
+		return json(await S.putSentences(db, job, b.sentences, now));
 	}
 	if (rest === 'suggestions' && method === 'PUT') {
 		const b = await readJson(request, 20_000_000);
 		const job = await S.fenced(db, id, runner.name, b.epoch);
-		return json({ count: await S.putSuggestions(db, job, b.items, now) });
+		return json(await S.putSuggestions(db, job, b.items, now, b.fixes ?? []));
 	}
 	if (rest === 'translations' && method === 'PUT') {
 		const b = await readJson(request, 20_000_000);
@@ -560,7 +650,8 @@ async function runnerApi(request, env, path, now, ctx) {
 		if (!r.meta.changes) throw S.staleEpoch();
 		return json({ ok: true, rev });
 	}
-	if (rest === 'llm' && method === 'POST') return LLM.chat(request, env, runner, id, now);
+	if (rest === 'llm' && method === 'POST') return LLM.chat(request, env, runner, id, now, ctx);
+	if (rest === 'transcribe' && method === 'POST') return ASR.transcribe(request, env, runner, id, r2Key(id, 'audio-32k.m4a'), now);
 	if (rest === 'video' && method === 'POST') return D.startVideo(request, env, runner, id, now);
 	if (rest === 'video/complete' && method === 'POST') return D.completeVideo(request, env, runner, id, now);
 	const vp = /^video\/parts\/(\d{1,5})$/.exec(rest);

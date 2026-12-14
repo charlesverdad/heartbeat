@@ -603,3 +603,183 @@ Not changed: hard links are still used for local recordings (no copy of a multi-
 without following links and checked against the opened file's inode. The 5-minute reservation expiry is longer
 than the 110-second upstream timeout, so a live call is never swept. A near-budget call can be refused
 although its real usage would have fitted, because the worst case is reserved; raise `JOB_TOKEN_BUDGET` if that bites.
+
+## Progress (2026-12-13; decided by Opus-5.5, asked for by Charles)
+
+Charles saw only a moving bar ("getting the video") and could not tell whether anything worked. Now:
+
+**One bar for the whole job, never a moving one.** `src/progress.mjs` holds the only copy of the stage shares
+(`STAGE_WEIGHTS`); the Worker computes `overall` (0..1) into every job it returns (`publicJob`, the job list), and the
+pages, the runner (from its report replies) and the menu-bar app all show that number. The shares are the usual
+time each stage takes for a 90-minute service on the Mac mini:
+
+| Stage | Share | Bar when the stage ends |
+|---|---|---|
+| fetching (download, checks, sound, stills) | 33% | 33%: "after the video is downloaded, about a third" |
+| transcribing | 20% | 53% |
+| resolving | 7% | 60% |
+| English check, languages and style (a person) | none | stands at 60% |
+| translating | 12% | 72% |
+| building (sample pictures, test clip, timing) | 6% | 78% |
+| check and send (a person) | none | stands at 78% |
+| rendering (the burn) | 19% | 97% |
+| delivering | 3% | 100% |
+
+Within a stage the share fills from the runner's measured `progress` for that stage: bytes for downloads and copies
+(yt-dlp `--progress-template`, the upload download, the local copy; within fetching the copy is 0-85%, the checks,
+sound and stills 85-99%), minutes of sound heard for Whisper (mlx's own tqdm), lines for translation, minutes burned for
+the render (ffmpeg `-progress`), parts for the R2 upload. A failed job stands where its stage started. A stage that
+waits on a person has no share: the page says "Waiting for you" instead of a moving bar, and a machine stage no
+runner holds says "Waiting for the church computer to pick this up" (`waiting_on`).
+
+**Under the bar:** "37% of the whole job · Downloading the video: 1.0 of 1.2 GB, at 7.9 MB/s, about 20 s left"
+(`data.now`, sent by the runner at most every 4 s, cleared when the stage ends), and "Last heard from the church
+computer 12 s ago" (red after 2 minutes: asleep, off or offline).
+
+**What the church computer is doing:** an expandable list (open by default) of the job's last 50 lines: the Worker's
+own ("started …", "Finished: …", "Stopped while …") and the runner's steps (table `job_activity`, migration 0009; written
+in the same fenced batch as the report; deleted by the 30-day purge, because a line can carry a file name or title).
+A rolling status becomes a list line at most every 30 s, so a long download does not push the steps out.
+
+If the shares turn out wrong for real services, change `STAGE_WEIGHTS` only (its test checks they add up to 100).
+
+## The Mac app (2026-12-13; decided by Opus-5.5, pending Charles's acknowledgement)
+
+Charles wanted one .dmg with everything in it, nothing installed into the system, and a visible menu-bar icon instead of a
+hidden service. The church has no Apple developer account.
+
+- **Shape.** A small native Swift menu-bar app (`macapp/main.swift`, LSUIElement: no Dock icon) that owns the runner: it starts
+  `runner/daemon.py` with the bundled Python as its child, restarts it if it stops (at most 5 times in 10 minutes), stops it
+  on Quit, and the runner stops by itself if the app dies (`SUBS_PARENT_PID`). It holds an idle-sleep assertion while the
+  runner runs (the old installer used `caffeinate -i`). No launchd plist: Start at login is `SMAppService.mainApp`, which shows in
+  System Settings › General › Login Items.
+- **Why not SwiftUI/Electron/py2app.** AppKit's NSStatusItem needs no Xcode project and builds with `swiftc` in one step;
+  Electron would add 200 MB; py2app would tie the UI to the runner's Python.
+- **What is inside** (`Contents/Resources`): python-build-standalone CPython 3.13.18 (relocatable; 3.13 rather than 3.15 so
+  every wheel exists), yt-dlp[default] 2026.12.12 and opencc (pinned), deno 2.9.9 (yt-dlp's YouTube JavaScript), static
+  arm64 ffmpeg/ffprobe 9.1 from martin-riedl.de (with libass; the build refuses one without), the runner bundle exactly as
+  `install.command` ships it, and the burn fonts. Every download is pinned by SHA-256. Python is byte-compiled at build time
+  and `PYTHONDONTWRITEBYTECODE=1` at run time, because a signed bundle must not change.
+- **Signing.** Ad hoc (`codesign -s -`), every Mach-O then the app. First open: System Settings › Privacy & Security › Open
+  Anyway. A Developer ID and notarisation would remove that step if the church ever gets an account.
+- **The key** never touches argv or a file: "Set runner key…" pipes `add-generic-password` into `/usr/bin/security -i` (as
+  install.command does), so the runner's `security find-generic-password` reads it without a prompt. The runner's name (not
+  secret) is kept in the app's preferences.
+- **Status.** The runner writes `~/Library/Application Support/Subtitle Studio/runner-status.json` every 2 s (online, paused,
+  problem, and per job: title, stage, the website's whole-job `overall`, the live line). The menu shows it; the icon shows the
+  % while a job runs. Show log… tails `~/Library/Logs/Subtitle Studio/runner.log` (rotated at 5 MB).
+- **Speech to text: Whisper on this Mac, by default (decided by Charles, 2026-12-13).** The app bundles mlx-whisper
+  0.4.3 (and mlx, numba, scipy) but not the models: on first use the runner downloads
+  `mlx-community/whisper-large-v3-turbo` (transcribing) and `whisper-large-v3-mlx` (the second listen) into
+  `~/Library/Application Support/Subtitle Studio/models` (`HF_HOME`), with "Downloading the speech model …: 0.8 of 1.6 GB
+  (50%), first time only" on the job page and in the log. Whisper's per-word confidence and the second listen to unsure
+  lines stay. torch, which mlx-whisper lists but only its model converter uses, is removed from the bundle (630 MB).
+- **Azure, as an option** (menu › Transcription › Azure). `POST /api/runner/jobs/:id/transcribe` sends the 32 kbps sound
+  already in R2 to Azure AI Speech fast transcription with the Worker's key and the church word list as a phrase list;
+  the answer becomes asr.py's segments. At most 3 calls a job. Trade-off: a confidence per phrase, not per word, so fewer
+  pointers for the English check. Unverified until the first real run: fast transcription in australiaeast, and how long a
+  90-minute file takes (the Worker waits up to 15 minutes). (Opus-5.5 had first made Azure the default; Charles changed it.)
+- **Download.** 432 MB is over the Worker's 25 MiB asset limit and wrangler's ~300 MB upload limit, so the .dmg lives in
+  R2 in 200 MB parts (`app/SubtitleStudio.dmg.part000`…, no lifecycle rule) and `/video/runner/SubtitleStudio.dmg` streams
+  them back as one file behind Access. `scripts/publish-mac-app.sh` uploads them.
+
+## The resolver in parts (2026-12-13, production failure; fixed by Opus-5.5)
+
+A live job failed at resolving: "worker returned HTTP 503: the AI service did not answer in time". The resolver sent the
+whole sermon in one `/llm` call (up to 16,000 tokens out), which outran the Worker's 110 s upstream limit. Now:
+`provider.resolve` asks about 120 speech lines a call, with 6 lines either side as context only, one call at a time, each
+retried once on 429/5xx. Resolving is only suggestions, so a part that still fails is skipped with a plain line in the
+activity list ("AI suggestions skipped for part 3 of 8: the AI service timed out") and the suspects stand; a used-up budget
+stops the suggestions, never the job. Cost: the model no longer sees the whole sermon at once ("a name spelled right on
+line 300 fixes it on line 12" now only works within a part and through the known-names list). Translation calls went from
+200 to 80 lines for the same limit (they must succeed, so they keep three tries). The runner's `/llm` timeout (180 s) is
+above the Worker's 110 s.
+
+## 0.5.1 (2026-12-13)
+
+### The AI check decides (principle decided by Charles 2026-12-13; thresholds by Opus-5.5)
+
+Charles: "make the AI figure out more of the words and only give it to me if it really makes sense, and if the
+meaning changes drastically". 0.5.0 flagged every Whisper low-confidence line (180+ on one sermon); by hand,
+with the resolver brief, about 30 need a person.
+
+- Every suspect line (and the rest of the sermon, as context) goes to the AI in parts of 250 lines. The brief
+  (`youtube/zh_subs/ASR_RESOLVER_BRIEF.md`) asks for a `decision` per marked line: keep / fix / ask, with
+  `confidence` and `meaning_changes`.
+- The runner enforces the rule whatever the model says (`provider.decide`, constants in `provider.py`):
+  - **fix** is applied only when `confidence` is in `FIX_CONFIDENCE` (`high`) and it rewrites at most
+    `FIX_MAX_CHANGED_WORDS` (6) words;
+  - **ask** ("Needs a look") only when `meaning_changes` is true (names, numbers, verses, negations, claims;
+    `ASK_NEEDS_MEANING_CHANGE`) and the model is not sure, or a sure fix is too big to apply silently;
+  - anything else is a **note** (shown under "All unsure words") or **keep**.
+  - A part the AI could not answer leaves its suspects **unchecked**, which still need a look (as in 0.5.0).
+- Applied fixes go the way of a person's edit (`store.putSuggestions`, fixes): only over the text the runner saw
+  (base hash), the original stays in `base`, the edits audit names `AI`, and Undo is an ordinary edit back.
+  Translation reads the fixed English like any other.
+- The page: "Needs a look (n)" is only ask/unchecked; "Fixed by AI (n)" (with Undo) and "All unsure words (n)"
+  are secondary filters. Send's "Unsure" note counts only what still needs a person; nothing gates on (a)/(b).
+- Jobs made before 0.5.1 have no decisions: every suggestion still needs a look. "Run the AI check again"
+  (English check only: `POST /jobs/:id/recheck`) sends the job back to resolving; lines a person changed are
+  left alone (the runner skips lines whose text is no longer their base), open suggestions are replaced.
+
+### Streamed AI calls
+
+The Worker asks Azure (v1 API: `/openai/v1/chat/completions`, the deployment as `model`; a dated
+`AZURE_OPENAI_API_VERSION`, if set, uses the old per-deployment URL) for a stream with
+`stream_options.include_usage`. A call ends after 60 s without bytes once words flow (180 s before the first word: a
+reasoning model is silent while it thinks) and after 10 min in all. Usage comes from the last chunk; a stream that
+stops before the end, times out, or whose runner hangs up is charged the full reservation (the reservation TTL is
+now 12 min, longer than any call). A runner that asks for `application/x-ndjson` gets `{"progress":{"tokens":n}}`
+lines (at least every 10 s) and then `{"done":…}` or `{"error":…}`; an older runner gets one JSON reply. The runner
+names a call kind (`resolve` | `translate`); the Worker maps it to fixed upstream values (`resolve` →
+`reasoning_effort: low`), never a value from the runner.
+
+## 0.5.2: going back, doing a step again, the stage cache (2026-12-13; asked for by Charles, decided by Opus-5.5)
+
+**Going back** (`POST /jobs/:id/back {to: english|style|check}`, `src/rewind.mjs`). From any later state (style,
+translating, building, check, rendering, delivering, publishing, done, or failed after one of them) a person can go
+back to the English check, languages and style, or the translation check. One UPDATE, guarded by the state and
+epoch the page saw, clears the runner, ends the lease and bumps the epoch: a running stage's next renew or write is
+refused and the runner stops it. Nothing a person made is deleted. What depends on the step is invalidated:
+`render_rev` is cleared and `rev` goes up (so the next render is a new delivery; the old video stays where it was
+sent). Translations are keyed by `en_hash`, so going back to the English re-translates only the lines whose English
+then changes. The page gets `job.rewind = {back, redo}` (`src/steps.mjs`) and offers only those.
+
+**Doing a step again** (`POST /jobs/:id/redo {what, keep_edits?, lines?}`). Same move, plus `data.redo[stage]`, which
+tells the runner to bypass that stage's cache; the Worker clears it when the stage finishes.
+- `download`: fetching again (video, sound, stills). English, translations and edits stay; `data.return_to` brings
+  the job back to the person step it was at when fetching finishes.
+- `english`: a new Whisper pass, then the AI check. It replaces the English. With `keep_edits` a person's edit goes
+  back on the new line with the same sid when that line starts within 3 s (`KEEP_EDIT_SECONDS`); the AI's own fixes
+  are not kept (it runs again). `PUT sentences` answers `{count, kept, lost}` and the activity log says it.
+- `translate`: `lines: untouched` deletes the machine translations only; `all` deletes a person's too (their wording
+  stays in the edits audit).
+- `burn`: rendering at a new revision with the same text and look; the render cache is bypassed.
+
+**The stage cache** (`runner/stagecache.py`). Each job folder keeps its stage outputs with `cache.json`:
+`{group: {key, files, at}}`, the key a hash of the inputs. Groups and keys: source (kind, id; `gen` = which
+download), audio and frames (source key, gen), asr (engine, model, word list), suspects (the English file's sha,
+models), renders (`{key: file}`, key = cues, style, span, source gen). A key that no longer matches drops that group
+and every group made from it (source -> audio, frames -> asr -> suspects). The English the website holds is
+`data.asr_sha`: a copy here that differs (another computer wrote the English again) is replaced from the Worker
+artifact. A folder from before 0.5.2 has no `cache.json`; its files are adopted, so an older job going back never
+downloads or transcribes again. Another computer has no cache and falls back to the Worker artifacts and the source,
+as before. The folders go with the 30-day purge / expired list (as before), under disk pressure (the sweep, finished
+jobs only), or from the Mac app's menu "Cached jobs: 3.2 GB — Clear…" (the runner clears every job folder no stage
+is running in; its status file carries `cache: {bytes, jobs}`, measured once a minute).
+
+
+
+## Change it everywhere, safely (0.5.2; decided by Opus-5.5 after job 418bd5c8)
+
+On job 418bd5c8 five one-line AI suggestions ("can"→"can't", "are"→"aren't", "to"→"through", "love"→"life", "shepherd"→"sheep") were applied to 386 lines and put on the shared word list, because "Change it everywhere" and "remember" were both checked by default.
+
+- **Offered only for names.** `public/video/commonwords.js` (shared by the page and the Worker) has 2,664 common words taken from 130 of our own transcripts (common across sermons, mostly lower case) plus the function words. The fix panel offers "Also look at the other n places" only when the word is name-like (a rare word, or the same word capitalised) and is found at most 15 times. It is never pre-checked.
+- **A preview, then the count.** `POST /jobs/:id/replace {preview:true}` returns the count and three lines before/after. The person presses "Change all n", which sends `confirm: n`. The Worker refuses a different count (409 `confirm_count`), so a page cached from before 0.5.2 changes nothing.
+- **The word list takes names only.** `remember` defaults off, is offered only for name-like pairs, and the Worker answers 400 `common_word` for anything else. The setup page lists the word list (who, when) with Remove (`DELETE /words/:id`).
+- **Undo.** Each replace writes an `op` id on its edits rows and a `replaces` row (migration 0010). Replaces from before 0.5.2 are found as English edits by one person at one instant (more than one line, no op). Undo puts each line back to its text before the op, only if nobody edited it since; the others are listed for a person. It runs in the English check or the translation check (a restored line is re-translated, the "go back" rules); elsewhere it says "go back to the English check first".
+
+## Translation: no failed jobs over a gap, and faster (0.5.2)
+
+- **A line the model will not translate** ("Right?" on job 418bd5c8): the missing lines are asked for again one by one with an explicit instruction (`ONE_LINE` in `zh_subs/provider.py`; more than 10 missing → the part again). Still missing: the stage finishes, reports `untranslated`, and the translation check shows "No Chinese translation yet — please type one". The person types it (an edit with `base_hash: ''`); Send stays blocked until every line has one.
+- **Speed.** Parts of about 200 lines, split evenly so the 4 slots run in whole rounds; languages and parts run together in one pool of 4 (the Worker's per-job cap, `LLM_MAX_INFLIGHT`, is 4; budget reservations unchanged). Reasoning effort per call kind: translate medium, resolve low. Measured with a fake upstream timed like production (10 s + 0.3 s a line): 854 lines × 2 languages took 13.2 min before (80-line parts one after another) and 2.7 min now. Reaching 2 min needs 6 in flight or a faster model.

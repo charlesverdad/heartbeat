@@ -5,6 +5,7 @@
 // returned once, in the response to the create call, and is not logged or kept.
 
 import { HttpError, json, readJson, sha256hex } from './util.mjs';
+import { MACHINE } from './store.mjs';
 
 export const MAX_ACTIVE_RUNNERS = 5;
 export const ONLINE_MS = 90_000;
@@ -87,5 +88,10 @@ export async function revoke(env, name) {
 	if (!NAME.test(name)) throw new HttpError(404, 'not found');
 	const r = await env.DB.prepare('UPDATE runners SET revoked = 1 WHERE name = ? AND revoked = 0').bind(name).run();
 	if (!r.meta.changes) throw new HttpError(404, 'no such church computer');
+	// Its jobs are free at once: the lease goes (the next claim bumps the epoch, so anything the revoked
+	// computer still sends is refused), and the claim no longer waits for it as their home.
+	await env.DB.prepare(`UPDATE jobs SET runner = NULL, lease_until = 0 WHERE runner = ? AND state IN (${MACHINE.map(() => '?').join(',')})`)
+		.bind(name, ...MACHINE)
+		.run();
 	return json({ ok: true });
 }

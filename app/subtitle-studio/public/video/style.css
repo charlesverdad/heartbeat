@@ -3,6 +3,10 @@
 @font-face { font-family: 'Inter Tight'; font-weight: 400; font-display: swap; src: url('/video/fonts/InterTight-Regular.woff2') format('woff2'); }
 @font-face { font-family: 'Inter Tight'; font-weight: 500; font-display: swap; src: url('/video/fonts/InterTight-Medium.woff2') format('woff2'); }
 @font-face { font-family: 'Inter Tight'; font-weight: 600; font-display: swap; src: url('/video/fonts/InterTight-SemiBold.woff2') format('woff2'); }
+/* The Relay loader's three-glyph subsets (Noto Sans JP, Vazirmatn, Noto Sans TC; OFL), copied from live-translate. */
+@font-face { font-family: 'HB Loader JA'; font-weight: 700; font-display: block; src: url('/video/fonts/loader-ja.woff2') format('woff2'); }
+@font-face { font-family: 'HB Loader FA'; font-weight: 700; font-display: block; src: url('/video/fonts/loader-fa.woff2') format('woff2'); }
+@font-face { font-family: 'HB Loader TC'; font-weight: 700; font-display: block; src: url('/video/fonts/loader-zh.woff2') format('woff2'); }
 @font-face { font-family: 'Inter Tight'; font-weight: 700; font-display: swap; src: url('/video/fonts/InterTight-Bold.woff2') format('woff2'); }
 
 :root {
@@ -125,10 +129,40 @@ textarea { resize: vertical; line-height: 1.4; }
 
 /* progress */
 .bar { height: 8px; border-radius: 999px; background: var(--muted); overflow: hidden; }
-.bar > span { display: block; height: 100%; width: 0; background: var(--ink); border-radius: 999px; transition: width 0.4s; }
+.bar > span {
+	position: relative; display: block; height: 100%; width: 0; border-radius: 999px; overflow: hidden;
+	/* Warm graphite into ink, with a hint of the accent at the leading edge: still the Studio's palette. */
+	background: linear-gradient(90deg, var(--ink-2), var(--ink) 70%, color-mix(in oklch, var(--ink) 70%, var(--accent)));
+	transition: width 0.6s cubic-bezier(0.22, 1, 0.36, 1);
+}
 .bar.busy > span { width: 35%; animation: slide 1.6s ease-in-out infinite alternate; }
 @keyframes slide { from { margin-left: 0; } to { margin-left: 65%; } }
-@media (prefers-reduced-motion: reduce) { .bar.busy > span { animation: none; margin-left: 30%; } .bar > span { transition: none; } }
+/* While the church computer is at it (ui.js workLog): a soft light wave rolls along the filled part.
+   Two layers at different speeds read as a wave rather than a stripe. Stopped when waiting or done. */
+.bar.active > span::before,
+.bar.active > span::after {
+	content: ''; position: absolute; inset: 0; pointer-events: none;
+	background: linear-gradient(100deg, transparent 20%, oklch(1 0 0 / 0.22) 45%, oklch(1 0 0 / 0.32) 50%, oklch(1 0 0 / 0.22) 55%, transparent 80%);
+	background-size: 250% 100%; background-repeat: no-repeat;
+	animation: wave 2.8s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+.bar.active > span::after { opacity: 0.55; animation-duration: 4.2s; animation-delay: -1.4s; }
+@keyframes wave { from { background-position: 160% 0; } to { background-position: -60% 0; } }
+@media (prefers-reduced-motion: reduce) {
+	.bar.busy > span { animation: none; margin-left: 30%; }
+	.bar > span { transition: none; }
+	.bar.active > span::before, .bar.active > span::after { animation: none; display: none; }
+}
+.live { font-size: 14px; line-height: 1.5; color: var(--text-2); margin-top: -8px; font-variant-numeric: tabular-nums; }
+.live b { color: var(--ink); font-weight: 600; }
+.heard.quiet { color: oklch(0.38 0.15 27); font-weight: 500; }
+.worklogbox { border: 1px solid var(--line); border-radius: 20px; padding: 16px 20px; margin-top: 16px; }
+.worklogbox summary { cursor: pointer; font-size: 15px; font-weight: 600; }
+.worklogbox[open] summary { margin-bottom: 12px; }
+.worklog { display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow-y: auto; list-style: none; margin: 0; padding: 0; }
+.worklog li { display: flex; gap: 12px; font-size: 13px; line-height: 1.5; color: var(--text-2); }
+.worklog li:first-child { color: var(--ink); }
+.worklog time { flex: none; width: 84px; color: var(--text-3); font-variant-numeric: tabular-nums; }
 .stages { display: flex; flex-direction: column; gap: 10px; }
 .stages li { display: flex; gap: 12px; align-items: center; font-size: 15px; color: var(--text-3); }
 .stages li.done { color: var(--ink); }
@@ -277,3 +311,56 @@ table.t { width: 100%; border-collapse: separate; border-spacing: 0; min-width: 
 h2 + .cards, .cards { margin-top: 0; }
 .checked .lbl { gap: 8px; }
 .steps-list { margin: 16px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 10px; font-size: 15px; line-height: 1.5; }
+
+/* The old Terminal installer, folded away under the app (setup.js). */
+.oldway { margin-top: 20px; border-top: 1px solid var(--line, #e5e2dc); padding-top: 14px; }
+.oldway > summary { cursor: pointer; font-weight: 600; }
+.oldway[open] > summary { margin-bottom: 10px; }
+
+/* The Relay loader (loader.js, from live-translate) beside the heading while the church computer works or waits. */
+.workhead { display: flex; align-items: center; gap: 16px; }
+.workhead > h2 { margin: 0; }
+.loader { position: relative; height: 40px; aspect-ratio: 93.43 / 111.27; flex: none; color: var(--ink); }
+.loader[hidden] { display: none; }
+.loader .slot { position: absolute; container-type: size; }
+.loader .face { position: absolute; inset: 0; display: grid; place-items: center; will-change: transform, opacity; }
+.loader svg { width: 100%; height: 100%; display: block; fill: currentColor; overflow: visible; }
+.loader .g { font-weight: 700; line-height: 1; white-space: nowrap; font-size: 80cqh; }
+.loader .g-ja { font-family: 'HB Loader JA', 'Hiragino Sans', 'Yu Gothic', sans-serif; }
+.loader .g-fa { font-family: 'HB Loader FA', 'Noto Sans Arabic', 'Geeza Pro', Tahoma, sans-serif; font-size: 104cqh; translate: 0 -12cqh; }
+.loader .g-zh-Hant { font-family: 'HB Loader TC', 'PingFang TC', 'Microsoft JhengHei', sans-serif; }
+.meanwhile { margin-top: 16px; }
+.meanwhile .saved { min-height: 1.5em; }
+/* The secondary filters under the toolbar: quiet text tabs, not a second big switch. */
+.seg.seg-minor { display: inline-flex; background: none; padding: 0; gap: 4px; margin: 0 0 12px; }
+.seg.seg-minor label { flex: none; }
+.seg.seg-minor span { min-height: 30px; padding: 4px 12px; font-weight: 500; }
+.seg.seg-minor input:checked + span { background: var(--muted); box-shadow: none; }
+.again { margin-top: 20px; }
+.again .row { gap: 8px; }
+.meanwhile .shot { max-width: 640px; }
+
+/* Go back, or do a step again (rewind.js) */
+.rewind-wrap { max-width: 1360px; margin: -40px auto 0; padding: 0 36px 64px; }
+.rewind { max-width: 780px; gap: 14px; padding: 18px 24px; }
+.rewind summary { cursor: pointer; font-size: 15px; }
+.rewind summary .hint { display: block; margin-top: 4px; }
+.rewind-list { list-style: none; margin: 6px 0 10px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.rewind-list li.open { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 14px; }
+.rewind-list label.row { gap: 8px; font-size: 14px; }
+@media (max-width: 900px) { .rewind-wrap { padding: 0 20px 48px; } }
+
+/* Change it everywhere: the preview (english.js) and the undo list */
+.fixes li { flex-wrap: wrap; }
+.fixes li .n + .n, .fixes li .n + .link { margin-left: 8px; }
+.fixes li .hint { flex-basis: 100%; margin: 2px 0 0; }
+dialog.everywhere { border: 1px solid var(--line); border-radius: 20px; padding: 24px; max-width: min(600px, 92vw); display: none; flex-direction: column; gap: 12px; }
+dialog.everywhere[open] { display: flex; }
+dialog.everywhere::backdrop { background: rgb(0 0 0 / 0.35); }
+dialog.everywhere h2 { font-size: 20px; margin: 0; }
+.ev-sample { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; font-size: 14px; line-height: 1.45; }
+.ev-sample s { color: var(--text-3); }
+
+/* A translation nobody has yet (send.js) */
+.cell.empty { color: var(--accent); font-style: italic; }
+

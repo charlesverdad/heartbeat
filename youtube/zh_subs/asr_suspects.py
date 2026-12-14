@@ -76,7 +76,7 @@ def mmss(t):
 
 def main(a):
     work = pathlib.Path(a.workdir)
-    d = json.load(open(work / "sentences_marked.json"))
+    d = json.loads((work / "sentences_marked.json").read_text(encoding="utf-8"))
     sents, off = d["sentences"], d.get("offset", 0.0)
     if not any("min_p" in s for s in sents):
         sys.exit("no word confidences in sentences_marked.json -- re-run asr.py + sentences.py "
@@ -85,12 +85,12 @@ def main(a):
     speech = sum(1 for s in sents if s["kind"] == "speech")
     print(f"suspect lines : {len(ids)} of {speech} speech sentences")
 
-    from mlx_whisper.audio import load_audio
-    audio = load_audio(str(work / "sermon16k.wav"))
-    dur = len(audio) / SR
-    wins = windows(sents, ids, dur)
     prompt = vocab_prompt(a.vocab)
     alts = {}
+    if a.model or a.model2:   # no models: mark the unsure words only (no Whisper on this computer)
+        from mlx_whisper.audio import load_audio
+        audio = load_audio(str(work / "sermon16k.wav"))
+        wins = windows(sents, ids, len(audio) / SR)
     for name, model, p in (("large-v3+vocab", a.model, prompt), ("turbo+vocab", a.model2, prompt)):
         if not model:
             continue

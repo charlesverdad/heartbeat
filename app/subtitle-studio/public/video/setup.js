@@ -13,6 +13,44 @@ const ago = (ms) => {
 };
 
 export async function mountSetup(root) {
+	// The church word list (names and church words Whisper and the AI are told about). Added from
+	// "Change it everywhere" on the English check; removed here (0.5.2).
+	const wordsList = h('ul', { class: 'fixes' });
+	const wordsWell = h('section', { class: 'well', 'aria-labelledby': 'cw' }, h('h2', { id: 'cw', text: 'Church word list' }), h('p', { class: 'hint', text: 'Names and church words that Whisper and the AI are told about. A wrong one makes every video worse: remove it here.' }), wordsList);
+	async function loadWords() {
+		let words;
+		try {
+			words = (await api('GET', '/words')).words || [];
+		} catch (e) {
+			return wordsList.replaceChildren(h('li', { class: 'hint', text: say(e) }));
+		}
+		if (!words.length) return wordsList.replaceChildren(h('li', { class: 'hint', text: 'No words yet.' }));
+		wordsList.replaceChildren(
+			...words.map((w) => {
+				const btn = h('button', { type: 'button', class: 'link' }, 'Remove');
+				btn.addEventListener('click', async () => {
+					if (btn.dataset.sure !== '1') return void ((btn.dataset.sure = '1'), (btn.textContent = 'Remove it?'));
+					btn.disabled = true;
+					try {
+						await api('DELETE', `/words/${w.id}`);
+						toast(`Removed “${w.to_text}” from the word list.`);
+						loadWords();
+					} catch (e) {
+						btn.disabled = false;
+						toast(say(e), true);
+					}
+				});
+				return h(
+					'li',
+					{},
+					w.from_text ? [h('span', { text: w.from_text }), h('span', { 'aria-label': 'becomes', text: '→' })] : null,
+					h('b', { text: w.to_text }),
+					h('span', { class: 'n', text: `${w.added_by || ''}, ${ago(w.at)}` }),
+					btn,
+				);
+			}),
+		);
+	}
 	let data = { runners: [], min_version: null, max_runners: 5 };
 	let loadError = null;
 	let shown = null; // { name, token } until the person leaves or dismisses it
@@ -23,6 +61,18 @@ export async function mountSetup(root) {
 	const keyBox = h('div', { class: 'view', style: { gap: '12px' } });
 	const nameInput = h('input', { type: 'text', id: 'rname', value: 'church-mini', maxlength: 40, autocomplete: 'off', spellcheck: 'false' });
 	const make = h('button', { type: 'button', class: 'btn primary' }, 'Create a runner key');
+	// The file is named with its version by the Worker ("Subtitle Studio 0.5.1.dmg"); the page asks for it with a HEAD.
+	const dmgLink = h('a', { class: 'btn primary', href: '/video/runner/SubtitleStudio.dmg' }, 'Download Subtitle Studio');
+	const dmgName = h('b', { text: 'Subtitle Studio.dmg' });
+	fetch('/video/runner/SubtitleStudio.dmg', { method: 'HEAD', credentials: 'same-origin' })
+		.then((r) => {
+			const v = r.ok && r.headers.get('x-app-version');
+			if (v && /^\d+\.\d+\.\d+$/.test(v)) {
+				dmgLink.textContent = `Download Subtitle Studio ${v}`;
+				dmgName.textContent = `Subtitle Studio ${v}.dmg`;
+			}
+		})
+		.catch(() => {});
 
 	async function load() {
 		try {
@@ -98,7 +148,7 @@ export async function mountSetup(root) {
 			drawKey();
 		});
 		keyBox.replaceChildren(
-			h('div', { class: 'note' }, h('div', { class: 'grow' }, h('b', { text: `Key for “${shown.name}”` }), h('span', { text: 'This is the only time it is shown. Copy it now and paste it into the installer when it asks. If you lose it, revoke it and make a new one.' }))),
+			h('div', { class: 'note' }, h('div', { class: 'grow' }, h('b', { text: `Key for “${shown.name}”` }), h('span', { text: 'This is the only time it is shown. Copy it now and paste it into the Subtitle Studio app (or the old installer) when it asks. If you lose it, revoke it and make a new one.' }))),
 			h('div', { class: 'copyline' }, field, copy),
 			h('div', { class: 'row' }, done),
 		);
@@ -146,29 +196,44 @@ export async function mountSetup(root) {
 					h(
 						'section',
 						{ class: 'panel', 'aria-labelledby': 's2' },
-						h('h2', { id: 's2', text: '2. Download the installer' }),
-						h('p', { class: 'sub', text: 'Do this on the church computer. Everything it needs is inside this one file.' }),
-						h('div', { class: 'row' }, h('a', { class: 'btn primary', href: '/video/runner/install.command', download: 'install.command' }, 'Download the installer')),
+						h('h2', { id: 's2', text: '2. Install the Subtitle Studio app' }),
+						h('p', { class: 'sub', text: 'Do this on the church computer. Everything it needs is inside the app: nothing else is installed.' }),
+						h('div', { class: 'row' }, dmgLink),
 						h('ol', { class: 'steps-list' },
+							h('li', {}, 'Open ', dmgName, ' from the Downloads folder, and drag ', h('b', { text: 'Subtitle Studio' }), ' onto ', h('b', { text: 'Applications' }), '.'),
+							h('li', {}, 'Open it from Applications. The first time, macOS says it can’t check the app: click ', h('b', { text: 'Done' }), ', then open ', h('b', { text: 'System Settings › Privacy & Security' }), ', scroll down and click ', h('b', { text: 'Open Anyway' }), ' next to Subtitle Studio. You only do this once.'),
+							h('li', {}, 'A captions icon appears in the menu bar at the top of the screen, and it asks for the key: paste the key from step 1 and click Save. (Later: menu › Set runner key….)'),
+							h('li', {}, 'From the same menu, choose the ', h('b', { text: 'Recordings folder' }), ' and the ', h('b', { text: 'Finished videos folder' }), ', and tick ', h('b', { text: 'Start at login' }), '.'),
+							h('li', {}, 'The menu says “Online, waiting for work” and this page shows the computer as On. While it works, the menu shows how far along the video is; ', h('b', { text: 'Show log…' }), ' shows every step.'),
+						),
+						h('p', { class: 'hint', text: 'It writes out the English with Whisper on this Mac. The first video downloads the speech models (about 4.5 GB, once) into the app’s folder, and the page shows how far along that is. You can switch to Azure (through this website) under Transcription in the menu. To update: download it again and replace the app in Applications. To remove it: Quit from its menu and move it to the Bin.' }),
+						h('details', { class: 'oldway' },
+							h('summary', { text: 'The old way: the Terminal installer (install.command)' }),
+							h('p', { class: 'sub', text: 'Still works. It installs Homebrew tools and a hidden background service instead of one app.' }),
+							h('div', { class: 'row' }, h('a', { class: 'btn', href: '/video/runner/install.command', download: 'install.command' }, 'Download the old installer')),
+							h('ol', { class: 'steps-list' },
 							h('li', {}, 'Open the Downloads folder and double-click ', h('b', { text: 'install.command' }), '. A Terminal window opens.'),
 							h('li', {}, 'If macOS says it can’t be opened because it is from the internet: ', h('b', { text: 'right-click the file, choose Open, then Open again' }), '. You only do this once.'),
 							h('li', {}, 'If it says “permission denied” instead, open Terminal and paste this line: ', h('span', { class: 'copyline' }, h('code', { text: cmd }), copyCmd)),
 							h('li', {}, 'It explains each step and asks before installing anything. It asks for the key from step 1 (nothing shows as you paste: that is normal), where recordings are, and where finished videos should be saved.'),
 							h('li', {}, 'At the end it says “online” and this page shows the computer as On.'),
+							),
+							h('p', { class: 'hint', text: 'The first run downloads the speech models (a few gigabytes), so allow a while. Running the installer again updates it and keeps the key. To remove everything: run it with --uninstall. Don’t run both the app and the old installer on one computer.' }),
 						),
-						h('p', { class: 'hint', text: 'The first run downloads the speech models (a few gigabytes), so allow a while. Running the installer again updates it and keeps the key. To remove everything: run it with --uninstall.' }),
 					),
 				),
 				h(
 					'aside',
 					{},
 					h('section', { class: 'well', 'aria-label': 'Church computers' }, h('h2', { text: 'Church computers' }), list, data.min_version ? h('p', { class: 'hint', text: `Newest required version: ${data.min_version}.` }) : null, err),
+					wordsWell,
 					h('a', { class: 'btn', href: '#/' }, 'Back to the start'),
 				),
 			),
 		),
 	);
 	await load();
+	loadWords();
 	timer = setInterval(() => !document.hidden && load(), 15000);
 
 	return {

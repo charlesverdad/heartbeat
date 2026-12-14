@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key><string>Subtitle Studio</string>
+	<key>CFBundleDisplayName</key><string>Subtitle Studio</string>
+	<key>CFBundleIdentifier</key><string>au.com.heartbeatchurch.subtitlestudio</string>
+	<key>CFBundleExecutable</key><string>SubtitleStudio</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>@VERSION@</string>
+	<key>CFBundleVersion</key><string>@VERSION@</string>
+	<key>LSMinimumSystemVersion</key><string>13.0</string>
+	<key>LSArchitecturePriority</key><array><string>arm64</string></array>
+	<!-- A menu-bar app: no Dock icon, no main window. -->
+	<key>LSUIElement</key><true/>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>HBStudioBase</key><string>@BASE@</string>
+</dict>
+</plist>

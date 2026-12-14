@@ -1,6 +1,6 @@
 // Home: "Which service?" (Drive recording, upload, or YouTube link) and the recent videos.
 import { api, say } from './api.js';
-import { h, icon, fmtSize, fmtDate, fmtLong, toast, progressBar, setProgress, STATE_WORDS, purgedWords } from './ui.js';
+import { h, icon, fmtSize, fmtDate, fmtLong, toast, progressBar, setProgress, STATE_WORDS, purgedWords, wholeJob } from './ui.js';
 import { beginUpload, currentUpload, onUpload, dismissUpload } from './upload.js';
 
 const YT = /(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:.*&)?v=|live\/|embed\/|shorts\/))([A-Za-z0-9_-]{11})/;
@@ -185,7 +185,7 @@ export async function mountHome(root, ctx) {
 					{ class: 'recent' },
 					jobs.map((j) => {
 						const href = j.state === 'uploading' ? null : `#/job/${j.id}`;
-						const sub = [j.date ? fmtDate(j.date) : null, j.purged_at ? purgedWords(j) : STATE_WORDS[j.state] || j.state, typeof j.progress === 'number' && j.progress > 0 && j.progress < 1 ? `${Math.round(j.progress * 100)}%` : null].filter(Boolean).join(' · ');
+						const sub = [j.date ? fmtDate(j.date) : null, j.purged_at ? purgedWords(j) : STATE_WORDS[j.state] || j.state, !j.purged_at && !['done', 'failed', 'uploading'].includes(j.state) && wholeJob(j) != null ? `${Math.round(wholeJob(j) * 100)}% done` : null].filter(Boolean).join(' · ');
 						return h(
 							'li',
 							{},

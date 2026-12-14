@@ -196,17 +196,18 @@ def guess_span(sentences):
     best = max(pool, key=lambda c: c[-1]["end"] - c[0]["start"])
     return (best[0]["start"], best[-1]["end"])
 
-def suspects(workdir, vocab, model=None, model2=None):
+def suspects(workdir, vocab, model=None, model2=None, rehear=True):
     """Re-hear the lines Whisper was unsure of (asr_suspects.py) and return them
     per sid: {sid: {words:[...], mean_p, alts:{decoder: text}, en}}. Run after
-    make_sentences and extract_audio. The raw files stay in the workdir."""
+    make_sentences and extract_audio. The raw files stay in the workdir.
+    rehear=False (no Whisper on this computer): the unsure words are marked, no alts."""
     work = pathlib.Path(workdir); raw = work / "asr_suspects.json"
     sents = make_sentences(work)
     if not raw.exists():
         d = argparse.Namespace(
             workdir=str(work), vocab=", ".join(vocab), low_p=0.45, mean_p=0.75,
-            model=model or "mlx-community/whisper-large-v3-mlx",
-            model2="mlx-community/whisper-large-v3-turbo" if model2 is None else model2)
+            model=(model or "mlx-community/whisper-large-v3-mlx") if rehear else None,
+            model2=("mlx-community/whisper-large-v3-turbo" if model2 is None else model2) if rehear else None)
         asr_suspects.main(d)
     got = json.loads(raw.read_text(encoding="utf-8"))["suspects"]
     return {sents[int(i)]["sid"]: {"words": [w for _, w, _ in v.get("low", [])],

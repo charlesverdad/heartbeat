@@ -6,8 +6,11 @@
 //  - A person's edit counts only if it was made against the text that is there now (its
 //    base hash), so an edit can never land on a line that changed underneath it.
 
-import { HttpError, textHash } from './util.mjs';
+import { HttpError, textHash, randomId } from './util.mjs';
 import { refusePurged } from './retention.mjs';
+import { overall, waitingOn, held } from './progress.mjs';
+import { rewindOptions } from './steps.mjs';
+import { nameLike, MAX_EVERYWHERE } from '../public/video/commonwords.js';
 
 export const MACHINE = ['fetching', 'transcribing', 'resolving', 'translating', 'building', 'rendering', 'delivering', 'publishing'];
 /** Stages that load the runner's CPU/GPU; a runner runs one of these at a time. */
@@ -38,9 +41,11 @@ export function parseJob(row) {
 }
 
 /** What pages see: no runner internals beyond what the job page shows. */
-export function publicJob(job) {
+export function publicJob(job, now = Date.now()) {
 	const { epoch, lease_until, home, ...rest } = job;
-	return { ...rest, waiting_for_runner: MACHINE.includes(job.state) && !job.runner };
+	// overall: the whole job's bar, 0..1 (src/progress.mjs); waiting_on: 'person', 'computer' or null.
+	// A runner whose lease ran out no longer holds the job, even though its name is still on it.
+	return { ...rest, runner: held(job, now) ? job.runner : null, waiting_for_runner: MACHINE.includes(job.state) && !held(job, now), overall: overall(job), waiting_on: waitingOn(job, now), rewind: rewindOptions(job) };
 }
 
 export async function getJob(db, id) {
@@ -68,7 +73,7 @@ export async function claim(db, runner, { heavyOk, now }) {
 			   home = CASE WHEN state = 'fetching' THEN ? ELSE home END
 			 WHERE id = (SELECT j.id FROM jobs j WHERE j.state IN (${inList(states)}) AND j.lease_until < ?
 			     AND (j.state = 'fetching' OR j.home IS NULL OR j.home = ?
-			          OR NOT EXISTS (SELECT 1 FROM runners r WHERE r.name = j.home AND r.last_seen > ?))
+			          OR NOT EXISTS (SELECT 1 FROM runners r WHERE r.name = j.home AND r.revoked = 0 AND r.last_seen > ?))
 			   ORDER BY j.created_at LIMIT 1)
 			   AND lease_until < ?
 			 RETURNING *`,
@@ -137,8 +142,9 @@ export async function addUsage(db, job, tokens) {
 	return row.tokens_used;
 }
 
-export const LLM_MAX_INFLIGHT = 2;
-export const LLM_RESERVATION_TTL_MS = 5 * 60_000;
+// 4 since 0.5.2: translation runs its languages and parts side by side (each call still reserves its tokens).
+export const LLM_MAX_INFLIGHT = 4;
+export const LLM_RESERVATION_TTL_MS = 12 * 60_000; // longer than a streamed call may run (llm.mjs TOTAL_MS)
 
 /**
  * Settle reservations older than the TTL at their full cost (the Worker that held them may have
@@ -201,11 +207,29 @@ const DATA_MAX = 32_000;
 const GOTO = { rendering: 'check', delivering: 'rendering' };
 
 /** A runner's stage report: progress, done (advance), or failed. */
-export async function report(db, id, runner, { epoch, stage, ok, progress, error, data, goto }, now) {
+export async function report(db, id, runner, { epoch, stage, ok, progress, error, data, goto, activity }, now) {
 	if (goto !== undefined && (ok !== true || GOTO[stage] !== goto)) throw new HttpError(400, 'goto');
 	const job = await fenced(db, id, runner, epoch);
 	if (stage !== job.state) throw new HttpError(409, `job is in ${job.state}, not ${stage}`, 'wrong_stage');
 	const merged = { ...job.data, ...(data && typeof data === 'object' ? data : {}) };
+	// data.now is the live line under the bar ("Downloading: 45%"); it ends with the stage.
+	if (ok !== undefined) delete merged.now;
+	else if (merged.now !== undefined) merged.now = activityLines(merged.now)[0] ?? null;
+	// A stage asked to run again (src/rewind.mjs) has used up its cache bypass when it finishes. After
+	// getting the video again, the job returns to the person step it came from.
+	let returnTo = null;
+	if (ok === true) {
+		if (merged.redo && typeof merged.redo === 'object') {
+			const { [stage]: _done, ...rest } = merged.redo;
+			if (Object.keys(rest).length) merged.redo = rest;
+			else delete merged.redo;
+		}
+		if (stage === 'transcribing') delete merged.keep_edits;
+		if (stage === 'fetching' && merged.return_to !== undefined) {
+			if (HUMAN.includes(merged.return_to)) returnTo = merged.return_to;
+			delete merged.return_to;
+		}
+	}
 	const mergedText = JSON.stringify(merged);
 	if (mergedText.length > DATA_MAX) throw new HttpError(413, 'data too large');
 
@@ -214,7 +238,7 @@ export async function report(db, id, runner, { epoch, stage, ok, progress, error
 		sql = `UPDATE jobs SET state = 'failed', failed_stage = ?, error = ?, runner = NULL, lease_until = 0, progress = NULL, data = ?, updated_at = ?`;
 		args = [stage, String(error || 'failed').slice(0, 2000), mergedText, now];
 	} else if (ok === true) {
-		const next = goto ?? NEXT[stage];
+		const next = goto ?? returnTo ?? NEXT[stage];
 		const extra = [];
 		const extraArgs = [];
 		// Back to checking: the render no longer stands for any revision. (Back to rendering keeps it.)
@@ -229,18 +253,73 @@ export async function report(db, id, runner, { epoch, stage, ok, progress, error
 		}
 		sql = `UPDATE jobs SET state = ?, failed_stage = NULL, error = NULL, runner = NULL, lease_until = 0, progress = NULL, data = ?, updated_at = ?${extra.map((e) => ', ' + e).join('')}`;
 		args = [next, mergedText, now, ...extraArgs];
+	} else if (progress === undefined) {
+		// An activity line alone leaves the bar where it is.
+		sql = `UPDATE jobs SET data = ?, updated_at = ?`;
+		args = [mergedText, now];
 	} else {
 		const p = typeof progress === 'number' && progress >= 0 && progress <= 1 ? progress : null;
 		sql = `UPDATE jobs SET progress = ?, data = ?, updated_at = ?`;
 		args = [p, mergedText, now];
 	}
-	const r = await db
-		.prepare(`${sql} WHERE id = ? AND runner = ? AND epoch = ? AND state = ?`)
-		.bind(...args, id, runner, Number(epoch), stage)
-		.run();
-	if (!r.meta.changes) throw staleEpoch();
+	// Activity lines go in the same batch, before the update, fenced by the same condition: a runner
+	// that lost its lease writes neither. (After an ok/failed update the job has no runner, so the
+	// lines must be written first.)
+	const lines = activityLines(activity);
+	if (ok === true) lines.push(`Finished: ${STAGE_WORDS[stage] || stage}.`);
+	if (ok === false) lines.push(`Stopped while ${STAGE_WORDS[stage] || stage}.`);
+	const fence = [id, runner, Number(epoch), stage];
+	const stmts = lines.map((text) =>
+		db
+			.prepare(`INSERT INTO job_activity (job, at, stage, text) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM jobs WHERE id = ? AND runner = ? AND epoch = ? AND state = ?)`)
+			.bind(id, now, stage, text, ...fence),
+	);
+	stmts.push(db.prepare(`${sql} WHERE id = ? AND runner = ? AND epoch = ? AND state = ?`).bind(...args, ...fence));
+	if (lines.length) stmts.push(trimActivity(db, id));
+	const rs = await db.batch(stmts);
+	if (!rs[lines.length].meta.changes) throw staleEpoch();
 	return getJob(db, id);
 }
+
+/** How many activity lines a job keeps. */
+export const ACTIVITY_KEEP = 50;
+const ACTIVITY_MAX = 300;
+export const STAGE_WORDS = {
+	fetching: 'getting the video',
+	transcribing: 'writing out the English',
+	resolving: 'looking for misheard words',
+	translating: 'translating',
+	building: 'checking the subtitles',
+	rendering: 'making the video',
+	delivering: 'sending it',
+	publishing: 'publishing the tracks',
+};
+
+/** A report's `activity`: one line or up to 5, plain text, trimmed and capped. Anything else is ignored. */
+export function activityLines(activity) {
+	const raw = typeof activity === 'string' ? [activity] : Array.isArray(activity) ? activity.slice(0, 5) : [];
+	return raw
+		.filter((x) => typeof x === 'string')
+		.map((x) => x.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, ACTIVITY_MAX))
+		.filter(Boolean);
+}
+
+const trimActivity = (db, id) =>
+	db.prepare(`DELETE FROM job_activity WHERE job = ? AND id NOT IN (SELECT id FROM job_activity WHERE job = ? ORDER BY id DESC LIMIT ${ACTIVITY_KEEP})`).bind(id, id);
+
+/** A line the Worker writes itself (a claim), outside any runner fence. */
+export async function addActivity(db, id, stage, text, now) {
+	await db.batch([db.prepare('INSERT INTO job_activity (job, at, stage, text) VALUES (?, ?, ?, ?)').bind(id, now, stage, text), trimActivity(db, id)]);
+}
+
+/** The job's recent activity, oldest first. */
+export async function recentActivity(db, id) {
+	const { results } = await db.prepare(`SELECT at, stage, text FROM job_activity WHERE job = ? ORDER BY id DESC LIMIT ${ACTIVITY_KEEP}`).bind(id).all();
+	return results.reverse();
+}
+
+/** How far (seconds) a line may move and still count as the same line for keeping an edit. */
+export const KEEP_EDIT_SECONDS = 3;
 
 /** Replace the job's sentences (transcribing only). Each needs a stable sid. */
 export async function putSentences(db, job, sentences, now = Date.now()) {
@@ -254,6 +333,25 @@ export async function putSentences(db, job, sentences, now = Date.now()) {
 		const text = String(s.text ?? '');
 		const kind = ['speech', 'song', 'halluc'].includes(s.kind) ? s.kind : 'song'; // unknown kinds are not translated
 		rows.push([job.id, s.sid, i, Number(s.start), Number(s.end), kind, text, text, await textHash(text), s.suggest ? JSON.stringify(s.suggest) : null]);
+	}
+	// "Write the English again, keeping my edits": a person's edit goes back on the new line with the
+	// same id when that line starts at about the same time; the new Whisper text becomes its base.
+	let kept = 0;
+	let lost = 0;
+	if (job.data?.keep_edits) {
+		const { results: edited } = await db.prepare('SELECT sid, start, text FROM sentences WHERE job = ? AND text != base').bind(job.id).all();
+		const { results: last } = await db.prepare(`SELECT sid, author FROM edits WHERE job = ? AND field = 'en' ORDER BY rev, at, rowid`).bind(job.id).all();
+		const author = new Map(last.map((e) => [e.sid, e.author]));
+		const bySid = new Map(rows.map((r) => [r[1], r]));
+		for (const e of edited) {
+			if (author.get(e.sid) === AI_AUTHOR) continue; // the AI check runs again on the new English
+			const r = bySid.get(e.sid);
+			if (r && Math.abs(r[3] - e.start) <= KEEP_EDIT_SECONDS) {
+				r[7] = e.text;
+				r[8] = await textHash(e.text);
+				kept++;
+			} else lost++;
+		}
 	}
 	// Every statement carries the fence, so a runner that lost its lease mid-way writes nothing more.
 	const chunks = [];
@@ -271,13 +369,54 @@ export async function putSentences(db, job, sentences, now = Date.now()) {
 		]);
 	}
 	await fencedBatches(db, job, ['transcribing'], now, chunks);
-	return sentences.length;
+	return { count: sentences.length, kept, lost };
 }
 
-/** Resolver suggestions, per sid (resolving only). */
-export async function putSuggestions(db, job, items, now = Date.now()) {
+/** Who the edits audit names for a fix the AI check applied itself (DESIGN.md "The AI check decides"). */
+export const AI_AUTHOR = 'AI';
+
+/**
+ * Resolver suggestions, per sid (resolving only), and the fixes the AI was sure of.
+ *
+ * A fix ({sid, from, text}) goes the way a person's edit does: it lands only if the line is still
+ * `from` (the base-hash rule: a line someone changed is never overwritten), the line keeps its
+ * original in `base`, and the edits audit records it, by AI_AUTHOR. Undo is an ordinary edit back
+ * to `from`. Returns {count, fixed: [sid], conflicts: [sid]}.
+ */
+export async function putSuggestions(db, job, items, now = Date.now(), fixes = []) {
 	if (job.state !== 'resolving') throw new HttpError(409, 'suggestions are set while resolving');
 	if (!Array.isArray(items)) throw new HttpError(400, 'items');
+	if (!Array.isArray(fixes) || fixes.length > 5000) throw new HttpError(400, 'fixes');
+	const clean = [];
+	for (const fx of fixes) {
+		if (!fx || typeof fx.sid !== 'string' || typeof fx.from !== 'string' || typeof fx.text !== 'string') throw new HttpError(400, 'fix');
+		const text = fx.text.replace(/\s+/g, ' ').trim();
+		if (!text || text.length > 2000 || text === fx.from) throw new HttpError(400, 'fix text');
+		clean.push({ sid: fx.sid, text, hash: await textHash(text), base: await textHash(fx.from) });
+	}
+	const fixed = [];
+	const conflicts = [];
+	for (let i = 0; i < clean.length; i += 200) {
+		const part = clean.slice(i, i + 200);
+		const [rs] = await fencedBatches(db, job, ['resolving'], now, [
+			(f) => [
+				db.prepare(`UPDATE jobs SET rev = rev + 1 WHERE id = ? AND ${f.sql}`).bind(job.id, ...f.args),
+				...part.flatMap((fx) => [
+					db
+						.prepare(`UPDATE sentences SET text = ?, hash = ?, rev = (SELECT rev FROM jobs WHERE id = ?) WHERE job = ? AND sid = ? AND hash = ? AND kind = 'speech' AND ${f.sql}`)
+						.bind(fx.text, fx.hash, job.id, job.id, fx.sid, fx.base, ...f.args),
+					db
+						.prepare(
+							`INSERT INTO edits (job, sid, field, text, base_hash, rev, author, at)
+							 SELECT ?, ?, 'en', ?, ?, j.rev, ?, ? FROM jobs j
+							 WHERE j.id = ? AND ${f.sql} AND EXISTS (SELECT 1 FROM sentences s WHERE s.job = j.id AND s.sid = ? AND s.rev = j.rev AND s.hash = ?)`,
+						)
+						.bind(job.id, fx.sid, fx.text, fx.base, AI_AUTHOR, now, job.id, ...f.args, fx.sid, fx.hash),
+				]),
+			],
+		]);
+		part.forEach((fx, k) => (rs[1 + 2 * k].meta.changes ? fixed : conflicts).push(fx.sid));
+	}
 	const chunks = [];
 	for (let i = 0; i < Math.max(items.length, 1); i += 400) {
 		chunks.push((f) =>
@@ -291,7 +430,45 @@ export async function putSuggestions(db, job, items, now = Date.now()) {
 		);
 	}
 	await fencedBatches(db, job, ['resolving'], now, chunks);
-	return items.length;
+	return { count: items.length, fixed, conflicts };
+}
+
+/**
+ * "Run the AI check again" (English check only): back to resolving, for any runner (the next claim
+ * bumps the epoch). What a person changed stays, and the runner leaves those lines alone (their text
+ * is no longer their base). Suggestions on untouched lines are dropped: the new check replaces them.
+ */
+export async function recheck(db, id, now) {
+	const job = await getJob(db, id);
+	refusePurged(job);
+	if (job.state !== 'english') throw new HttpError(409, job.state === 'style' ? 'go back to the English check first' : `the AI check can only run again during the English check (the video is ${job.state})`, 'wrong_state');
+	const rs = await db.batch([
+		db.prepare(`UPDATE jobs SET state = 'resolving', runner = NULL, lease_until = 0, rev = rev + 1, updated_at = ? WHERE id = ? AND state = 'english'`).bind(now, id),
+		db.prepare(`UPDATE sentences SET suggest = NULL WHERE job = ? AND text = base AND kind = 'speech' AND EXISTS (SELECT 1 FROM jobs WHERE id = ? AND state = 'resolving' AND runner IS NULL)`).bind(id, id),
+	]);
+	if (!rs[0].meta.changes) throw new HttpError(409, 'state changed', 'wrong_state');
+	return getJob(db, id);
+}
+
+/** States in which the languages and the subtitle look may be chosen ahead of the style step. */
+export const CHOICE_STATES = ['fetching', 'transcribing', 'resolving', 'english', 'style'];
+
+/**
+ * "While you wait": keep the person's choice of languages and look now. Only the style and langs
+ * columns change, never the runner, lease or epoch, so a running stage is not disturbed; translating
+ * and rendering read them when they are claimed, so the last choice made is the one used.
+ */
+export async function saveChoices(db, id, style, now) {
+	const langs = style.subs.map((x) => x.lang);
+	const r = await db
+		.prepare(`UPDATE jobs SET style = ?, langs = ?, updated_at = ? WHERE id = ? AND state IN (${inList(CHOICE_STATES)})`)
+		.bind(JSON.stringify(style), JSON.stringify(langs), now, id, ...CHOICE_STATES)
+		.run();
+	if (!r.meta.changes) {
+		const job = await getJob(db, id);
+		throw new HttpError(409, `the languages are fixed once translating starts (the video is ${job.state})`, 'wrong_state');
+	}
+	return getJob(db, id);
 }
 
 /**
@@ -375,7 +552,7 @@ const EN_STATES = ['english', 'check'];
  * the same batch, so Send can't slip between an English edit and its re-translation: either
  * the edit batch wins (Send then sees 'translating') or Send wins (the batch writes nothing).
  */
-export async function applyEdits(db, id, edits, author, now) {
+export async function applyEdits(db, id, edits, author, now, { op = null } = {}) {
 	if (!Array.isArray(edits) || !edits.length || edits.length > 2000) throw new HttpError(400, 'edits');
 	const job = await getJob(db, id);
 	refusePurged(job);
@@ -418,6 +595,17 @@ export async function applyEdits(db, id, edits, author, now) {
 				.prepare(`UPDATE sentences SET kind = ?, rev = ${newRev} WHERE job = ? AND sid = ? AND hash = ? AND ${guard.sql}`)
 				.bind(e.text, id, id, e.sid, e.base_hash, ...guard.args);
 			mark = { col: 'kind', val: e.text };
+		} else if (e.base_hash === '') {
+			// A line with no translation at all (the model never gave one, 0.5.2): a person types the first.
+			update = db
+				.prepare(
+					`INSERT INTO translations (job, sid, lang, text, en_hash, source, rev, hash)
+					 SELECT ?, ?, ?, ?, ?, 'human', ${newRev}, ?
+					 WHERE (SELECT hash FROM sentences WHERE job = ? AND sid = ?) = ? AND ${guard.sql}
+					   AND NOT EXISTS (SELECT 1 FROM translations WHERE job = ? AND sid = ? AND lang = ?)`,
+				)
+				.bind(id, e.sid, e.field, text, e.en_hash, id, hash, id, e.sid, e.en_hash, ...guard.args, id, e.sid, e.field);
+			mark = { col: 'hash', val: hash };
 		} else {
 			// Against the current translation's hash, and only while the English is the one the
 			// person saw; it becomes theirs, tied to that English.
@@ -438,10 +626,10 @@ export async function applyEdits(db, id, edits, author, now) {
 		stmts.push(
 			db
 				.prepare(
-					`INSERT INTO edits (job, sid, field, text, base_hash, rev, author, at)
-					 SELECT ?,?,?,?,?, j.rev, ?, ? FROM jobs j WHERE j.id = ? AND ${guard.sql} AND EXISTS (SELECT 1 FROM ${table} s WHERE ${where})`,
+					`INSERT INTO edits (job, sid, field, text, base_hash, rev, author, at, op)
+					 SELECT ?,?,?,?,?, j.rev, ?, ?, ? FROM jobs j WHERE j.id = ? AND ${guard.sql} AND EXISTS (SELECT 1 FROM ${table} s WHERE ${where})`,
 				)
-				.bind(id, e.sid, e.field, e.text, e.base_hash, author, now, id, ...guard.args, e.sid, ...(isTr ? [e.field] : []), mark.val),
+				.bind(id, e.sid, e.field, e.text, e.base_hash, author, now, op, id, ...guard.args, e.sid, ...(isTr ? [e.field] : []), mark.val),
 		);
 	}
 	if (touchesEnglish) {
@@ -479,30 +667,144 @@ export async function applyEdits(db, id, edits, author, now) {
 
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-/** "Change it everywhere": whole-word, case-insensitive, in the English of speech lines. */
-export async function replaceAll(db, id, find, replace, { remember, author, now }) {
-	find = String(find || '').trim();
-	replace = String(replace ?? '').trim();
-	if (!find || find.length > 100 || replace.length > 100) throw new HttpError(400, 'find/replace');
-	const job = await getJob(db, id);
-	refusePurged(job);
-	if (!EN_STATES.includes(job.state)) throw new HttpError(409, `can't change the English while ${job.state}`, 'locked');
+/** The lines a whole-word, case-insensitive find touches in the English of speech lines. */
+async function replacePlan(db, id, find, replace) {
 	const re = new RegExp(`(?<![\\p{L}\\p{N}])${escapeRe(find)}(?![\\p{L}\\p{N}])`, 'giu');
-	const { results } = await db.prepare(`SELECT sid, text, hash FROM sentences WHERE job = ? AND kind = 'speech'`).bind(id).all();
+	const { results } = await db.prepare(`SELECT sid, idx, start, text, hash FROM sentences WHERE job = ? AND kind = 'speech' ORDER BY idx`).bind(id).all();
 	const edits = [];
 	let count = 0;
 	for (const s of results) {
 		const n = (s.text.match(re) || []).length;
 		if (!n) continue;
 		count += n;
-		edits.push({ sid: s.sid, field: 'en', text: s.text.replace(re, replace), base_hash: s.hash });
+		edits.push({ sid: s.sid, field: 'en', text: s.text.replace(re, replace), base_hash: s.hash, before: s.text, start: s.start });
 	}
+	return { edits, count };
+}
+
+function cleanPair(find, replace) {
+	find = String(find || '').trim();
+	replace = String(replace ?? '').trim();
+	if (!find || find.length > 100 || replace.length > 100) throw new HttpError(400, 'find/replace');
+	return [find, replace];
+}
+
+/**
+ * "Change it everywhere" (0.5.2 rules, DESIGN.md "Change it everywhere, safely"). The page first asks
+ * for a preview (count and sample lines), then sends `confirm` = the count it showed, so a change is
+ * never applied to more lines than the person saw. Only name-like words (src: public/video/commonwords.js)
+ * may go on the church word list. The edits carry an op id, so the whole change can be undone.
+ */
+export async function previewReplace(db, id, find, replace) {
+	[find, replace] = cleanPair(find, replace);
+	const { edits, count } = await replacePlan(db, id, find, replace);
+	return {
+		count,
+		lines: edits.length,
+		name_like: nameLike(find, replace),
+		max: MAX_EVERYWHERE,
+		sample: edits.slice(0, 3).map((e) => ({ sid: e.sid, start: e.start, before: e.before, after: e.text })),
+	};
+}
+
+export async function replaceAll(db, id, find, replace, { remember, confirm, author, now }) {
+	[find, replace] = cleanPair(find, replace);
+	const job = await getJob(db, id);
+	refusePurged(job);
+	if (!EN_STATES.includes(job.state)) throw new HttpError(409, `can't change the English while ${job.state}`, 'locked');
+	if (remember && !nameLike(find, replace)) {
+		throw new HttpError(400, `“${find}” → “${replace}” is ordinary English, not a name or a church word: it can't go on the word list`, 'common_word');
+	}
+	const { edits, count } = await replacePlan(db, id, find, replace);
+	// Pages from before 0.5.2 send no confirm: they are refused, so a stale page can't change a whole sermon.
+	if (confirm !== count) throw new HttpError(409, `“${find}” is in ${count} places now: look at the preview again (reload the page if this keeps happening)`, 'confirm_count');
+	const op = randomId();
 	let out = { rev: job.rev, applied: [], conflicts: [] };
-	if (edits.length) out = await applyEdits(db, id, edits, author, now);
+	if (edits.length) out = await applyEdits(db, id, edits.map(({ before, start, ...e }) => e), author, now, { op });
+	if (out.applied.length) {
+		await db
+			.prepare('INSERT INTO replaces (op, job, find, replace, author, at, lines) VALUES (?,?,?,?,?,?,?)')
+			.bind(op, id, find, replace, author, now, out.applied.length)
+			.run();
+	}
 	if (remember && replace) {
 		await db.prepare('INSERT OR IGNORE INTO words (from_text, to_text, added_by, at) VALUES (?,?,?,?)').bind(find, replace, author, now).run();
 	}
-	return { ...out, count };
+	return { ...out, count, op: out.applied.length ? op : null };
+}
+
+/** The op key of a replace from before 0.5.2: its English edits share (author, at). */
+const legacyOp = (author, at) => `legacy:${at}:${author}`;
+
+/**
+ * Every "change it everywhere" on this job, newest first: those recorded since 0.5.2, and older ones
+ * recognised as more than one English edit by one person at the same instant.
+ */
+export async function listReplaces(db, id) {
+	const { results: ops } = await db.prepare('SELECT op, find, replace, author, at, lines, undone_at, undone_by FROM replaces WHERE job = ? ORDER BY at DESC').bind(id).all();
+	const { results: old } = await db
+		.prepare(
+			`SELECT author, at, COUNT(*) AS lines, MIN(sid) AS first FROM edits
+			 WHERE job = ? AND field = 'en' AND op IS NULL AND author != ?
+			 GROUP BY author, at HAVING COUNT(*) > 1 ORDER BY at DESC`,
+		)
+		.bind(id, AI_AUTHOR)
+		.all();
+	const known = new Set(ops.map((o) => o.op));
+	const legacy = old
+		.map((o) => ({ op: legacyOp(o.author, o.at), find: null, replace: null, author: o.author, at: o.at, lines: o.lines, legacy: true }))
+		.filter((o) => !known.has(o.op));
+	// A legacy replace that was undone has a replaces row (with the legacy key) saying so.
+	return [...ops.map((o) => ({ ...o, legacy: o.op.startsWith('legacy:') })), ...legacy].sort((a, b) => b.at - a.at);
+}
+
+/**
+ * Undo one "change it everywhere": each line goes back to the text it had just before, but only if
+ * nobody has changed it since (its English is still what the replace wrote, and no later English edit).
+ * Those that were changed since are listed for a person. Undone lines are ordinary English edits, so a
+ * line's translation follows the usual rule (re-translated when the English changes).
+ */
+export async function undoReplace(db, id, op, author, now) {
+	const job = await getJob(db, id);
+	refusePurged(job);
+	if (!EN_STATES.includes(job.state)) throw new HttpError(409, 'go back to the English check first (Go back, or do a step again)', 'locked');
+	let rows;
+	if (op.startsWith('legacy:')) {
+		const m = /^legacy:(\d+):(.+)$/.exec(op);
+		if (!m) throw new HttpError(404, 'no such change');
+		({ results: rows } = await db.prepare(`SELECT id, sid, text FROM edits WHERE job = ? AND field = 'en' AND op IS NULL AND at = ? AND author = ?`).bind(id, Number(m[1]), m[2]).all());
+		if (rows.length < 2) throw new HttpError(404, 'no such change');
+	} else {
+		({ results: rows } = await db.prepare(`SELECT id, sid, text FROM edits WHERE job = ? AND field = 'en' AND op = ?`).bind(id, op).all());
+		if (!rows.length) throw new HttpError(404, 'no such change');
+	}
+	const done = await db.prepare('SELECT undone_at FROM replaces WHERE op = ? AND job = ?').bind(op, id).first();
+	if (done?.undone_at) throw new HttpError(409, 'that change was already undone', 'undone');
+	const edits = [];
+	const changedSince = [];
+	for (const r of rows) {
+		const cur = await db.prepare('SELECT text, hash, base, start FROM sentences WHERE job = ? AND sid = ?').bind(id, r.sid).first();
+		const later = await db.prepare(`SELECT 1 FROM edits WHERE job = ? AND sid = ? AND field = 'en' AND id > ? LIMIT 1`).bind(id, r.sid, r.id).first();
+		const norm = (t) => String(t).replace(/\s+/g, ' ').trim();
+		if (!cur || later || norm(cur.text) !== norm(r.text)) {
+			changedSince.push({ sid: r.sid, start: cur?.start ?? null, text: cur?.text ?? null });
+			continue;
+		}
+		const prev = await db.prepare(`SELECT text FROM edits WHERE job = ? AND sid = ? AND field = 'en' AND id < ? ORDER BY id DESC LIMIT 1`).bind(id, r.sid, r.id).first();
+		edits.push({ sid: r.sid, field: 'en', text: prev ? prev.text : cur.base, base_hash: cur.hash });
+	}
+	let out = { rev: job.rev, applied: [], conflicts: [] };
+	if (edits.length) out = await applyEdits(db, id, edits, author, now, { op: `undo:${op}`.slice(0, 200) });
+	for (const c of out.conflicts) changedSince.push({ sid: c.sid, start: null, text: c.current?.text ?? null });
+	const r = await db.prepare('UPDATE replaces SET undone_at = ?, undone_by = ? WHERE op = ? AND job = ?').bind(now, author, op, id).run();
+	if (!r.meta.changes) {
+		const m = /^legacy:(\d+):(.+)$/.exec(op);
+		await db
+			.prepare('INSERT INTO replaces (op, job, find, replace, author, at, lines, undone_at, undone_by) VALUES (?,?,?,?,?,?,?,?,?)')
+			.bind(op, id, '', '', m ? m[2] : author, m ? Number(m[1]) : now, rows.length, now, author)
+			.run();
+	}
+	return { restored: out.applied, changed_since: changedSince };
 }
 
 /** A person finishes a step. `from` must be the current state, so a double click is harmless. */
