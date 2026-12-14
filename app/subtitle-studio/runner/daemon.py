@@ -35,8 +35,9 @@ import localfiles  # noqa: E402
 from client import Client, StaleEpoch, ApiError, delivery_targets, keychain_token  # noqa: E402
 from redact import redact, safe_traceback  # noqa: E402
 import stagecache  # noqa: E402
+import payload as PL  # noqa: E402
 
-VERSION = "0.5.2"
+VERSION = "0.6.0"
 # Idle: each slot asks for work every POLL_S (two slots, so about one cheap claim every 5 s per computer).
 # "Check for work now" (SIGHUP, from the menu-bar app) and Resume wake both slots at once.
 POLL_S = 10
@@ -200,6 +201,11 @@ class Runner:
         self._cache_info = None
         self.children = set()   # pids of running stage processes (each leads its own group)
         self.lock = threading.Lock()
+        # Runner payload (0.6): a newer runner code the website named; installed between tasks.
+        self.updating = threading.Event()
+        self.slots_busy = 0     # slots between "about to claim" and "task done"
+        self.pending_payload = None
+        self.payload_ok_said = False
 
     def low_disk(self):
         return disk_free_gb(self.workdir) < min_free_gb()
@@ -278,6 +284,12 @@ class Runner:
                                           local_dir=delivery_targets()[0],
                                           recordings_dir=str(recordings_folder() or "") or None)
                 self.last_ok, self.problem = time.time(), None
+                if not self.payload_ok_said:
+                    PL.healthy(self.workdir)   # this code reached the website: it is a good payload
+                    self.payload_ok_said = True
+                if r and PL.wanted(r.get("payload"), VERSION, PL.root(self.workdir)):
+                    self.pending_payload = r["payload"]
+                    self.maybe_update()
                 if r and r.get("min_version") and version_tuple(r["min_version"]) > version_tuple(VERSION):
                     log.error("the server wants runner %s or newer (this is %s): pull and restart", r["min_version"], VERSION)
                     self.problem = f"The website wants a newer version of this app ({r['min_version']}). Download it again from the setup page."
@@ -371,6 +383,21 @@ class Runner:
         if paused is not None and paused.is_set():
             self.nap(2)
             return
+        updating = getattr(self, "updating", None)
+        if updating is not None and updating.is_set():   # new runner code is going in: no new task
+            self.nap(2)
+            return
+        if hasattr(self, "slots_busy"):
+            with self.lock:
+                self.slots_busy += 1
+            try:
+                return self._slot_once(heavy, name)
+            finally:
+                with self.lock:
+                    self.slots_busy -= 1
+        return self._slot_once(heavy, name)
+
+    def _slot_once(self, heavy, name):
         if heavy and self.low_disk():
             # Free what the sweep may take; if there is still no room, take no heavy work at all
             # (a download or burn could fill the disk the rest of the machine lives on).
@@ -412,6 +439,7 @@ class Runner:
                 log.error("sweep failed\n%s", safe_traceback())
 
     def run_stage(self, job, epoch):
+        task = job.pop("_task", None) if isinstance(job, dict) else None
         jid, stage = job["id"], job["state"]
         if not isinstance(jid, str) or not JOB_ID.fullmatch(jid):
             # The id becomes a folder name: never take anything but 32 hex digits from the network.
@@ -428,6 +456,16 @@ class Runner:
             self.active.add(jid)
         cmd = [sys.executable, str(HERE / "stages.py"), stage, jid, str(epoch),
                "--base", self.args.base, "--name", self.args.name, "--workdir", str(job_dir)]
+        # A 0.6 Worker names the labour as a task: the stage child reads it from task.json (and runs
+        # nothing else); without one it runs the stage function for the state, as before 0.6.
+        task_f = job_dir / "task.json"
+        if task:
+            tmp = job_dir / "tmp-task.json"
+            tmp.write_text(json.dumps(task), encoding="utf-8")
+            tmp.replace(task_f)
+            cmd += ["--task", str(task_f)]
+        else:
+            task_f.unlink(missing_ok=True)
         child = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
         (job_dir / "stage.pid").write_text(str(child.pid))
         with self.lock:
@@ -511,6 +549,40 @@ class Runner:
             except Exception:
                 pass
 
+    def maybe_update(self, wait_s=None, execv=os.execv):
+        """Install the pending payload once no task is running, then restart into it. Tasks are not
+        interrupted: new claims stop, and the update waits (up to wait_s; then tries next heartbeat)."""
+        m = self.pending_payload
+        if not m or self.stop.is_set():
+            return False
+        self.updating.set()
+        try:
+            deadline = time.time() + (HEARTBEAT_S if wait_s is None else wait_s)
+            while True:
+                with self.lock:
+                    idle = not self.active and not self.slots_busy
+                if idle:
+                    break
+                if time.time() > deadline:
+                    return False
+                self.stop.wait(1)
+            log.info("installing runner code %s (this is %s)", m["version"], VERSION)
+            try:
+                entry = PL.install(self.client.payload, m, self.workdir)
+            except Exception as e:
+                log.warning("runner code %s not installed: %s", m["version"], redact(e))
+                if m["version"] in PL._bad(PL.root(self.workdir)):
+                    self.pending_payload = None
+                return False
+            log.info("restarting into runner code %s", m["version"])
+            os.environ["SUBS_PAYLOAD"] = m["version"]
+            (PL.root(self.workdir) / m["version"] / ".starts").write_text("1")
+            self.shutdown()
+            execv(sys.executable, [sys.executable, "-u", str(entry), *sys.argv[1:]])
+            return True
+        finally:
+            self.updating.clear()
+
     def shutdown(self, *_):
         """SIGTERM/SIGINT: take the stage processes down with us. They run in their own
         sessions, so without this they would outlive the daemon as orphans that keep burning."""
@@ -563,6 +635,13 @@ class Runner:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--selftest"]:
+        # A new payload proves it can start before the daemon switches to it.
+        import stages  # noqa: F401
+        print(f"selftest ok {VERSION}")
+        sys.exit(0)
+    _wd = sys.argv[sys.argv.index("--workdir") + 1] if "--workdir" in sys.argv[:-1] else None
+    PL.bootstrap(_wd or os.environ.get("SUBS_WORKDIR", "~/Library/Application Support/heartbeat-subtitles"), VERSION, sys.argv)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base", required=True, help="https://live-translate.heartbeatchurch.com.au")
     ap.add_argument("--name", required=True, help="this runner's name (the part of its key before the dot)")

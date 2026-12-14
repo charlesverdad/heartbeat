@@ -16,7 +16,7 @@ export { BACK_TO, rewindOptions };
 
 async function move(db, job, to, { sets = [], args = [], data = {}, before = [], after = [], line }, now) {
 	const d = { ...(job.data || {}) };
-	for (const k of ['now', 'redo', 'return_to', 'keep_edits', 'qa']) delete d[k];
+	for (const k of ['now', 'redo', 'return_to', 'keep_edits', 'qa', 'phase']) delete d[k];
 	Object.assign(d, data);
 	const stmt = db
 		.prepare(

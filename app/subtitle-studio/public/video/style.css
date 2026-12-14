@@ -364,3 +364,22 @@ dialog.everywhere h2 { font-size: 20px; margin: 0; }
 /* A translation nobody has yet (send.js) */
 .cell.empty { color: var(--accent); font-style: italic; }
 
+
+/* Ready-made choices (0.6): the line in context, A / B / C as big buttons, a one-line reason. */
+.choices { margin-top: 10px; border: 1px solid var(--line-strong); border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 8px; background: #fff; }
+.choices:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.choices .ctx { margin: 0; font-size: 13px; color: var(--text-3); overflow-wrap: anywhere; }
+.choices .ctx.strong { color: var(--text-2); font-size: 14px; }
+.choices .ctx-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-4); margin-inline-end: 4px; }
+.choices .cur { margin: 2px 0 0; font-size: 15px; color: var(--text-2); padding: 8px 10px; border-radius: 10px; background: var(--subtle); overflow-wrap: anywhere; }
+.choice-list { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
+.choice { font: inherit; font-size: 16px; line-height: 1.45; text-align: start; display: flex; gap: 12px; align-items: flex-start; width: 100%; min-height: 52px; padding: 12px 14px; border: 1px solid var(--line-strong); border-radius: 12px; background: #fff; color: var(--ink); cursor: pointer; }
+.choice:hover { background: var(--subtle); border-color: var(--ink); }
+.choice:disabled { opacity: 0.5; cursor: default; }
+.choice .key { flex: none; width: 28px; height: 28px; border-radius: 8px; background: var(--ink); color: #fff; font-size: 14px; font-weight: 600; display: grid; place-items: center; }
+.choice .txt { flex: 1; overflow-wrap: anywhere; }
+mark.chg { background: #fde9a8; border-radius: 4px; padding: 0 2px; font-weight: 600; }
+.choices .why { margin: 0; font-size: 13px; color: var(--text-3); }
+.choices-cell { padding-right: 0 !important; }
+.choices-cell .choices { margin-top: 0; }
+.t td .choose { font-size: 13px; margin-top: 6px; text-align: start; }

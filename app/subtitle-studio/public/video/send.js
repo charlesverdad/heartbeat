@@ -2,6 +2,7 @@
 import { api, say, artifact, loadSentences, textHash, normText } from './api.js';
 import { h, fmt, fmtSize, clock, toast, progressBar, setProgress, runnerNote, failedCard, deleteNowControl, RETENTION_NOTE, workLog, wholeJob } from './ui.js';
 import { createStyleEditor, LANGS } from './look.js';
+import { choicePanel } from './english.js';
 
 const LANG_NAME = { fa: 'Farsi', zh: 'Traditional Chinese' };
 const load = (k, d) => {
@@ -128,13 +129,17 @@ async function check(root, ctx) {
 	const notes = new Map();
 	let showAll = false;
 	let editing = null; // `${sid}:${lang}`
+	let choosing = null; // { sid, lang, status: 'loading' | 'ready' | 'error', data, problem, message } — the open "choices" row
+	const kept = new Set(load(`hb-kept-tr:${id}`, [])); // lines whose check flags were answered with "Keep as it is"
+	const dirOf = (lang) => (lang === 'fa' ? 'rtl' : 'ltr');
+	const langTag = (lang) => (lang === 'zh' ? 'zh-Hant' : 'fa');
 
 	const reasonsOf = (s) => {
-		const out = [...(flags.get(s.sid) || [])];
+		const out = kept.has(s.sid) ? [] : [...(flags.get(s.sid) || [])];
 		for (const lang of langs) {
 			const tr = s.tr?.[lang];
-			if (!tr) out.push({ reason: `No ${LANG_NAME[lang]} translation yet — please type one`, problem: true });
-			else if (tr.stale) out.push({ reason: `${LANG_NAME[lang]} is for older English`, problem: true });
+			if (!tr) out.push({ reason: `No ${LANG_NAME[lang]} translation yet — please type one`, problem: true, lang });
+			else if (tr.stale) out.push({ reason: `${LANG_NAME[lang]} is for older English`, problem: true, lang });
 		}
 		// Only what still needs a person (0.5.1: the AI's own fixes and "fine as heard" lines do not).
 		const d = s.suggest?.decision;
@@ -142,6 +147,16 @@ async function check(root, ctx) {
 		return out;
 	};
 	const worth = () => speech().filter((s) => reasonsOf(s).length);
+	/** Where ready-made choices can be asked for: language -> the reason to send. A line's own-language reason wins; a general one (too long, reads too fast) applies to every language. "Unsure" is about the English only. */
+	const choiceTargets = (s) => {
+		const rs = reasonsOf(s).filter((r) => r.reason !== 'Unsure');
+		const out = new Map();
+		for (const lang of langs) {
+			const r = rs.find((x) => x.lang === lang) || rs.find((x) => !x.lang);
+			if (r) out.set(lang, r.reason);
+		}
+		return out;
+	};
 
 	// ---- table
 	const tbody = h('tbody');
@@ -179,7 +194,8 @@ async function check(root, ctx) {
 		const tr = s.tr?.[lang] || null;
 		if (!t) {
 			notes.set(s.sid, "A line can't be empty.");
-			return drawTable();
+			drawTable();
+			return false;
 		}
 		if (t !== tr?.text) {
 			try {
@@ -195,6 +211,8 @@ async function check(root, ctx) {
 						// keep what the conflict gave us
 					}
 					notes.set(s.sid, 'This line was changed just now by someone else. Their version is shown; yours was not saved.');
+					drawTable();
+					return false;
 				} else {
 					s.tr = s.tr || {};
 					s.tr[lang] = Object.assign(tr || {}, { text: t, hash: await textHash(t), stale: false });
@@ -203,11 +221,105 @@ async function check(root, ctx) {
 			} catch (e) {
 				notes.set(s.sid, say(e));
 				if (e.code === 'locked' || e.code === 'wrong_state') ctx.refresh().catch(() => {});
-				return drawTable();
+				drawTable();
+				return false;
 			}
 		}
 		editing = null;
 		drawTable();
+		return true;
+	}
+
+	// ---- ready-made choices (0.6): the Worker's AI writes 2-3 whole candidate lines for one line and language
+	const choiceKey = (sid, lang) => `${sid}:${lang}`;
+	const isChoosing = (s, lang) => choosing?.sid === s.sid && choosing.lang === lang;
+	/** The next line after this one that has something to choose, as { sid, lang }. */
+	function nextChoice(s) {
+		for (const x of worth()) {
+			if (x.start <= s.start || x.sid === s.sid) continue;
+			const lang = [...choiceTargets(x).keys()][0];
+			if (lang) return { sid: x.sid, lang };
+		}
+		return null;
+	}
+	/** Put focus on a line's "Show choices" button (or its open panel), scrolled into view. */
+	function focusChoice(at) {
+		if (!at) return;
+		const el = tbody.querySelector(`[data-choose="${at.sid}:${at.lang}"]`);
+		el?.focus({ preventScroll: true });
+		el?.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+	}
+	async function showChoices(s, lang, problem) {
+		if (isChoosing(s, lang)) return closeChoices(s, lang);
+		choosing = { sid: s.sid, lang, status: 'loading', problem };
+		const mine = choosing;
+		drawTable();
+		try {
+			const data = await api('POST', `/jobs/${id}/options`, { sid: s.sid, lang, problem });
+			if (choosing !== mine) return; // closed or moved elsewhere meanwhile
+			Object.assign(mine, { status: 'ready', data });
+		} catch (e) {
+			if (choosing !== mine) return;
+			Object.assign(mine, { status: 'error', message: say(e) });
+			if (e.code === 'wrong_state' || e.code === 'locked') ctx.refresh().catch(() => {});
+		}
+		drawTable();
+		tbody.querySelector('.choices')?.focus({ preventScroll: true });
+	}
+	function closeChoices(s, lang) {
+		choosing = null;
+		drawTable();
+		focusChoice({ sid: s.sid, lang });
+	}
+	async function pickChoice(s, lang, text) {
+		const after = nextChoice(s);
+		if (!(await save(s, lang, text))) return; // save() shows why; the panel is still open
+		choosing = null;
+		drawTable();
+		focusChoice(after);
+	}
+	function keepChoice(s, lang) {
+		const after = nextChoice(s);
+		// Only the AI's own flags are answered by "keep": a missing or out-of-date translation still needs a person.
+		if (!reasonsOf(s).some((r) => r.lang)) {
+			kept.add(s.sid);
+			localStorage.setItem(`hb-kept-tr:${id}`, JSON.stringify([...kept]));
+		}
+		choosing = null;
+		drawTable();
+		focusChoice(after || { sid: s.sid, lang });
+	}
+	/** The row under a line that has its choices open. */
+	function choicesRow(s) {
+		const { lang, status, problem } = choosing;
+		// "Keep as it is" is for the AI's own flags; a missing or out-of-date translation can only be answered, so it says Close.
+		const canKeep = !!s.tr?.[lang] && !reasonsOf(s).some((r) => r.lang === lang);
+		const td = h('td', { colspan: 3 + langs.length, class: 'choices-cell' });
+		if (status === 'loading') td.append(h('p', { class: 'hint', role: 'status', text: 'Asking the AI for choices…' }));
+		else if (status === 'error') td.append(h('p', { class: 'warnline', role: 'alert', text: choosing.message }), h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn small', onclick: () => ((choosing = null), showChoices(s, lang, problem)) }, 'Try again'), h('button', { type: 'button', class: 'btn small ghost', onclick: () => closeChoices(s, lang) }, 'Close')));
+		else {
+			const d = choosing.data;
+			const name = LANG_NAME[lang];
+			const side = (x, pos, label) => x && [{ pos, label: `${label} · English`, text: x.en, lang: 'en', dir: 'ltr' }, x.tr ? { pos, label: `${label} · ${name}`, text: x.tr, lang: langTag(lang), dir: dirOf(lang) } : null].filter(Boolean);
+			const options = (d.options || []).filter((o) => typeof o === 'string' && o.trim() && o.trim() !== (d.current || '').trim());
+			td.append(
+				choicePanel({
+					label: `Choices for the ${name} of the line at ${fmt(s.start - t0)}`,
+					lines: [...(side(d.prev, 'before', 'Before') || []), { pos: 'before', label: 'English', text: d.line?.en ?? s.text, lang: 'en', dir: 'ltr', cls: 'strong' }, ...(side(d.next, 'after', 'After') || [])],
+					current: { text: d.current ?? '', label: name, lang: langTag(lang), dir: dirOf(lang) },
+					options,
+					lang: langTag(lang),
+					dir: dirOf(lang),
+					reason: d.reason || problem,
+					keepLabel: canKeep ? 'Keep as it is' : 'Close',
+					onPick: (text) => pickChoice(s, lang, text),
+					onKeep: () => (canKeep ? keepChoice(s, lang) : closeChoices(s, lang)),
+					onType: () => ((choosing = null), (editing = choiceKey(s.sid, lang)), drawTable()),
+					onClose: () => closeChoices(s, lang),
+				}),
+			);
+		}
+		return h('tr', { class: 'choices-row' }, td);
 	}
 
 	function drawTable() {
@@ -216,16 +328,29 @@ async function check(root, ctx) {
 		heading.replaceChildren('Worth a second look', h('span', { text: `${n} of ${speech().length} lines` }));
 		toggle.textContent = showAll ? `Only the ${n} lines worth a look` : 'See every line';
 		tbody.replaceChildren(
-			...rows.map((s) => {
+			...rows.flatMap((s) => {
 				const rs = reasonsOf(s);
-				return h(
+				const targets = choiceTargets(s);
+				const tr = h(
 					'tr',
 					{ class: rs.length && showAll ? 'hl' : '' },
 					h('td', { class: 'time', text: fmt(s.start - t0) }),
 					h('td', { lang: 'en' }, s.text, notes.has(s.sid) ? h('p', { class: 'warnline', role: 'alert', text: notes.get(s.sid) }) : null),
 					...langs.map((l) => cell(s, l)),
-					h('td', {}, h('div', { class: 'reasons' }, rs.map((r) => h('span', { class: 'tag' + (r.problem ? '' : ' check'), text: r.reason })))),
+					h(
+						'td',
+						{},
+						h('div', { class: 'reasons' }, rs.map((r) => h('span', { class: 'tag' + (r.problem ? '' : ' check'), text: r.reason }))),
+						[...targets].map(([lang, problem]) => {
+							const open = isChoosing(s, lang);
+							const busy = open && choosing.status === 'loading';
+							const b = h('button', { type: 'button', class: 'link choose', 'data-choose': choiceKey(s.sid, lang), 'aria-expanded': String(open), 'aria-label': `${open ? 'Hide' : 'Show'} choices for the ${LANG_NAME[lang]} of the line at ${fmt(s.start - t0)}`, disabled: busy || undefined }, busy ? 'Asking the AI for choices…' : open ? 'Hide choices' : langs.length > 1 ? `Show choices (${LANG_NAME[lang]})` : 'Show choices');
+							b.addEventListener('click', () => showChoices(s, lang, problem));
+							return b;
+						}),
+					),
 				);
+				return choosing?.sid === s.sid ? [tr, choicesRow(s)] : [tr];
 			}),
 		);
 		if (!rows.length) tbody.append(h('tr', {}, h('td', { colspan: 3 + langs.length, class: 'hint', text: 'Nothing was flagged. Open “See every line” to read it all.' })));

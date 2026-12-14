@@ -681,7 +681,9 @@ def transcribe_azure(jc, work, audio, vs):
     ACT.step(f"Azure wrote out the English in {A.fmt_secs(r.get('seconds') or 0)}")
 
 
-def stage_transcribing(jc, job, work):
+def stage_transcribing(jc, job, work, thin=False):
+    """thin (a 0.6 `transcribe` task): stop after asr_en.json is uploaded and say so; the Worker builds
+    the sentences and the span guess from it when it gets the report."""
     import service
     cache = Cache(work)
     if redo_of(job, "transcribing"):
@@ -716,6 +718,10 @@ def stage_transcribing(jc, job, work):
     cache.put("asr", ak, [work / "asr_en.json"])
     ACT.step("Sending the English to the website")
     jc.put_file("asr_en.json", work / "asr_en.json", "application/json")   # so another runner can resolve
+    if thin:
+        ACT.flush()
+        jc.report("transcribing", ok=True, data={"duration": meta["audio_sec"], "asr_sha": file_sha(work / "asr_en.json")})
+        return
     sents = service.make_sentences(work)
     span = service.guess_span(sents)
     got = jc.put_sentences([{"sid": s["sid"], "start": s["start"], "end": s["end"], "kind": s["kind"], "text": s["text"]}
@@ -1043,10 +1049,25 @@ def stage_rendering(jc, job, work):
         return
     rev = job["render_rev"]
     start, end = job["span_start"], job["span_end"]
+    rk = ckey("render", cues, job["style"], start, end, source_key(job), source_gen(Cache(work)))
+
+    def write_ass():
+        ass = work / f"render-r{rev}.ass"
+        ass.write_text(bilingual_ass.ass(cues, start, style=job["style"]), encoding="utf-8")
+        return ass
+    out = burn_render(jc, job, work, rev, start, end, rk, write_ass)
+    (work / f"render-r{rev}.cues.json").write_text(json.dumps(cues, ensure_ascii=False), encoding="utf-8")
+    ACT.flush()
+    jc.report("rendering", ok=True, data={"render": {"rev": rev, "name": out_name(job), "bytes": out.stat().st_size}})
+
+
+def burn_render(jc, job, work, rev, start, end, rk, write_ass):
+    """Burn start..end of the source with the .ass that write_ass() puts in the folder, unless an
+    earlier burn with the same render key (rk) is good. Returns the video's path."""
+    import bilingual_ass
     out = work / f"render-r{rev}.mp4"
     done = work / f"render-r{rev}.done"
     cache = Cache(work)
-    rk = ckey("render", cues, job["style"], start, end, source_key(job), source_gen(cache))
     if redo_of(job, "rendering"):
         ACT.step("Making the video again, as asked")
         cache.forget_render(rk)
@@ -1064,8 +1085,7 @@ def stage_rendering(jc, job, work):
             done.write_text(str(out.stat().st_size), encoding="utf-8")
             ACT.step(f"This text and look were made into a video earlier ({prev.name}): using it")
     src = None if render_is_good(out, done, end - start) else ensure_source(job, work, jc)
-    ass = work / f"render-r{rev}.ass"
-    ass.write_text(bilingual_ass.ass(cues, start, style=job["style"]), encoding="utf-8")
+    ass = write_ass()
     if src is not None:
         out.unlink(missing_ok=True)
         done.unlink(missing_ok=True)
@@ -1089,9 +1109,7 @@ def stage_rendering(jc, job, work):
     else:
         ACT.step("The video was already made earlier: using it")
     cache.put_render(rk, out)
-    (work / f"render-r{rev}.cues.json").write_text(json.dumps(cues, ensure_ascii=False), encoding="utf-8")
-    ACT.flush()
-    jc.report("rendering", ok=True, data={"render": {"rev": rev, "name": out_name(job), "bytes": out.stat().st_size}})
+    return out
 
 
 # ---------------------------------------------------------------- delivering
@@ -1305,6 +1323,157 @@ def stage_publishing(jc, job, work):
     jc.report("publishing", ok=True, data={"published_tracks": ids})
 
 
+# ---------------------------------------------------------------- tasks (0.6: a thin runner)
+# A 0.6 Worker's claim carries a task {kind, inputs: {name: artifact key}, params, outputs}: only labour
+# is done here; sentences, suspects, the AI check, translation, the cues, QA and the .ass files are the
+# Worker's. Without a task (an older Worker), main() runs the stage function for the job's state.
+
+def audio16k(work):
+    """sermon16k.wav as the float array mlx_whisper hears (a seam for tests)."""
+    from mlx_whisper.audio import load_audio
+    return load_audio(str(work / "sermon16k.wav"))
+
+
+def task_transcribe(jc, job, work, task):
+    stage_transcribing(jc, job, work, thin=True)
+
+
+def task_listen_again(jc, job, work, task):
+    """Re-hear params.windows with params.decoders and params.prompt; upload asr_alts.json (the contract in
+    src/pipeline/suspects.mjs): per window {a, b, heard: {decoder name: [[start, end, " word"], ...]}} with
+    absolute times, windows in the order sent, a decoder that failed simply missing."""
+    import asr_suspects
+    prm = task.get("params") or {}
+    wins = [{"a": float(w["a"]), "b": float(w["b"])} for w in prm.get("windows") or []]
+    decoders = [d for d in prm.get("decoders") or [] if d.get("name") and d.get("model")]
+    prompt = prm.get("prompt") or ""
+    cache = Cache(work)
+    out = work / "asr_alts.json"
+    if not wins or not decoders or not have_local_whisper():
+        if wins and decoders:
+            ACT.step("No Whisper on this computer to listen again: the AI check goes ahead without the second listen")
+        empty = work / "tmp-asr_alts.json"
+        empty.write_text(json.dumps({"windows": []}), encoding="utf-8")
+        jc.put_file("asr_alts.json", empty, "application/json")
+        empty.unlink(missing_ok=True)
+        ACT.flush()
+        jc.report("resolving", ok=True)
+        return
+    asr_f = ensure_asr(job, work, jc)
+    ak = ckey("alts", file_sha(asr_f), wins, decoders, prompt)
+    if redo_of(job, "resolving"):
+        cache.drop("alts")
+    if out.exists():
+        if cache.hit("alts", ak, [out]):
+            ACT.step("The second listen was already done on this computer: using it")
+        else:
+            cache.drop("alts")
+    if not out.exists():
+        usable = []
+        for d in decoders:
+            try:
+                ensure_model(d["model"])
+                usable.append(d)
+            except Exception as e:   # the second listen is a help, not a must
+                ACT.step(f"Not listening again with {d['name']}: {safe_message(e)}")
+        ensure_audio(job, work, jc)
+        audio = audio16k(work)
+        ACT.step(f"Listening again to {len(wins)} part{'s' if len(wins) != 1 else ''} of the sermon (names and Bible words)")
+        heard = [{"a": w["a"], "b": w["b"], "heard": {}} for w in wins]
+        with ticker(lambda s: (f"Listening again: {A.fmt_secs(s)} so far", None), every=30):
+            for d in usable:
+                for i, w in enumerate(wins):
+                    try:
+                        got = asr_suspects.rehear(audio, [{**w, "ids": [i]}], d["model"], prompt)
+                        words = got[i][1]
+                    except Exception as e:   # one window of one decoder: it is simply missing
+                        ACT.step(f"{d['name']} could not listen again at {A.fmt_secs(w['a'])}: {safe_message(e)}")
+                        continue
+                    heard[i]["heard"][d["name"]] = [[round(float(x[0]), 3), round(float(x[1]), 3), x[2]] for x in words]
+        tmp = work / "tmp-asr_alts.json"
+        tmp.write_text(json.dumps({"windows": heard}, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(out)
+        cache.put("alts", ak, [out])
+    jc.put_file("asr_alts.json", out, "application/json")
+    ACT.flush()
+    jc.report("resolving", ok=True)
+
+
+def task_preview(jc, job, work, task):
+    """The test pictures (params.frames burned with inputs.qa_ass), the 20-second clip (params.clip with
+    inputs.clip_ass) and the timing check (params.sync); the Worker already stored the text QA."""
+    import bilingual_ass, qa_bilingual
+    prm = task.get("params") or {}
+    ins = task.get("inputs") or {}
+    job = jc.export()["job"]
+    qa_ass, clip_ass = work / "qa.ass", work / "preview.ass"
+    jc.get_file(ins["qa_ass"], qa_ass)
+    jc.get_file(ins["clip_ass"], clip_ass)
+    src = ensure_source(job, work, jc)
+    ACT.step("Making sample pictures with the subtitles on")
+    with ticker(lambda s: (f"Making sample pictures: {A.fmt_secs(s)} so far", 0.2)):
+        sheets = qa_bilingual.frames_at(qa_ass, src, prm.get("frames") or [], work / "qa")
+    for i, sh in enumerate(sheets):
+        jc.put_file(f"qa/sheet_{i + 1}.jpg", sh, "image/jpeg")
+    t0, t1 = (prm.get("clip") or [0.0, 20.0])[:2]
+    clip = work / "preview-720p.mp4"
+    ACT.step("Making a 20-second test clip")
+    ACT.status("Making a 20-second test clip", 0.4)
+    bilingual_ass.burn(src, clip_ass, clip, t0, t1, height=720, bitrate="1500k")
+    jc.put_file("previews/test-720p.mp4", clip, "video/mp4")
+    sync_median = None
+    sample = prm.get("sync") or []
+    if os.environ.get("SUBS_SYNC_CHECK", "1") != "0" and sample:
+        wav = ensure_audio(job, work, jc)     # a missing wav is re-extracted, never a silent skip
+        ACT.step("Checking the subtitles line up with the speech")
+        ACT.status("Checking the timing", 0.7)
+        try:
+            scores = sorted(qa_bilingual.sync(sample, wav, len(sample)))
+            sync_median = scores[len(scores) // 2] if scores else None
+        except Exception as e:
+            raise RuntimeError(f"the sync check is on (SUBS_SYNC_CHECK=1) but could not run: {e}") from e
+    # The Worker merges data one level deep: send the whole qa it stored with what this adds.
+    qa = dict((job.get("data") or {}).get("qa") or {})
+    qa.update({"sheets": len(sheets), "sync_median": sync_median, "preview_at": t0})
+    if sync_median is not None and sync_median < 0.6:
+        # A warning, not an issue: no text edit fixes an offset, so it must not block Send.
+        qa["warnings"] = (list(qa.get("warnings") or []) + [f"sync: only {sync_median:.0%} of sampled cues' English is heard under them (offset problem?)"])[:200]
+    ACT.flush()
+    jc.report("building", ok=True, data={"qa": qa})
+
+
+def task_burn(jc, job, work, task):
+    """The whole video with inputs.ass burned over params.start..params.end."""
+    prm = task.get("params") or {}
+    job = jc.export()["job"]
+    rev = prm.get("rev", job["render_rev"])
+    start, end = prm.get("start", job["span_start"]), prm.get("end", job["span_end"])
+    ass = work / f"render-r{rev}.ass"
+    jc.get_file(task["inputs"]["ass"], ass)
+    rk = ckey("render", file_sha(ass), start, end, source_key(job), source_gen(Cache(work)))
+    out = burn_render(jc, job, work, rev, start, end, rk, lambda: ass)
+    ACT.flush()
+    jc.report("rendering", ok=True, data={"render": {"rev": rev, "name": out_name(job), "bytes": out.stat().st_size}})
+
+
+TASKS = {
+    "fetch": lambda jc, job, work, task: stage_fetching(jc, job, work),
+    "transcribe": task_transcribe,
+    "listen_again": task_listen_again,
+    "preview": task_preview,
+    "burn": task_burn,
+    "deliver": lambda jc, job, work, task: stage_delivering(jc, job, work),
+    "publish": lambda jc, job, work, task: stage_publishing(jc, job, work),
+}
+
+
+def run_task(jc, job, work, task):
+    fn = TASKS.get(task.get("kind"))
+    if not fn:
+        raise RuntimeError(f"this runner does not know the task {task.get('kind')!r}: it needs updating")
+    fn(jc, job, work, task)
+
+
 STAGES = {k[6:]: v for k, v in globals().items() if k.startswith("stage_")}
 
 
@@ -1316,6 +1485,7 @@ def main():
     ap.add_argument("--base", required=True)
     ap.add_argument("--name", required=True)
     ap.add_argument("--workdir", required=True)
+    ap.add_argument("--task", help="task.json the daemon wrote from the claim (0.6 Worker); without it the stage runs as before")
     a = ap.parse_args()
     if not localfiles.JOB_ID.fullmatch(a.job_id):
         sys.exit("bad job id")
@@ -1327,7 +1497,11 @@ def main():
     try:
         job = jc.export()["job"]
         ACT.title = job.get("title")
-        STAGES[a.stage](jc, job, work)
+        task = json.loads(pathlib.Path(a.task).read_text(encoding="utf-8")) if a.task else None
+        if task:
+            run_task(jc, job, work, task)
+        else:
+            STAGES[a.stage](jc, job, work)
     except StaleEpoch:
         print("lease lost; stopping")
         sys.exit(3)

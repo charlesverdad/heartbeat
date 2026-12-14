@@ -45,6 +45,97 @@ function highlight(text, unsure, query) {
 	return out;
 }
 
+/**
+ * A candidate line with the words that differ from the current line marked. Words (or single Han
+ * characters, which have no spaces) are matched by their longest common run; anything else is "changed".
+ * Too long to compare cheaply: shown plain.
+ */
+export function diffParts(current, candidate) {
+	const tok = (t) => t.match(/\p{Script=Han}|[^\s\p{Script=Han}]+|\s+/gu) || [];
+	const a = tok(current);
+	const b = tok(candidate);
+	if (a.length * b.length > 40000) return [candidate];
+	// lcs[i][j]: how many tokens a[i..] and b[j..] share in order.
+	const lcs = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0));
+	for (let i = a.length - 1; i >= 0; i--) for (let j = b.length - 1; j >= 0; j--) lcs[i][j] = a[i] === b[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+	const out = [];
+	const push = (t, changed) => {
+		const last = out[out.length - 1];
+		if (last && last.changed === changed) last.t += t;
+		else out.push({ t, changed });
+	};
+	let i = 0;
+	let j = 0;
+	while (j < b.length) {
+		if (i < a.length && a[i] === b[j]) (push(b[j], false), i++, j++);
+		else if (i < a.length && lcs[i + 1][j] >= lcs[i][j + 1]) i++;
+		else (push(b[j], !/^\s+$/.test(b[j])), j++);
+	}
+	return out.map((p) => (p.changed ? h('mark', { class: 'chg' }, p.t) : p.t));
+}
+
+/**
+ * "Ready-made choices" for one line that needs a look, shared by the English check and the
+ * translation check: the line in context (muted), the current text, up to three whole candidate
+ * lines as big A / B / C buttons with the changed words marked, a one-line reason, "Keep as it is"
+ * and typing as the way out. Keys A/B/C choose, K keeps, Esc closes, while focus is in the panel.
+ * `lines` is [{pos: 'before'|'after', label, text, lang, dir}] (the previous and next line), `current` {text, lang, dir}.
+ * Callbacks may be async; the panel shows `busy` while one runs so a click can't go twice.
+ */
+export function choicePanel({ label, lines: around = [], current, options, reason, lang, dir, onPick, onKeep, onType, onClose, keepLabel = 'Keep as it is', extra }) {
+	const LETTERS = ['A', 'B', 'C'];
+	const cands = options.slice(0, 3);
+	const ctxLine = (c) => h('p', { class: 'ctx' + (c.cls ? ' ' + c.cls : ''), lang: c.lang, dir: c.dir }, h('span', { class: 'ctx-label', text: c.label }), ' ', c.text);
+	const btns = cands.map((text, i) => {
+		const b = h(
+			'button',
+			{ type: 'button', class: 'choice', 'data-key': LETTERS[i], lang, dir, 'aria-label': `Choice ${LETTERS[i]}: ${text}` },
+			h('span', { class: 'key', 'aria-hidden': 'true', text: LETTERS[i] }),
+			h('span', { class: 'txt' }, diffParts(current.text || '', text)),
+		);
+		b.addEventListener('click', () => run(() => onPick(text)));
+		return b;
+	});
+	const keep = h('button', { type: 'button', class: 'btn ghost', 'data-key': 'K', 'aria-label': `${keepLabel} (K)` }, keepLabel);
+	keep.addEventListener('click', () => run(onKeep));
+	const type = h('button', { type: 'button', class: 'btn' }, 'Type it');
+	type.addEventListener('click', () => run(onType));
+	const everything = [...btns, keep, type];
+	let busy = false;
+	async function run(fn) {
+		if (busy) return;
+		busy = true;
+		for (const b of everything) b.disabled = true;
+		try {
+			await fn();
+		} finally {
+			// The caller usually redraws and this panel goes away; if it stays (a failed save), let it be used again.
+			busy = false;
+			for (const b of everything) b.disabled = false;
+		}
+	}
+	const el = h(
+		'div',
+		{ class: 'choices', role: 'group', tabindex: '-1', 'aria-label': label },
+		around.filter((c) => c.pos === 'before').map(ctxLine),
+		h('p', { class: 'cur', lang: current.lang, dir: current.dir }, h('span', { class: 'ctx-label', text: current.label || 'Now' }), ' ', current.text || h('i', { text: '(nothing yet)' })),
+		around.filter((c) => c.pos === 'after').map(ctxLine),
+		h('div', { class: 'choice-list' }, btns),
+		reason ? h('p', { class: 'why', text: reason }) : null,
+		extra || null,
+		h('div', { class: 'row' }, keep, type, h('span', { class: 'hint', text: `${cands.map((_, i) => LETTERS[i]).join(', ')} choose · K keeps · Esc closes` })),
+	);
+	el.addEventListener('keydown', (e) => {
+		if (e.ctrlKey || e.metaKey || e.altKey || /^(TEXTAREA|INPUT)$/.test(e.target.tagName)) return;
+		const k = e.key.length === 1 ? e.key.toUpperCase() : e.key;
+		const i = LETTERS.indexOf(k);
+		if (i >= 0 && i < btns.length) (e.preventDefault(), btns[i].click());
+		else if (k === 'K') (e.preventDefault(), keep.click());
+		else if (k === 'Escape') (e.preventDefault(), e.stopPropagation(), onClose?.());
+	});
+	return el;
+}
+
 const load = (k, d) => {
 	try {
 		return JSON.parse(localStorage.getItem(k)) ?? d;
@@ -300,6 +391,30 @@ export async function mountEnglish(root, ctx) {
 		);
 	}
 
+	/** The speech lines just before and after, to read a line in its place. */
+	function neighbours(s) {
+		const ls = lines().filter((x) => x.kind === 'speech');
+		const i = ls.findIndex((x) => x.sid === s.sid);
+		return { prev: i > 0 ? ls[i - 1] : null, next: i >= 0 ? ls[i + 1] || null : null };
+	}
+	/** The next line that needs a look after this one (taken before a save changes what needs a look). */
+	const nextLook = (s) => looks().find((x) => x.start > s.start && x.sid !== s.sid)?.sid ?? null;
+	/** Open that line's choices and put focus in them, so the next A/B/C is one key away. */
+	function goTo(sid) {
+		if (!sid) return;
+		expanded.add(sid);
+		if (!rows.has(sid)) return;
+		redraw(sid);
+		const li = rows.get(sid);
+		li?.querySelector('.choices')?.focus({ preventScroll: true });
+		li?.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+	}
+	/** Esc: fold the panel away where it can be folded; on the short list, back to the line itself. */
+	function closeChoices(s) {
+		if (expanded.delete(s.sid) && filter !== 'look' && filter !== 'unsure') redraw(s.sid);
+		rows.get(s.sid)?.querySelector('.text')?.focus();
+	}
+
 	function fixPanel(s) {
 		const sug = suggestionOf(s);
 		const g = s.suggest || {};
@@ -310,10 +425,37 @@ export async function mountEnglish(root, ctx) {
 		const shown = diff ? diff.replace : sug;
 		const use = async (text) => {
 			bump(s);
+			const after = nextLook(s);
 			if (offer && every.checked && text === sug && (await previewEverywhere(diff.find, diff.replace))) return; // cancelled: just this line
-			if (await sendEdit(s, 'en', text)) expanded.delete(s.sid);
+			const ok = await sendEdit(s, 'en', text);
+			if (ok) expanded.delete(s.sid);
 			redraw(s.sid);
+			if (ok) goTo(after);
 		};
+		// 0.6: whole candidate lines, suggestion first. Old jobs have none: the single-suggestion panel below.
+		const picks = [sug, ...(g.options || [])].filter((o) => typeof o === 'string').map((o) => o.trim()).filter((o, i, all) => o && o !== s.text.trim() && all.indexOf(o) === i);
+		if ((g.options || []).length && picks.length) {
+			const at = fmt(s.start - t0);
+			const near = neighbours(s);
+			return choicePanel({
+				label: `Choices for the line at ${at}`,
+				lines: [near.prev && { pos: 'before', label: 'Before', text: near.prev.text }, near.next && { pos: 'after', label: 'After', text: near.next.text }].filter(Boolean),
+				current: { text: s.text, label: 'Now' },
+				options: picks,
+				reason: g.reason || g.why,
+				lang: 'en',
+				onPick: use,
+				onKeep: async () => {
+					const after = nextLook(s);
+					keep(s);
+					goTo(after);
+				},
+				onType: () => startEdit(s),
+				onClose: () => closeChoices(s),
+				// Only the suggestion (A, when it is one of the choices) can go everywhere; B and C are this line.
+				extra: offer && picks[0] === sug ? h('label', { class: 'check' }, every, h('span', { text: `If I pick A, also look at the other ${n - 1} ${n === 2 ? 'place' : 'places'} with “${diff.find}”` })) : null,
+			});
+		}
 		const opts = (g.options || []).filter((o) => typeof o === 'string' && o.trim() && o.trim() !== sug && o.trim() !== s.text.trim()).slice(0, 2);
 		return h(
 			'div',

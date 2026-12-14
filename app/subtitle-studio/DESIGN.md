@@ -783,3 +783,81 @@ On job 418bd5c8 five one-line AI suggestions ("can"→"can't", "are"→"aren't",
 
 - **A line the model will not translate** ("Right?" on job 418bd5c8): the missing lines are asked for again one by one with an explicit instruction (`ONE_LINE` in `zh_subs/provider.py`; more than 10 missing → the part again). Still missing: the stage finishes, reports `untranslated`, and the translation check shows "No Chinese translation yet — please type one". The person types it (an edit with `base_hash: ''`); Send stays blocked until every line has one.
 - **Speed.** Parts of about 200 lines, split evenly so the 4 slots run in whole rounds; languages and parts run together in one pool of 4 (the Worker's per-job cap, `LLM_MAX_INFLIGHT`, is 4; budget reservations unchanged). Reasoning effort per call kind: translate medium, resolve low. Measured with a fake upstream timed like production (10 s + 0.3 s a line): 854 lines × 2 languages took 13.2 min before (80-line parts one after another) and 2.7 min now. Reaching 2 min needs 6 in flight or a faster model.
+
+
+## 0.6: a thin runner, the thinking online (plan; decided by Charles 2026-12-13, details by Opus-5.5)
+
+Charles: "I don't want to keep updating the dmg. It should just do manual labour like downloading video and transcribing. Other logic stays online." And: "I prefer the suggestions you give me in the translation skill, where there are already choices."
+
+**What the church computer still does (labour).** These are generic *tasks*, each with inputs and outputs that are artifacts in R2:
+- `fetch`: download the source, check it, extract the audio and frames.
+- `transcribe`: Whisper, or Azure through the Worker. Output: `asr_en.json`.
+- `listen_again`: re-hear the time spans the server names with the second-listen models. Output: `asr_alts.json`.
+- `burn`: ffmpeg with the `.ass` file the server wrote. Output: the finished video.
+- `deliver`: save the video locally or upload it.
+
+The local cache stays, keyed by task and inputs. A new kind of thinking never needs a new runner. A new kind of labour does, and is rare.
+
+**What moves to the Worker.**
+- Sentences and the span guess.
+- Choosing the suspects, from the word probabilities in `asr_en.json`.
+- The AI check (resolve) with its keep/fix/ask rules.
+- Translation: chunks, parallel calls, retries one by one, `opencc-js` s2tw plus the 裡 fix-up. A parity test against Python s2tw runs on our corpus.
+- Building the cues, QA, and the ASS file (a port of `bilingual_ass`).
+- Using the word list.
+
+Each port is checked against the Python on the same fixtures, generated from `youtube/zh_subs`.
+
+**How long server work runs: Cloudflare Workflows** (decided by Opus-5.5; limits read 2026-12-13):
+- Wall time per step is unlimited. CPU time is 30 s per step by default, up to 5 min, and waiting on a fetch costs no CPU.
+- Steps retry on their own (default 5 times, exponential backoff, 10-minute timeout per attempt).
+- A step's output can be up to 1 MiB, and an instance can make 10,000 subrequests.
+- Steps can run side by side (`Promise.all` of `step.do`), which keeps the 4 calls in flight.
+- Queues + a Durable Object would mean writing the retries and state ourselves, and a consumer only gets 15 min of wall time.
+
+How it is wired:
+- The Workflow class (`src/flow.mjs`) is thin. Each step calls a plain function in `src/server/*.mjs` with the job id and epoch. Those functions are what the tests run, with no Workflow involved.
+- The server holds the lease (`runner = 'server'`) and fences its writes by epoch, like a runner. A go back or cancel bumps the epoch, so the instance's next write fails and it stops.
+- The hourly cron restarts a server stage whose lease ran out (an instance lost or errored).
+
+The server writes the stage's progress and activity lines.
+
+**Runner protocol.**
+- `claim` returns `{task: {kind, inputs: {name: r2key|url}, params, outputs: [names]}}`. The runner fetches the inputs, does the labour, uploads the outputs, and reports. Stage names and states stay as they are. The Worker maps each runner state to a task kind.
+- A runner older than 0.6 still claims stages as before until `min_version` is raised. Both paths are tested.
+
+**The runner updates itself.**
+- The app bundles Python, ffmpeg, the Swift shell, and a *payload* of runner code.
+- The Worker serves `GET /api/runner/payload` with `{version, sha256, url}`, which comes from `RUNNER_PAYLOAD` in R2.
+- Between tasks, the daemon downloads the payload, checks its sha256, unpacks it into `payload/<version>`, and re-executes itself.
+- A bad payload (one whose self-test fails) falls back to the bundled one.
+- The .dmg changes only for the shell, Python, or ffmpeg.
+
+**Choices for "Needs a look"** (the format of the sermon-*-subtitles skills and `ASR_RESOLVER_BRIEF.md`):
+- Each item shows the line with the previous and next line, 2–3 complete candidate lines as buttons A/B/C, a one-line reason, and "Keep as it is". Typing is the fallback.
+- The resolver and the translation check ask the model for `options` (full lines) and `reason`.
+- Translation "needs a look" items are QA flags and lines with no translation. They get options from the model the same way, asked on demand when the person opens the item, so a translation that needs no look costs nothing.
+
+**Slices.** Each slice has its own tests and commit:
+1. Ports plus parity tests.
+2. The server engine plus the Workflow.
+3. Task protocol in the runner and the Worker.
+4. Payload self-update.
+5. The choices UI and prompts.
+6. Docs and the PR.
+
+### 0.6 as built (decided by Opus-5.5, 2026-12-13; for Charles to acknowledge)
+
+- **A switch, not two protocols at once.** `THIN_RUNNER` ("0" by default) moves the thinking to the Worker. It is turned on together with `MIN_RUNNER_VERSION` 0.6.0. With it off, everything works as it does in 0.5.2, and the tests cover both modes.
+- **Phases instead of new states.** The pages and the progress bar keep their stages. `resolving` and `building` each have two holders, recorded in `data.phase` (`store.PHASES`):
+  - `resolving`: the church computer listens again (`listen`), then the Worker asks the AI (`think`).
+  - `building`: the Worker builds the cues, the QA and the `.ass` (`think`), then the church computer makes the test pictures (`preview`).
+  - When a holder reports done on the first phase, the stage passes to the other holder.
+  - "Run the AI check again" starts at `think`, because the second listen is kept from the first time. Going back clears the phase.
+- **The server is a holder like any runner.** It holds the job as `runner = 'server'` with a new epoch and a 20-minute lease that it renews at every step. All its writes go through the same fenced store functions. `kick()` claims server work after any write request and from the hourly cron. The cron also restarts a stage whose Workflow instance died, which it detects by the lease running out.
+- **Who builds what.**
+  - The sentences are built from `asr_en.json` when the runner reports transcribing done. The Worker also keeps `sentences.json`, with the word probabilities, for the second listen.
+  - The render `.ass` is written, after the text check, when a runner claims the burn. If the check finds problems, the job goes back to the check screen.
+- **s2tw.** The JS uses opencc-js 1.4.2, which is OpenCC 1.1's dictionaries. It differs from the Python runner's `opencc-python-reimplemented` on 0.37% of 17,214 corpus lines. Every difference is a single newer-OpenCC character choice: 象/像, 周/週, 里/裡, 髮/發, 託/托, 只/隻, 黴/霉 and 伙/夥. It also fixes a Python mistake (不斷髮生). The parity test allows exactly these pairs.
+- **Translation choices are asked for on demand.** `POST /jobs/:id/options` is fenced by the job still being in the check state at the same revision. Each answer is kept in R2 keyed by (line, language, English hash, translation hash), so opening the same item again costs nothing.
+- **Runner payload.** The runner code is published as `runner-payload/<version>.tar.gz` plus `manifest.json` in R2, using the two commands that `runner/make_payload.py` prints. To release runner code, bump `daemon.VERSION`, build, and publish. Runners take the new code between tasks.

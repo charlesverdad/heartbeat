@@ -41,7 +41,7 @@ VERSION="$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' runner/daemon.py)"
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "cannot read VERSION from runner/daemon.py" >&2; exit 1; }
 
 # What the runner imports from the repo. check_imports below fails the build if this list drifts.
-RUNNER_FILES=(client.py daemon.py stages.py redact.py localfiles.py activity.py stagecache.py)
+RUNNER_FILES=(client.py daemon.py stages.py redact.py localfiles.py payload.py activity.py stagecache.py)
 ZH_FILES=(service.py asr.py asr_suspects.py filter_song.py sentences.py provider.py bilingual_ass.py
 	build_bilingual.py build_srt.py cjk.py fa.py latin.py qa_bilingual.py to_traditional.py fetch_fonts.py
 	TRANSLATION_BRIEF.md TRANSLATION_BRIEF_fa.md ASR_RESOLVER_BRIEF.md glossary_zh.json glossary_fa.json asr_vocab.txt)

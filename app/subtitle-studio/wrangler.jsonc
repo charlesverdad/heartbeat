@@ -4,7 +4,7 @@
 // terraform/subtitle-studio; deploy.sh fills the ids and vars from tofu output.
 {
 	"name": "hb-subtitle-studio",
-	"main": "src/worker.mjs",
+	"main": "src/entry.mjs",
 	"compatibility_date": "2026-12-01",
 	"workers_dev": false,
 	"routes": [{ "pattern": "live-translate.heartbeatchurch.com.au/video*", "zone_name": "heartbeatchurch.com.au" }],
@@ -14,11 +14,16 @@
 	"assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": true, "html_handling": "none", "not_found_handling": "none" },
 	"d1_databases": [{ "binding": "DB", "database_name": "hb-subtitle-studio", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }],
 	"r2_buckets": [{ "binding": "MEDIA", "bucket_name": "hb-subtitle-studio" }],
+	// 0.6: one Workflow instance per server stage (src/flow.mjs); started by src/server/engine.mjs kick().
+	"workflows": [{ "name": "hb-subtitle-stages", "binding": "STAGE_FLOW", "class_name": "StageFlow" }],
 	"vars": {
 		"ACCESS_TEAM_DOMAIN": "",
 		"ACCESS_AUD": "",
 		// Runners older than this are refused work (bump when the runner protocol changes).
 		"MIN_RUNNER_VERSION": "0.4.0",
+		// 0.6 thin runner: "1" moves the AI check, translation and building to the Worker and hands runners
+		// tasks. Turn it on together with MIN_RUNNER_VERSION 0.6.0 (a 0.5 runner would run them itself).
+		"THIN_RUNNER": "0",
 		// Translation goes through the Worker: it holds the Azure OpenAI key as the secret
 		// AZURE_OPENAI_KEY (deploy.sh --secret), the church computer holds none.
 		"AZURE_OPENAI_ENDPOINT": "https://hb-live-translate-oai.openai.azure.com/",
