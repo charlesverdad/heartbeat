@@ -847,6 +847,22 @@ Decided by Opus 5.5, for Charles's request to "only correct a few" lines:
 - `test/bench/replay.mjs` replays a night's logged lines through prompt × model variants; it found gpt-4.1-mini "fixes" nonsense by inventing plausible words ("Star Wars" → "the cross"). Require sound-alike fixes.
 - A "drop" answer must be guarded in code (≤15 words): merged fragments put real speech in the same unit, and the model dropped a whole prayer once.
 - The repo is public: names of congregants (memorials, prayer requests) go in the console's notes / extra words, never in code, prompts, tests or commit messages.
+## PTW course: Korean soft subs, session 07 (2026-11-20)
+
+- Fast path for a Korean-only soft-sub track: split `sentences_marked.json` into 2 batches, give 2 Sonnet agents `ko/TRANSLATION_BRIEF_ko.md` (about 1 min each), run `ptw-course/ko/build_ko_srt.py`, then `ffmpeg -c copy -c:s mov_text -metadata:s:s:0 language=kor`. The whole job takes about 5 minutes.
+- Sonnet quotes 개역개정 from memory with small slips (John 15:5 clause order). Spot-check flagged scripture ids.
+
+## Sermon blog backfill (2026-11-26, 15/11 + 22/11)
+
+- **If the Farsi/zh subtitle pipeline already ran for a Sunday, skip Whisper.** `youtube/work/<video_id or date-prerec>/sentences_edited.json` holds human-reviewed English ASR (`sentences[].start/text`, plus `sermon_span` when cut from a full stream). Export it to `youtube/transcripts/` and write from that; it's cleaner than a fresh transcription.
+- **Pre-recorded sermons played into the stream: find the offset by audio cross-correlation.** Download the stream audio (HLS `-f 234`), decode both to 2 kHz mono f32 with ffmpeg, FFT-correlate a 40 s slice of the prerec against the stream; the peak is unambiguous (22/11: prerec t=0 at 2469 s). Script pattern lives in this session's scratchpad `xcorr.py`, about 15 lines of numpy.
+- **Inside nix-shell, `sed -i ''` is GNU sed and fails.** Use `perl -pi -e` for in-place edits.
+
+## Shepherd Sunday 29/11/2026 (Sydney + Gold Coast, Mark 8:27-38)
+
+- **The per-campus stream titles now include the date, so finding a Sunday is a single `list-channel` per channel.** Sydney `NRmrNsxXC9g` (Charles), Gold Coast `trzdsW-TSoQ` (Jessie Kim). Both preached on the same passage from different verses (v29 / v32-34), so each Codex spec named the sibling's angle as off-limits and both posts came out distinct.
+- **Shepherd testimonies are full of names of private people** (friends, babies in videos, someone who was healed). The spec listed them as LEAVE OUT and Codex obeyed. Write that list before dispatching.
+- **A small scratch script calling `mlx_whisper.transcribe(language="en", condition_on_previous_text=False)` on HLS `-f 234` audio** took about 10 minutes for both services back to back. Drop empty lines before reading, because Whisper emits hundreds of blank segments over music.
 
 ## Hebrews coffee app (app/coffee, 2026-12-06)
 - **Pages + Functions + D1 for a small tool:** `functions/` next to `dist/` plus a `wrangler.jsonc` with `pages_build_output_dir` gives `/api` on the same Pages project; `env.preview` in that file binds a separate D1 for branch previews. D1s and the domain live in `terraform/coffee`; `pages secret put --env production|preview` for secrets. The cloudflare v5 provider shows perpetual in-place drift on `cloudflare_d1_database` (file_size, num_tables, version): harmless.
@@ -941,3 +957,19 @@ Decided by Opus 5.5, for Charles's request to "only correct a few" lines:
 - Write server stages as plain functions over a step object with do(name, [opts], fn); the Workflow passes its step, tests pass an inline one. Return only plain JSON from steps (1 MiB cap).
 - opencc-js s2tw is not byte-identical to opencc-python-reimplemented (older dictionaries): ~0.4% of lines differ by one newer-OpenCC character (象/像, 周/週).
 - python3 -c with JS template literals inside double quotes: the shell expands ${id} to empty and the replace silently misses. Write patch scripts to files and assert every replacement count.
+## Memorial sermon, 2026-12-06 (Sydney, rQ-vYOK5-CQ, John 11)
+
+- **Charles widened the cut to "from when Pastor Josh goes up all the way to the end"**: 30:18 (his announcements, incl. funeral updates) through the benediction, not just the preaching.
+- **Split layout headroom check:** Josh's head tops out at 17-25% of frame height in close-ups, scripture slides start at 28-31%; only announcement slides put titles in the top 15%. Farsi-on-top stays the right call.
+- **`make_editor.py --fetch` re-downloads audio from YouTube even when `<ID>.audio.m4a` exists.** Build `<ID>.review.m4a` locally first (32k mono, +faststart) and it skips the fetch.
+- **rclone to the shared drive can loop on chunk retries silently.** With `--drive-chunk-size 256M` and no logging it pushed ~26 GB in 47 min without finishing a 959 MB file. `--drive-chunk-size 64M --retries 3 --stats 20s -v --log-file` finished in 9 min (2.7 GiB on the wire). Always run uploads with a log; check `nettop -P -J bytes_out` if one seems slow.
+- Resolver + one human pass: Charles changed only one line (worship leader "Herron", now in asr_vocab.txt).
+
+## Farsi + zh-Hant burn, 2026-12-13 (Sydney, T2gyxvhC2T4, John 10)
+
+- **`prepare.py` can die with "Sign in to confirm you're not a bot" while `yt-dlp --js-runtimes node -N 8 -f 140` works.** Download `<ID>.audio.m4a` by hand, then run `prepare.py --start 0 --keep-audio`; it reuses the file.
+- **Video for the burn:** `-f 'bv[height=1080][vcodec^=avc1]'` (about 500 MB for 105 min), then mux with the m4a (`-c copy`) into `<ID>.source1080.mp4`. Delete the video-only copy afterwards; the disk had only 5 GB free by the end.
+- **Two translator agents, two batches each, per language** (zh first, then fa) stays within the 2-agent limit and took about 5 min per pair. Agents that run side by side can't see each other's term choices: reconcile key terms afterwards (价值感 vs 价值, موضوع سال vs شعار سال).
+- **Slides confirm names.** The contact sheets showed "Christine Nguyen" and "Clontarf Beach" on screen; check slides before asking the reviewer.
+- With the resolver pass, Charles changed 3 of 787 lines (Yohan, Jenny, one garbled joke). Cut was again "Josh takes the stage" (36:27) through the benediction.
+- **The silent rclone chunk loop is a Drive API quota.** With `-v` the log showed nothing for 25 min (3.4 GiB sent for 871 MB), then `403 Quota exceeded ... Requests per minute`; attempt 2 succeeded in 6 min. Leave it running; it finishes.
