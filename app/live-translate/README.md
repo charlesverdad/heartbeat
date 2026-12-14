@@ -51,6 +51,16 @@ desk aux / webcam mic ─► operator page (Chrome on the FreeShow Mac mini)
   the meeting's caption API token under *Zoom captions* to show the translation inside Zoom (relayed by `/api/zoom`).
   Use the `online` room. Steps in the guide (`/guide#zoom`).
 
+- **Two languages from the front** (e.g. English and Vietnamese at a funeral): *Languages to offer › Who speaks at the
+  front › English and <first language>*. Azure detects each sentence's language (continuous language ID over English
+  and the first ticked language) from the room's normal input. Phones show every line in the reader's language (a
+  sentence in that language as said, the rest translated). The projector/livestream overlay shows each line in the
+  language it was not spoken in (a line carries `src`, so the FreeShow overlay link does not change; `pair=0` turns
+  this off), with what was said underneath when "English underneath" is on. The custom English speech model is not
+  used while detecting (the phrase list still is), and lines in the other language skip the AI correction. The
+  Sunday console switches it back to English only 36 hours after it was chosen. Advanced › Zoom › Two-way is the
+  same setting, plus the Zoom-window capture for headphones.
+
 A guide for the FreeShow side, with screenshots, is served at `/guide`. Each room has an importable FreeShow overlay at
 `/freeshow/<room>.fsoverlay` (Import → More options → Overlay); it takes the same options as `/o/<room>`.
 

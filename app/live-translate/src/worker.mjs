@@ -37,7 +37,7 @@ const SECURITY_HEADERS = {
 	'Referrer-Policy': 'no-referrer',
 };
 
-const OVERLAY_OPTIONS = { lang: /^(vi|fa|zh-Hant|en)$/, lines: /^[1-6]$/, size: /^(?:[2-9]\d|1[0-5]\d|160)$/, pos: /^(top|bottom)$/, bg: /^[01]$/, en: /^[01]$/, interim: /^[01]$/, hold: /^\d{1,3}$/ };
+const OVERLAY_OPTIONS = { lang: /^(vi|fa|zh-Hant|en)$/, lines: /^[1-6]$/, size: /^(?:[2-9]\d|1[0-5]\d|160)$/, pos: /^(top|bottom)$/, bg: /^[01]$/, en: /^[01]$/, interim: /^[01]$/, pair: /^[01]$/, hold: /^\d{1,3}$/ };
 
 /** FreeShow overlay (plain-JSON .fsoverlay): one Website item covering the slide, pointing at /o/<room>. */
 export function freeshowOverlay(url, room) {

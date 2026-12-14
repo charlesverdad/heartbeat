@@ -108,6 +108,18 @@ export class CaptionFlow {
 		this.frozen = [];
 	}
 
+	/**
+	 * The language changes (two-way: the other side speaks): the words so far keep their line and the new language
+	 * starts on a line of its own, so no line mixes the two. A live sentence of the old language is dropped.
+	 */
+	breakLine() {
+		this.clearInterim();
+		if (!this.tail.length) return;
+		this.committed.push(this.tail);
+		this.tail = [];
+		if (this.committed.length > this.keep) this.dropped += this.committed.splice(0, this.committed.length - this.keep).length;
+	}
+
 	/** The running number of the first of the newest n display lines: when it goes up, the lines scrolled up. */
 	first(n) {
 		const open = wrapTokens(this.tail.concat(this.frozen, this.interim), this.maxChars, this.spaced).length;

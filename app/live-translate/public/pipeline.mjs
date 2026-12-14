@@ -92,6 +92,50 @@ export function splitLong(en, tr, maxWords = 30) {
 	return parts.map(({ en: e, tr: t }) => ({ en: e, tr: t }));
 }
 
+// ---------------------------------------------------------------- two-way (English and one other language spoken)
+// Azure tells the two apart sentence by sentence. Spoken Chinese is recognised as Mandarin (zh-CN); its text is then
+// converted by the translation to Traditional.
+export const SPOKEN = { vi: 'vi-VN', fa: 'fa-IR', 'zh-Hant': 'zh-CN' };
+
+/**
+ * One Azure result as { en, tr, src }. `text` is what was recognised, `said` the locale Azure detected ('' when it
+ * was not asked to detect), `get(lang)` a translation ('' when missing), `pair` the language told apart from English
+ * (null: one-way), `targets` the translation languages the recogniser runs.
+ * For a sentence spoken in the pair language, `en` is its English translation and tr[pair] what was said; the other
+ * targets (say Farsi) are Azure's translations from the detected language.
+ */
+export function shapeHeard({ text, said = '', get, pair = null, targets = [] }) {
+	const tr = {};
+	for (const lang of targets) {
+		const s = get(lang);
+		if (s) tr[lang] = s;
+	}
+	// Only the pair's own locale counts as the other side: anything else Azure reports ('Unknown', '') is English.
+	const other = pair && SPOKEN[pair] && said.toLowerCase().startsWith(SPOKEN[pair].slice(0, 2).toLowerCase());
+	if (!other) return { en: text, tr, src: 'en' };
+	// Chinese is heard as Simplified: keep the translation's Traditional text when there is one.
+	if (pair !== 'zh-Hant' || !tr[pair]) tr[pair] = text;
+	return { en: get('en') || '', tr, src: pair };
+}
+
+/** The translation languages a recogniser asks Azure for: English too in two-way, for the other side's sentences. */
+export function recognizerTargets(live, twoWay) {
+	return twoWay ? ['en', ...live.filter((l) => l !== 'en')] : [...live];
+}
+
+/**
+ * The offered languages that need translating now (Azure and the AI both cost per language): those someone is
+ * reading. Everything while a viewer has not said (an old page), with "always" or "caption anyway" on, or before the
+ * room has told us. `keepFirst`: Zoom's language, and in two-way the language spoken back, are always needed.
+ */
+export function wantedLangs({ offered, langCounts = null, viewers = null, force = false, always = false, keepFirst = false }) {
+	if (!langCounts || force || always) return offered;
+	const said = Object.values(langCounts).reduce((a, b) => a + b, 0);
+	if ((viewers || 0) > said) return offered;
+	const want = offered.filter((l, i) => langCounts[l] > 0 || (keepFirst && i === 0));
+	return want.length ? want : offered.slice(0, 1); // English readers only: one language keeps the recogniser simple
+}
+
 /** Dollar figure for display. */
 export function usd(x) {
 	return x < 0.01 && x > 0 ? '< $0.01' : `$${(x || 0).toFixed(2)}`;

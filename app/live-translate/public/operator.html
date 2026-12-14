@@ -90,6 +90,9 @@
 						<label class="chip"><input type="checkbox" name="target" value="fa" data-name="Farsi" /><span class="tick" aria-hidden="true"></span><span lang="fa" class="n">فارسی</span><span class="s">Farsi</span></label>
 						<label class="chip"><input type="checkbox" name="target" value="zh-Hant" data-name="Traditional Chinese" /><span class="tick" aria-hidden="true"></span><span lang="zh-Hant" class="n">繁體中文</span><span class="s">Traditional Chinese</span></label>
 					</fieldset>
+					<div class="row sunday-only" id="two-way-room-row"><span class="txt"><b>Who speaks at the front</b><small>Two languages: each sentence is recognised as one or the other, and captioned in both</small></span>
+						<select id="two-way-room" aria-label="Who speaks at the front"><option value="en">English only</option><option value="both">English and Vietnamese</option></select></div>
+					<p id="two-way-room-note" class="hint sunday-only" hidden></p>
 					<label class="row zoom-only" id="zoom-en-row"><span class="txt"><b>English too</b><small>A smaller English line under each translation</small></span><input id="zoom-en" type="checkbox" class="switch" aria-label="English too" /></label>
 					<p class="hint sunday-only">Only languages someone is reading get translated, so offering an extra one costs nothing.</p>
 				</section>

@@ -12,6 +12,28 @@ export function textFor(cue, lang) {
 }
 
 /**
+ * A phone line: { main, under }. `main` is the cue in the reader's language ('…' while missing); `under` the English
+ * when "English under each line" is on (none for an English reader). Two-way needs nothing special: a sentence spoken
+ * in the reader's language is its tr entry as said, with its English translation under; English speech the reverse.
+ */
+export function phoneLine(cue, lang, showEn = false) {
+	return { main: textFor(cue, lang) || '…', under: showEn && lang !== 'en' ? cue?.en || '' : '' };
+}
+
+/**
+ * What a projector (or livestream) overlay in `lang` shows for a cue: { text, lang, under, underLang }.
+ * One-way, and English speech in two-way: the translation in `lang`, with the English (what was said) under it.
+ * Two-way, a line spoken in the overlay's own language: the room heard it already, so it shows in English (its
+ * translation), with what was said under it. `flip: false` (overlay `pair=0`) keeps every line in `lang`.
+ * An overlay in English shows English for every line (a translation when the other language was spoken).
+ */
+export function overlayLine(cue, lang, { flip = true } = {}) {
+	const said = cue?.src || 'en';
+	if (flip && lang !== 'en' && said === lang && cue.en) return { text: cue.en, lang: 'en', under: textFor(cue, lang), underLang: lang };
+	return { text: textFor(cue, lang), lang, under: lang === 'en' ? '' : cue?.en || '', underLang: 'en' };
+}
+
+/**
  * Break caption text into display lines of at most ~maxChars, preferring sentence ends, then clause
  * punctuation, then a word boundary (Azure segments can run 20 s or more for a run-on speaker).
  * Works for unspaced scripts too: with no space to break at, it cuts at maxChars.
