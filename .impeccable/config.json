@@ -1,0 +1,26 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "overused-font",
+        "value": "*",
+        "files": [
+          "app/coffee/public/app.css"
+        ],
+        "createdAt": "2026-12-05T23:41:41.895Z",
+        "reason": "Opus 5.5: Inter Tight is the Heartbeat brand face (brand/screens/src/shared/fonts), reused on purpose"
+      },
+      {
+        "rule": "cramped-padding",
+        "value": "*",
+        "files": [
+          "app/coffee/public/index.html"
+        ],
+        "createdAt": "2026-12-05T23:41:41.908Z",
+        "reason": "Opus 5.5: the sheet dialog has padding 0 by design; its hero (32px) and options (28px) panels carry their own insets, verified in screenshots"
+      }
+    ]
+  }
+}
