@@ -254,6 +254,9 @@ $('window').onclick = async () => {
 	slides.getVideoTracks()[0].addEventListener('ended', stopSlides);
 	$('screen').srcObject = slides;
 	showing('share');
+	// Sharing a window puts Chrome's "Sharing … to this tab" bar above the page; full screen hides it, and the toolbar.
+	// Chrome may refuse once the picker has taken the click's moment (then F, or the button, does it).
+	if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
 };
 $('stop').onclick = stopSlides;
 
