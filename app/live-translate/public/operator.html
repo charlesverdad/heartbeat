@@ -24,6 +24,8 @@
 			<div id="menu" class="menu" role="menu" hidden>
 				<button id="menu-adv" role="menuitem">Advanced settings</button>
 				<button id="menu-usage" role="menuitem">Usage and cost</button>
+				<button id="menu-clear" role="menuitem" title="Clear the transcript here and the lines on the phones and screens">Clear transcript</button>
+				<button id="menu-remote" role="menuitem" title="Start, stop, hide and the volume from a phone, while this computer keeps the sound">Control from your phone</button>
 				<button id="setup-open" role="menuitem" hidden title="Walk through the room, where captions go, languages, audio and today's details">Set up</button>
 				<a role="menuitem" href="/guide" target="_blank" rel="noopener">FreeShow guide</a>
 				<a role="menuitem" href="/" >Home</a>
@@ -47,8 +49,27 @@
 					<button id="start" class="primary">Start captions</button>
 				</div>
 				<p id="ready-note" class="ready-note"></p>
+				<div id="start-ask" class="start-ask" role="alertdialog" aria-labelledby="start-ask-text" hidden>
+					<p id="start-ask-text">There are lines from earlier on the phones and screens.</p>
+					<div class="btnrow">
+						<button id="start-clear" type="button" class="primary">Clear and start</button>
+						<button id="start-keep" type="button">Keep and start</button>
+						<button id="start-cancel" type="button" class="link">Cancel</button>
+					</div>
+				</div>
 			</div>
 		</section>
+		<div class="remote-bar">
+			<p id="remote-note" class="remote-note" role="status" hidden></p>
+			<div id="remote-card" class="remote-card" hidden>
+				<div id="remote-qr" class="remote-qr" aria-hidden="true"></div>
+				<div>
+					<p><b>Control from your phone.</b> Scan this, or open the link, and sign in as here. The phone presses this page's buttons: this computer keeps the microphone and Azure, so leave it running.</p>
+					<p><a id="remote-link" href="/operator/remote" target="_blank" rel="noopener">/operator/remote</a></p>
+					<button id="remote-close" type="button">Close</button>
+				</div>
+			</div>
+		</div>
 
 		<div class="cols">
 			<div class="col-main" id="col-main">
@@ -140,7 +161,7 @@
 					<header class="card-head">
 						<h2 id="h-tr"><span class="grow">Transcript <span class="muted opt">newest first</span></span></h2>
 						<button id="download" class="link">Download</button>
-						<button id="clear" class="link" title="Clear what is on the phones and screens now">Clear the screens</button>
+						<button id="clear" class="link" title="Clear the transcript here and the lines on the phones and screens">Clear transcript</button>
 					</header>
 					<ol id="log" class="log"><li class="log-empty">Captions will appear here.</li></ol>
 				</section>

@@ -254,3 +254,19 @@ body.is-live .num { display: none; }
 .volume { display: flex; align-items: center; gap: 12px; margin: 12px 0 0; font-weight: 600; font-size: 14px; }
 .volume input[type=range] { flex: 1; margin: 0; padding: 0; accent-color: var(--ink); }
 .volume output { min-width: 48px; text-align: right; font-variant-numeric: tabular-nums; font-weight: 500; }
+
+.remote-bar { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start; margin: -8px 0 24px; }
+.remote-bar:not(:has(> :not([hidden]))) { display: none; }
+.remote-note { margin: 0; padding: 10px 14px; border-radius: 10px; background: #e8f0fb; color: #1d3f73; font-size: 14px; line-height: 1.4; }
+.remote-note[hidden], .remote-card[hidden] { display: none; }
+.remote-card { margin: 0; padding: 16px; border: 1px solid var(--line); border-radius: 14px; background: #fff; display: flex; gap: 16px; align-items: flex-start; max-width: 480px; text-align: left; }
+.remote-card p { margin: 0 0 10px; font-size: 14px; line-height: 1.45; }
+.remote-card a { word-break: break-all; }
+.remote-qr { width: 140px; flex: none; }
+.remote-qr svg { width: 100%; height: auto; display: block; }
+.remote-card button { font-size: 14px; padding: 8px 16px; min-height: 0; }
+
+.start-ask { margin: 12px 0 0; padding: 14px 16px; border-radius: 14px; border: 1px solid var(--line-strong); background: var(--surface); max-width: 440px; text-align: left; }
+.start-ask p { margin: 0 0 12px; font-size: 14px; line-height: 1.45; }
+.hero-actions .start-ask button { font-size: 14px; padding: 10px 16px; min-height: 44px; }
+.hero-actions .start-ask button.link { padding: 10px 4px; min-height: 44px; }
