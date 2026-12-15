@@ -164,6 +164,9 @@ function cleanControls(c) {
 		const v = kind === 'bool' ? x.v === true : field(x.v, kind);
 		if (v === null) continue;
 		out[k] = { v, off: x.off === true, hid: x.hid === true };
+		// A list's choices, with the words the operator page shows for them.
+		if (k === 'two-way-room' && Array.isArray(x.opts))
+			out[k].opts = x.opts.slice(0, 6).flatMap((o) => (o && typeof o.v === 'string' && o.v.length <= 20 ? [{ v: o.v, l: short(o.l, 80), off: o.off === true }] : []));
 	}
 	return out;
 }
@@ -172,7 +175,7 @@ export const REMOTE_CMDS = ['start', 'stop', 'hide', 'show', 'force', 'volume', 
 
 /** The only message a remote control sends: one button press. */
 export function parseRemoteMessage(raw) {
-	if (typeof raw !== 'string' || raw.length > 4000) return null;
+	if (typeof raw !== 'string' || raw.length > 8000) return null; // 3000 characters of names, JSON-escaped
 	let m;
 	try {
 		m = JSON.parse(raw);

@@ -1431,6 +1431,7 @@ function remoteControls() {
 		const el = controlEl(key);
 		if (!el) continue;
 		out[key] = { v: el.type === 'checkbox' ? el.checked : el.value, off: el.disabled, hid: controlHidden(el) };
+		if (key === 'two-way-room') out[key].opts = [...el.options].map((o) => ({ v: o.value, l: o.textContent, off: o.disabled }));
 	}
 	return out;
 }

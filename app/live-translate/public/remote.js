@@ -198,7 +198,7 @@ function send(cmd, value, extra = {}) {
 		say('No answer from the computer. Check that its operator page is still open.', true);
 		render();
 	}, ACK_TIMEOUT_MS);
-	pending.set(id, { cmd, key: extra.key, timer });
+	pending.set(id, { cmd, key: extra.key, value, timer });
 	ws.send(JSON.stringify({ t: 'cmd', cmd, id, ...(value !== undefined ? { value } : {}), ...extra }));
 	if (TEXT_KEYS.includes(extra.key)) $('today-saved').textContent = 'Saving…';
 	else if (cmd !== 'volume') say(cmd === 'start' ? 'Starting on the computer…' : 'Sent…');
@@ -211,9 +211,11 @@ function onAck(m) {
 	clearTimeout(p.timer);
 	pending.delete(m.id);
 	if (TEXT_KEYS.includes(p.key)) $('today-saved').textContent = m.ok ? 'Saved on the computer.' : '';
+	// Refused: a switch or list shows the computer's value again straight away.
+	if (!m.ok && p.key && !TEXT_KEYS.includes(p.key)) delete touched[p.key];
 	if (!m.ok) say(m.error || 'The computer could not do that.', true);
 	else if (p.key === 'fix') {
-		$('fix').value = '';
+		if ($('fix').value.trim() === p.value) $('fix').value = ''; // not a next name already being typed
 		say('Added. The next sentences use it.');
 	} else if (p.cmd !== 'volume' && !TEXT_KEYS.includes(p.key)) say('Done.');
 	render();
@@ -289,8 +291,18 @@ function renderMirror(ready) {
 		el.disabled = c.off;
 		if (el === $('fix')) continue;
 		// What the computer has, unless this phone changed it a moment ago (its own echo would undo the typing).
-		const typing = TEXT_KEYS.includes(key) && (document.activeElement === el || now - (touched[key] || 0) < 3000);
-		if (typing || busyKey(key) || now - (touched[key] || 0) < 1500) continue;
+		// Untouched fields always take the computer's text (a field focused before the first state arrived too).
+		const since = key in touched ? now - touched[key] : Infinity;
+		const typing = TEXT_KEYS.includes(key) && key in touched && (document.activeElement === el || since < 3000);
+		if (typing || busyKey(key) || since < 1500) continue;
+		if (el.tagName === 'SELECT' && key !== 'mic' && c.opts) {
+			// The choices' words as on the computer ("English and Farsi" when Farsi is the first language).
+			const sig = JSON.stringify(c.opts);
+			if (el.dataset.opts !== sig) {
+				el.dataset.opts = sig;
+				el.replaceChildren(...c.opts.map((o) => Object.assign(document.createElement('option'), { value: o.v, textContent: o.l, disabled: o.off })));
+			}
+		}
 		if (el.type === 'checkbox') el.checked = c.v;
 		else if (el.value !== c.v) el.value = c.v;
 	}

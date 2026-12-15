@@ -36,7 +36,11 @@ function captions() {
 	$('splitwrap').hidden = !two;
 	// Top / bottom: the second frame moves into a box of its own (moving a frame reloads it, only on a change).
 	const home = split ? $('capbox2') : $('capbox');
-	if ($('captions2').parentElement !== home) home.prepend($('captions2'));
+	if ($('captions2').parentElement !== home) {
+		// Back in the shared box it goes under the first language, as before.
+		if (split) home.prepend($('captions2'));
+		else $('captions').after($('captions2'));
+	}
 	$('capbox2').hidden = !split;
 	$('captions').src = src(q.get('lang'), two ? '0' : q.get('en'));
 	$('captions2').hidden = !two;

@@ -117,6 +117,8 @@ test('the operator page state carries its words, controls and inputs, bounded', 
 	assert.equal('mic' in s.controls, false);
 	assert.deepEqual(s.mics.slice(0, 2), [{ v: 'default', l: 'Mic', off: false }, { v: 'share', l: 'Another app or tab', off: true }]);
 	assert.ok(s.mics.length <= 24);
+	const w = cleanOpState({ controls: { 'two-way-room': { v: 'en', opts: [{ v: 'en', l: 'English only' }, { v: 'both', l: 'English and Farsi', off: true }, { v: 5 }] } } });
+	assert.deepEqual(w.controls['two-way-room'].opts, [{ v: 'en', l: 'English only', off: false }, { v: 'both', l: 'English and Farsi', off: true }]);
 	assert.deepEqual(cleanOpState({}).texts, {});
 	assert.deepEqual(cleanOpState({ controls: 'x' }).controls, {});
 });
