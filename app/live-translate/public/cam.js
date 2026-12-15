@@ -6,7 +6,7 @@ const $ = (id) => document.getElementById(id);
 const body = document.body;
 const room = location.pathname.split('/').filter(Boolean)[1];
 // Caption settings live in the link, as on the Heartbeat screens: change them in the card, then Copy link.
-const DEFAULTS = { lang: 'vi', lang2: '', lines: '2', size: '46', bg: '1', en: '0', hold: '10', freeze: '0', pace: '700', interim: '1', pop: '1' };
+const DEFAULTS = { lang: 'vi', lang2: '', lines: '2', size: '46', bg: '1', en: '0', hold: '10', freeze: '0', pace: '700', interim: '1', pop: '1', others: '0' };
 const q = new URLSearchParams(location.search);
 for (const [k, v] of Object.entries(DEFAULTS)) if (!q.has(k)) q.set(k, v);
 // A hand-edited link can't put values the controls can't show.
@@ -26,6 +26,9 @@ function captions() {
 		o.delete('lang2');
 		o.set('lang', lang);
 		o.set('en', en);
+		// Two boxes: each shows every line in its own language, as a phone does. The projector's swap (a line spoken
+		// in its language shown in English) would put English in the Vietnamese box.
+		if (q.get('lang2')) o.set('pair', '0');
 		return `/o/${encodeURIComponent(room)}?${o}`;
 	};
 	const two = !!q.get('lang2');
@@ -44,13 +47,20 @@ const fields = { 'c-lang': 'lang', 'c-lang2': 'lang2', 'c-lines': 'lines', 'c-si
 for (const [id, k] of Object.entries(fields)) {
 	$(id).value = q.get(k);
 	$(id).onchange = (e) => {
-		if (k !== 'lang2' && (!e.target.checkValidity() || !e.target.value)) return (e.target.value = q.get(k));
-		q.set(k, e.target.value);
+		let v = e.target.value;
+		if (e.target.type === 'number') {
+			// Any whole number in range: a typed 25 is fine though the arrows step by 2; 300 becomes the maximum.
+			const n = Math.round(+v);
+			if (v === '' || !Number.isFinite(n)) return (e.target.value = q.get(k));
+			v = String(Math.min(+e.target.max, Math.max(+e.target.min, n)));
+			e.target.value = v;
+		} else if (k !== 'lang2' && !v) return (e.target.value = q.get(k));
+		q.set(k, v);
 		if (q.get('lang2') === q.get('lang')) $('c-lang2').value = q.set('lang2', '') ?? '';
 		captions();
 	};
 }
-for (const [id, k] of Object.entries({ 'c-bg': 'bg', 'c-en': 'en', 'c-freeze': 'freeze', 'c-interim': 'interim', 'c-pop': 'pop' })) {
+for (const [id, k] of Object.entries({ 'c-bg': 'bg', 'c-en': 'en', 'c-freeze': 'freeze', 'c-interim': 'interim', 'c-pop': 'pop', 'c-others': 'others' })) {
 	$(id).checked = q.get(k) === '1';
 	$(id).onchange = (e) => {
 		q.set(k, e.target.checked ? '1' : '0');
