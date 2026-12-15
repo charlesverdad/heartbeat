@@ -590,10 +590,13 @@ async function listMics() {
 		// Labels are only visible after permission has been granted once.
 		const s = await navigator.mediaDevices.getUserMedia({ audio: true });
 		s.getTracks().forEach((t) => t.stop());
-	} catch {
+	} catch (e) {
 		$('mic-note').textContent = 'Allow microphone access in the browser to choose an input.';
+		// Without the Permissions API (older Safari), the refusal itself is the only sign.
+		showMicPermission(e?.name === 'NotAllowedError' || e?.name === 'SecurityError' ? 'denied' : 'error');
 		return;
 	}
+	showMicPermission('granted');
 	const devices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput' && d.deviceId !== 'default' && d.deviceId !== 'communications');
 	$('mic').innerHTML = '';
 	for (const d of devices) {
@@ -633,6 +636,59 @@ async function listMics() {
 		save();
 	}
 	if (!running) await openInput();
+}
+
+// ---------------------------------------------------------------- microphone permission
+// The browser reports "granted", "prompt" (not asked yet, or the question was dismissed) or "denied". It
+// asks again by itself only from "prompt": once blocked, the operator has to allow it in the site settings.
+let micPerm = null; // PermissionStatus, when the browser offers one
+let micAskedOnce = false;
+
+async function watchMicPermission() {
+	try {
+		micPerm = await navigator.permissions.query({ name: 'microphone' });
+	} catch {
+		return; // Firefox before 2025 and older Safari: listMics' outcome is shown instead
+	}
+	micPerm.onchange = () => {
+		showMicPermission(micPerm.state);
+		if (micPerm.state === 'granted' && !running) listMics(); // allowed in the site settings: pick it up at once
+	};
+	showMicPermission(micPerm.state);
+}
+
+function showMicPermission(state) {
+	// The browser's own answer wins, except that "granted" with no working input is still a problem.
+	if (micPerm && micPerm.state !== 'granted') state = micPerm.state;
+	const box = $('mic-perm');
+	if (state === 'granted') {
+		box.hidden = true;
+		return;
+	}
+	const safari = /^((?!chrome|android).)*safari/i.test(navigator.userAgent);
+	const where = safari
+		? 'In Safari, open Safari › Settings for This Website (on an iPad: the aA button › Website Settings), set Microphone to Allow, then press the button below. If nothing changes, reload the page.'
+		: 'Click the icon at the left of the address bar, set Microphone to Allow, then press the button below. If nothing changes, reload the page.';
+	$('mic-perm-text').textContent =
+		state === 'prompt'
+			? micAskedOnce
+				? 'The microphone question was closed without an answer. Press the button and choose Allow.'
+				: 'This browser has not been allowed to use the microphone yet. Press the button and choose Allow.'
+			: state === 'denied'
+				? `The browser is blocking the microphone, so nothing can be heard. ${where}`
+				: 'The microphone could not be opened. Check one is connected, then press the button.';
+	box.hidden = false;
+}
+
+async function askMic() {
+	if (running) return;
+	micAskedOnce = true;
+	$('mic-ask').disabled = true;
+	try {
+		await listMics(); // getUserMedia shows the browser's question when it is allowed to
+	} finally {
+		$('mic-ask').disabled = false;
+	}
 }
 
 /** Open the chosen input with the browser's voice processing off, and show its level. */
@@ -1439,6 +1495,8 @@ async function loadUsage() {
 	if (twoWayExpired) setState('"Who speaks at the front" is back to English only: two languages was chosen more than a day ago. Choose it again under Languages to offer if today needs it.');
 	// Zoom class: opening the camera window is the last step, so it also starts the captions.
 	if (MODE === 'zoom') $('cam-link').addEventListener('click', () => !running && start());
+	$('mic-ask').onclick = askMic;
+	await watchMicPermission();
 	await listMics();
 	// Chrome may start an AudioContext suspended until the first click; the meter must not look dead.
 	document.addEventListener('pointerdown', () => audioCtx?.state === 'suspended' && audioCtx.resume());
