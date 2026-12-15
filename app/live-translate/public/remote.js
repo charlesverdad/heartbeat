@@ -9,6 +9,7 @@ const ACK_TIMEOUT_MS = 20000;
 let room = '';
 let ws = null;
 let backoff = 500;
+let failures = 0; // connection attempts in a row that never opened (an expired sign-in looks like this)
 let pingTimer = null;
 let watchdog = null;
 let pub = false; // the room says an operator page is connected
@@ -90,6 +91,7 @@ function disconnect() {
 	const old = ws;
 	ws = null;
 	clearInterval(pingTimer);
+	pingTimer = null;
 	clearTimeout(watchdog);
 	try {
 		old?.close();
@@ -112,6 +114,8 @@ function connect() {
 	};
 	sock.onopen = () => {
 		backoff = 500;
+		failures = 0;
+		if ($('result').dataset.conn) say('');
 		setConn('connected', 'ok');
 		pingTimer = setInterval(() => sock.readyState === 1 && sock.send('ping'), 25000);
 		alive();
@@ -119,6 +123,12 @@ function connect() {
 	sock.onclose = () => {
 		if (ws !== sock) return; // replaced on purpose
 		clearInterval(pingTimer);
+		if (!pingTimer) failures += 1; // never opened
+		pingTimer = null;
+		if (failures >= 3) {
+			say('Cannot reach the room. If this keeps happening, reload this page to sign in again.', true);
+			$('result').dataset.conn = '1';
+		}
 		setConn('reconnecting…', 'warn');
 		op = null;
 		render();
@@ -205,6 +215,7 @@ function onAck(m) {
 }
 
 function say(text, bad = false) {
+	delete $('result').dataset.conn;
 	$('result').textContent = text;
 	$('result').classList.toggle('bad', bad);
 }

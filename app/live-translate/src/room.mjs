@@ -59,9 +59,10 @@ export class ChannelRoom extends DurableObject {
 		this.sql.exec(`INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`, k, JSON.stringify(v));
 	}
 
-	status() {
+	/** except: a publisher socket that is closing (still listed while its close handler runs). */
+	status(except) {
 		const s = this.getMeta('status', { live: false, hidden: false });
-		return { t: 'status', live: s.live, hidden: s.hidden, pub: this.ctx.getWebSockets('pub').length > 0, offer: this.getMeta('offer', null) };
+		return { t: 'status', live: s.live, hidden: s.hidden, pub: this.ctx.getWebSockets('pub').some((p) => p !== except), offer: this.getMeta('offer', null) };
 	}
 
 	snapshot() {
@@ -171,7 +172,7 @@ export class ChannelRoom extends DurableObject {
 		if (this.ctx.getTags(ws).includes('ctl')) {
 			const m = parseRemoteMessage(typeof raw === 'string' ? raw : '');
 			if (!m) return;
-			const pubs = this.ctx.getWebSockets('pub');
+			const pubs = this.ctx.getWebSockets('pub').filter((p) => p.readyState === 1);
 			if (!pubs.length) {
 				ws.send(JSON.stringify({ t: 'ack', id: m.id, ok: false, error: 'The operator computer is not connected to this room.' }));
 				return;
@@ -262,8 +263,9 @@ export class ChannelRoom extends DurableObject {
 	gone(ws) {
 		const tags = this.ctx.getTags(ws);
 		if (tags.includes('pub')) {
-			this.opstate = null;
-			this.broadcast(this.status());
+			// A replaced operator page closes after its successor connected: keep the successor's state.
+			if (!this.ctx.getWebSockets('pub').some((p) => p !== ws)) this.opstate = null;
+			this.broadcast(this.status(ws));
 		} else if (tags.includes('ctl')) this.tellRemotes(ws);
 		else this.tellViewers(ws);
 	}

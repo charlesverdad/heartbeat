@@ -100,6 +100,7 @@ let remotes = 0; // phones open on /operator/remote for this room
 let remoteTimer = null;
 let lastDb = null; // the level bar's latest reading, for the remote's bar
 let remoteSaid = ''; // what the last remote press did, shown here and on the phones
+let clearPending = false; // a Clear while the room socket was down: sent first when it is back
 let roomLines = 0; // lines the room held from earlier when this page connected (Start asks whether to clear them)
 let paused = false;
 let pausedAt = 0;
@@ -147,6 +148,10 @@ function connectPublisher() {
 	sock.onopen = () => {
 		wsBackoff = 500;
 		setConn('connected', 'ok');
+		if (clearPending) {
+			sock.send(JSON.stringify({ t: 'clear' }));
+			clearPending = false;
+		}
 		sendStatus();
 		sendOffer();
 		while (pendingFinals.length && sock.readyState === 1) sock.send(pendingFinals.shift());
@@ -1298,8 +1303,10 @@ const historyCount = () => Math.max(transcript.length, roomLines);
 function clearTranscript() {
 	transcript.length = 0;
 	roomLines = 0;
+	pendingFinals.length = 0; // lines held back while offline would bring the cleared ones back
 	$('log').innerHTML = '<li class="log-empty">Captions will appear here.</li>';
-	publish({ t: 'clear' });
+	if (ws && ws.readyState === 1) publish({ t: 'clear' });
+	else clearPending = true;
 	sendOpState();
 }
 
@@ -1392,7 +1399,8 @@ async function runRemote(m) {
 	try {
 		switch (m.cmd) {
 			case 'start': {
-				if (running || $('start').disabled) break;
+				if (running) throw new Error('Captions are already running.');
+				if ($('start').disabled) throw new Error('Captions are already starting.');
 				const needs = remoteNeeds();
 				if (needs) throw new Error(needs);
 				$('start-ask').hidden = true;
@@ -1402,7 +1410,10 @@ async function runRemote(m) {
 				break;
 			}
 			case 'stop':
-				if (running) await stop('Stopped from a phone.', 'remote');
+				if (!running) throw new Error('Captions are not running.');
+				// Mid-start the recognizer is still opening: stopping now would leave the page half started.
+				if ($('start').disabled) throw new Error('Captions are still starting. Try Stop again in a moment.');
+				await stop('Stopped from a phone.', 'remote');
 				break;
 			case 'hide':
 			case 'show':
@@ -1410,7 +1421,8 @@ async function runRemote(m) {
 				if (hidden !== (m.cmd === 'hide')) $('hide').click();
 				break;
 			case 'force':
-				if (running && paused) forceOn();
+				if (!(running && paused)) throw new Error('Captions are not paused.');
+				forceOn();
 				break;
 			case 'clear':
 				clearTranscript();
