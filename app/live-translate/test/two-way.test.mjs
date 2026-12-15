@@ -2,7 +2,8 @@
 // other language. From Azure's result to the cue the room stores, to what a phone and the projector show.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { FinalQueue, recognizerTargets, shapeHeard, SPOKEN, wantedLangs } from '../public/pipeline.mjs';
+import { createRequire } from 'node:module';
+import { detectedLocale, FinalQueue, recognizerTargets, shapeHeard, SPOKEN, wantedLangs } from '../public/pipeline.mjs';
 import { parsePublisherMessage } from '../src/protocol.mjs';
 import { overlayLine, phoneLine, textFor } from '../public/viewer.mjs';
 import { CaptionFlow } from '../public/captions.mjs';
@@ -140,4 +141,23 @@ test('lines of both sides reach the screens in spoken order', () => {
 	assert.deepEqual(out, [], 'waits for the English sentence still with the AI');
 	q.settle(a, { en: 'He was a faithful man.', tr: { vi: 'Ông là người trung tín.' } });
 	assert.deepEqual(out, ['en:He was a faithful man.', 'vi:Thank you.']);
+});
+
+test('live words: the detected language is read from a partial result too (the SDK helper throws there)', () => {
+	const SDK = createRequire(import.meta.url)('microsoft-cognitiveservices-speech-sdk');
+	const fromResult = (r) => SDK.AutoDetectSourceLanguageResult.fromResult(r);
+	// A partial result as Azure sends it in two-way mode: the language in the JSON, no confidence until it settles.
+	const partial = {
+		properties: new SDK.PropertyCollection(),
+		json: JSON.stringify({ Text: 'Xin chào tất cả mọi', PrimaryLanguage: { Language: 'vi-VN' } }),
+	};
+	assert.throws(() => fromResult(partial), 'the SDK still throws on partials (if this fails, the fallback can go)');
+	assert.equal(detectedLocale(partial, fromResult), 'vi-VN');
+	// A settled result: the SDK's own answer wins.
+	assert.equal(detectedLocale({ json: '{"PrimaryLanguage":{"Language":"vi-VN"}}' }, () => ({ language: 'en-US' })), 'en-US');
+	// Nothing to go on: '' (treated as English).
+	assert.equal(detectedLocale({ json: 'not json' }, () => { throw new Error('no'); }), '');
+	// And the live line comes out as Vietnamese spoken, English translated.
+	const h = shapeHeard({ text: 'Xin chào tất cả mọi', said: detectedLocale(partial, fromResult), get: (l) => ({ en: 'Hello everyone' })[l] || '', pair: 'vi', targets: ['vi'] });
+	assert.deepEqual(h, { en: 'Hello everyone', tr: { vi: 'Xin chào tất cả mọi' }, src: 'vi' });
 });

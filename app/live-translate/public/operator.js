@@ -5,7 +5,7 @@
 import qrcode from '/vendor/qrcode.mjs';
 import { finalLagMs, percentile } from '/lag.mjs';
 import { RTL } from '/viewer.mjs';
-import { duration, FinalQueue, recognizerTargets, shapeHeard, splitLong, SPOKEN, usd, wantedLangs, worthCorrecting } from '/pipeline.mjs';
+import { detectedLocale, duration, FinalQueue, recognizerTargets, shapeHeard, splitLong, SPOKEN, usd, wantedLangs, worthCorrecting } from '/pipeline.mjs';
 import { initSetup } from '/setup-flow.js';
 import { getMode, initConsoleUi, READY } from '/console-ui.js';
 
@@ -781,7 +781,7 @@ function heard(result) {
 	const pair = livePair;
 	return shapeHeard({
 		text: result.text,
-		said: pair ? SDK.AutoDetectSourceLanguageResult.fromResult(result).language || '' : '',
+		said: pair ? detectedLocale(result, (r) => SDK.AutoDetectSourceLanguageResult.fromResult(r)) : '',
 		get: (lang) => result.translations?.get(lang, '') || '',
 		pair,
 		targets: targets(),

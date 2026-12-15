@@ -98,6 +98,25 @@ export function splitLong(en, tr, maxWords = 30) {
 export const SPOKEN = { vi: 'vi-VN', fa: 'fa-IR', 'zh-Hant': 'zh-CN' };
 
 /**
+ * The locale Azure detected for a result ('' when it did not say). `fromResult` is the SDK's
+ * AutoDetectSourceLanguageResult.fromResult, which throws on partial results: Azure sends no confidence until the
+ * sentence settles (seen with SDK 1.x, 2026-12-15). The language is in the result's JSON all the same.
+ */
+export function detectedLocale(result, fromResult) {
+	try {
+		const l = fromResult(result).language;
+		if (l) return l;
+	} catch {
+		// a partial result: read the JSON below
+	}
+	try {
+		return JSON.parse(result.json || '{}').PrimaryLanguage?.Language || '';
+	} catch {
+		return '';
+	}
+}
+
+/**
  * One Azure result as { en, tr, src }. `text` is what was recognised, `said` the locale Azure detected ('' when it
  * was not asked to detect), `get(lang)` a translation ('' when missing), `pair` the language told apart from English
  * (null: one-way), `targets` the translation languages the recogniser runs.
