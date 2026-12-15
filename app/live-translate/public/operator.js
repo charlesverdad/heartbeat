@@ -411,6 +411,7 @@ function renderLinks() {
 	qr.addData(phone);
 	qr.make();
 	$('qr').innerHTML = qr.createSvgTag({ cellSize: 5, margin: 2, scalable: true });
+	renderRemoteLink();
 	$('now-tr').lang = targets()[0] || 'vi';
 	$('now-tr').dir = RTL.has(targets()[0]) ? 'rtl' : 'ltr';
 	// The preview shows sample captions while nothing is live, so the look can be set up any time.
@@ -597,8 +598,11 @@ function bindSettings() {
 		$('start-clear').focus();
 	};
 	$('force').onclick = forceOn;
-	$('menu-remote').onclick = showRemoteCard;
-	$('remote-close').onclick = () => ($('remote-card').hidden = true);
+	$('menu-remote').onclick = () => {
+		$('sec-remote').scrollIntoView({ behavior: 'smooth', block: 'center' });
+		$('sec-remote').classList.add('flash');
+		setTimeout(() => $('sec-remote').classList.remove('flash'), 1500);
+	};
 	$('hide').onclick = () => {
 		hidden = !hidden;
 		if (!hidden && recognizer) privateBefore = (performance.now() - streamStartMs) * 10000;
@@ -1385,7 +1389,92 @@ function opState() {
 		needs: remoteNeeds(),
 		history: running ? 0 : historyCount(),
 		note: remoteSaid,
+		texts: remoteTexts(),
+		controls: remoteControls(),
+		mics: [...$('mic').options].map((o) => ({ v: o.value, l: o.textContent, off: o.disabled || o.value === SHARE })),
 	};
+}
+
+// What the phone repeats from this page: the same words, by the same ids.
+const TEXT_IDS = ['ready-note', 'sound-chip', 'where-chip', 'hw-sound', 'hw-delay', 'hw-delay-chip', 'hw-net', 'hw-net-chip', 'langs-watched', 'now-tr', 'now-en', 'att-title', 'att-text', 'two-way-room-note', 'mic-note', 'lag50', 'segs', 'fixed', 'viewers'];
+function remoteTexts() {
+	const out = {};
+	for (const id of TEXT_IDS) {
+		const el = $(id);
+		// Words on a part of the page that is not showing (a dismissed alert, a note with nothing to say) are left out.
+		if (!el) continue;
+		const off = el.closest('[hidden]');
+		out[id] = off && off.id !== 'view-console' ? '' : el.textContent.trim();
+	}
+	return out;
+}
+
+// The controls a phone may change, each found as on the page (the language chips and the "where" switches by value).
+const REMOTE_KEYS = ['target:vi', 'target:fa', 'target:zh-Hant', 'dest:projector', 'dest:phones', 'dest:livestream', 'dest:zoom', 'zoom-en', 'two-way-room', 'mic', 'passage', 'notes', 'extra', 'fix'];
+function controlEl(key) {
+	const [kind, v] = key.split(':');
+	if (kind === 'target') return document.querySelector(`input[name=target][value="${CSS.escape(v)}"]`);
+	if (kind === 'dest') return document.querySelector(`input[data-dest="${CSS.escape(v)}"]`);
+	return $(key);
+}
+/** Not on this page in this mode (Sunday or Zoom class), or on a part not showing. */
+function controlHidden(el) {
+	// The whole console is hidden while Advanced settings are open here: its controls still work from a phone.
+	const off = el.closest('[hidden]');
+	if (off && off.id !== 'view-console') return true;
+	if (el.closest('.live-only') && !running) return true;
+	return MODE === 'zoom' ? !!el.closest('.sunday-only, #card-where') : !!el.closest('.zoom-only');
+}
+function remoteControls() {
+	const out = {};
+	for (const key of REMOTE_KEYS) {
+		const el = controlEl(key);
+		if (!el) continue;
+		out[key] = { v: el.type === 'checkbox' ? el.checked : el.value, off: el.disabled, hid: controlHidden(el) };
+		if (key === 'two-way-room') out[key].opts = [...el.options].map((o) => ({ v: o.value, l: o.textContent, off: o.disabled }));
+	}
+	return out;
+}
+
+const DEST_NAMES = { projector: 'the projector', phones: 'phones in the room', livestream: 'the livestream', zoom: 'the Zoom meeting' };
+const FIELD_NAMES = { passage: 'the Bible passage', notes: "what's happening", extra: 'the names and words' };
+/** A phone changes one control: the same as clicking or typing in it here, so the page's own code runs. */
+function applyControl(key, value) {
+	const el = REMOTE_KEYS.includes(key) ? controlEl(key) : null;
+	if (!el) throw new Error('That is not on this operator page.');
+	if (controlHidden(el)) throw new Error('That is not on the operator page right now.');
+	if (el.disabled) throw new Error('That cannot be changed while captions are running. Stop them first.');
+	const [kind, v] = key.split(':');
+	if (el.type === 'checkbox') {
+		if (typeof value !== 'boolean') throw new Error('bad value');
+		if (el.checked !== value) {
+			el.checked = value;
+			el.dispatchEvent(new Event('change'));
+		}
+		if (el.checked !== value) throw new Error(kind === 'target' ? 'At least one language stays offered, and at most three.' : 'The operator page kept it as it was.');
+		if (kind === 'target') return `${value ? 'Offered' : 'Stopped offering'} ${el.dataset.name || v}`;
+		if (kind === 'dest') return `Turned ${value ? 'on' : 'off'} ${DEST_NAMES[v] || v}`;
+		return `Turned English too ${value ? 'on' : 'off'}`;
+	}
+	if (typeof value !== 'string') throw new Error('bad value');
+	if (el.tagName === 'SELECT') {
+		const opt = [...el.options].find((o) => o.value === value);
+		if (!opt || opt.disabled) throw new Error('That choice is not available on the operator page.');
+		if (key === 'mic' && value === SHARE) throw new Error('Listening to another app or tab needs the computer: Chrome asks there which one.');
+		el.value = value;
+		el.dispatchEvent(new Event('change'));
+		return key === 'mic' ? `Now listening to ${opt.textContent}` : `Who speaks at the front: ${opt.textContent}`;
+	}
+	if (key === 'fix') {
+		const name = value.trim();
+		if (!name) throw new Error('Type the name first.');
+		el.value = name;
+		$('fix-form').requestSubmit();
+		return `Added "${name}" for the next sentences`;
+	}
+	el.value = value;
+	el.dispatchEvent(new Event('input'));
+	return `Changed ${FIELD_NAMES[key] || key}`;
 }
 
 function sendOpState() {
@@ -1396,6 +1485,7 @@ const REMOTE_LABEL = { clear: 'Cleared the transcript', start: 'Started captions
 
 async function runRemote(m) {
 	let error = '';
+	let said = ''; // what a 'set' changed, in words
 	try {
 		switch (m.cmd) {
 			case 'start': {
@@ -1432,6 +1522,9 @@ async function runRemote(m) {
 				setVolume(m.value);
 				save();
 				break;
+			case 'set':
+				said = applyControl(m.key, m.value);
+				break;
 			default:
 				throw new Error('unknown command');
 		}
@@ -1441,21 +1534,22 @@ async function runRemote(m) {
 	const who = typeof m.by === 'string' && m.by ? m.by.split('@')[0] : 'a phone';
 	const time = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 	const extra = m.cmd === 'volume' ? ` to ${Math.round(settings.volume * 100)}%` : m.cmd === 'start' && m.clear === true ? ' (transcript cleared first)' : '';
-	remoteSaid = error ? `${time}: ${who}'s phone could not do that: ${error}` : `${time}: ${REMOTE_LABEL[m.cmd]}${extra} from ${who}'s phone.`;
+	remoteSaid = error ? `${time}: ${who}'s phone could not do that: ${error}` : `${time}: ${said || REMOTE_LABEL[m.cmd]}${extra} from ${who}'s phone.`;
 	showRemoteNote();
 	publish({ t: 'ack', id: typeof m.id === 'string' ? m.id : '', ok: !error, error });
 	sendOpState();
 }
 
-function showRemoteCard() {
+/** The link (and QR code) a phone opens to control this page, for this room. */
+function renderRemoteLink() {
 	const link = `${location.origin}/operator/remote${settings.room ? `?room=${encodeURIComponent(settings.room)}` : ''}`;
 	$('remote-link').href = link;
-	$('remote-link').textContent = link;
+	$('remote-link').textContent = link.replace(/^https?:\/\//, '');
+	$('remote-url').value = link;
 	const qr = qrcode(0, 'M');
 	qr.addData(link);
 	qr.make();
 	$('remote-qr').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
-	$('remote-card').hidden = false;
 }
 
 // ---------------------------------------------------------------- run / stop / guardrails

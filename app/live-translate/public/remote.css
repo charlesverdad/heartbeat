@@ -1,4 +1,5 @@
 /* The remote control: an operator's phone pressing a running operator page's buttons. Phone first; tokens in app.css. */
+[hidden] { display: none !important; }
 body.remote { background: var(--subtle); min-height: 100vh; min-height: 100dvh; }
 
 .r-top { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 12px; height: 60px; padding: 0 16px; padding-top: env(safe-area-inset-top); background: var(--surface); border-bottom: 1px solid var(--line); }
@@ -66,6 +67,37 @@ body.remote { background: var(--subtle); min-height: 100vh; min-height: 100dvh; 
 .r-lines .tr { display: block; color: var(--text-3); font-size: 14px; margin-top: 2px; }
 .r-lines li.interim { color: var(--text-3); font-style: italic; }
 .r-foot { margin-top: 18px; }
+
+/* the operator page's cards */
+.r-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0 0 10px; }
+.r-head h2 { margin: 0; }
+.r-muted { color: var(--text-3); font-weight: 400; font-size: 13px; }
+.chip { display: inline-block; font-size: 12px; font-weight: 600; padding: 3px 9px; border-radius: 99px; background: var(--subtle); color: var(--text-2); }
+.r-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 12px 0; border-top: 1px solid var(--line); min-height: 52px; }
+.r-head + .r-row { border-top: 0; }
+.r-row > span { display: grid; gap: 2px; }
+.r-row b { font-weight: 600; font-size: 16px; }
+.r-row small, .r-field small { color: var(--text-3); font-size: 13px; line-height: 1.35; }
+.r-row input[type='checkbox'] { width: 28px; height: 28px; flex: none; accent-color: var(--ink); margin: 0; }
+.r-field { display: grid; gap: 6px; margin: 12px 0 0; font-size: 14px; font-weight: 600; }
+.r-field small { display: block; font-weight: 400; }
+.r-field select, .r-field input, .r-field textarea, .r-fix input { width: 100%; box-sizing: border-box; font: inherit; font-weight: 400; font-size: 16px; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--surface); }
+.r-field textarea { resize: vertical; line-height: 1.4; }
+.r-top0 { margin-top: 0; }
+.r-going { margin: 0; display: grid; gap: 10px; }
+.r-going div { display: grid; grid-template-columns: 112px 1fr; gap: 10px; font-size: 14px; line-height: 1.4; }
+.r-going dt { font-weight: 600; }
+.r-going dd { margin: 0; color: var(--text-2); }
+.r-numbers { margin-top: 12px; font-size: 14px; }
+.r-numbers summary { cursor: pointer; color: var(--text-3); margin-bottom: 10px; }
+.r-now { margin: 0 0 6px; font-size: 18px; line-height: 1.4; min-height: 1.4em; }
+.r-now.en { font-size: 15px; color: var(--text-3); }
+.r-fix label { display: block; font-size: 14px; line-height: 1.4; margin: 0 0 10px; }
+.r-inline { display: flex; gap: 8px; }
+.r-inline button { flex: none; min-height: 44px; padding: 0 18px; border-radius: 12px; font-weight: 600; }
+.r-attention { border-color: var(--accent); }
+.r-attention h2 { color: var(--accent-text); }
+.r-attention p { margin: 0; font-size: 14px; line-height: 1.45; }
 
 @media (min-width: 720px) {
 	.r-page { padding-top: 40px; }

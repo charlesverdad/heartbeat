@@ -124,14 +124,58 @@ export function cleanOpState(m) {
 		needs: short(m.needs, 300),
 		history: Number.isInteger(m.history) ? finite(m.history, 0, 100000) : 0,
 		note: short(m.note, 300),
+		texts: cleanTexts(m.texts),
+		controls: cleanControls(m.controls),
+		mics: Array.isArray(m.mics)
+			? m.mics.slice(0, 24).flatMap((o) => (o && typeof o.v === 'string' && o.v.length <= 200 ? [{ v: o.v, l: short(o.l, 120), off: o.off === true }] : []))
+			: [],
 	};
 }
 
-export const REMOTE_CMDS = ['start', 'stop', 'hide', 'show', 'force', 'volume', 'clear'];
+// The operator page's words a phone repeats (the same ids as on the operator page), and how long each may be.
+export const REMOTE_TEXTS = {
+	'ready-note': 300, 'sound-chip': 60, 'where-chip': 60, 'hw-sound': 120, 'hw-delay': 120, 'hw-delay-chip': 40, 'hw-net': 120, 'hw-net-chip': 40,
+	'langs-watched': 200, 'now-tr': 800, 'now-en': 800, 'att-title': 120, 'att-text': 600, 'two-way-room-note': 400, 'mic-note': 400,
+	lag50: 40, segs: 20, fixed: 20, viewers: 20,
+};
+function cleanTexts(t) {
+	const out = {};
+	if (!t || typeof t !== 'object') return out;
+	for (const [k, n] of Object.entries(REMOTE_TEXTS)) if (typeof t[k] === 'string') out[k] = short(t[k], n);
+	return out;
+}
+
+// The operator page's controls a phone may change: what each holds, and the longest text it takes.
+export const REMOTE_CONTROLS = {
+	'target:vi': 'bool', 'target:fa': 'bool', 'target:zh-Hant': 'bool',
+	'dest:projector': 'bool', 'dest:phones': 'bool', 'dest:livestream': 'bool', 'dest:zoom': 'bool',
+	'zoom-en': 'bool', 'two-way-room': 20, mic: 200, passage: 120, notes: 500, extra: 3000, fix: 60,
+};
+/** Text typed into a field: control characters out, the length kept to what the field takes (not trimmed: it is being typed). */
+function field(v, n) {
+	return typeof v === 'string' ? v.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, n) : null;
+}
+function cleanControls(c) {
+	const out = {};
+	if (!c || typeof c !== 'object') return out;
+	for (const [k, kind] of Object.entries(REMOTE_CONTROLS)) {
+		const x = c[k];
+		if (!x || typeof x !== 'object') continue;
+		const v = kind === 'bool' ? x.v === true : field(x.v, kind);
+		if (v === null) continue;
+		out[k] = { v, off: x.off === true, hid: x.hid === true };
+		// A list's choices, with the words the operator page shows for them.
+		if (k === 'two-way-room' && Array.isArray(x.opts))
+			out[k].opts = x.opts.slice(0, 6).flatMap((o) => (o && typeof o.v === 'string' && o.v.length <= 20 ? [{ v: o.v, l: short(o.l, 80), off: o.off === true }] : []));
+	}
+	return out;
+}
+
+export const REMOTE_CMDS = ['start', 'stop', 'hide', 'show', 'force', 'volume', 'clear', 'set'];
 
 /** The only message a remote control sends: one button press. */
 export function parseRemoteMessage(raw) {
-	if (typeof raw !== 'string' || raw.length > 500) return null;
+	if (typeof raw !== 'string' || raw.length > 8000) return null; // 3000 characters of names, JSON-escaped
 	let m;
 	try {
 		m = JSON.parse(raw);
@@ -139,11 +183,20 @@ export function parseRemoteMessage(raw) {
 		return null;
 	}
 	if (m?.t !== 'cmd' || !REMOTE_CMDS.includes(m.cmd)) return null;
+	if (m.cmd !== 'set' && raw.length > 500) return null;
 	const id = cleanId(m.id);
 	if (!id) return null;
 	if (m.cmd === 'volume') {
 		const v = finite(m.value, 0.05, 2);
 		return v === null ? null : { t: 'cmd', cmd: 'volume', value: v, id };
+	}
+	// One of the operator page's controls: a switch takes true or false, a list or a field its text.
+	if (m.cmd === 'set') {
+		const kind = Object.hasOwn(REMOTE_CONTROLS, m.key) ? REMOTE_CONTROLS[m.key] : null;
+		if (!kind) return null;
+		if (kind === 'bool') return typeof m.value === 'boolean' ? { t: 'cmd', cmd: 'set', key: m.key, value: m.value, id } : null;
+		if (typeof m.value !== 'string' || m.value.length > kind) return null;
+		return { t: 'cmd', cmd: 'set', key: m.key, value: field(m.value, kind), id };
 	}
 	// Start, when the room holds lines from earlier: the phone asks first, then says whether to clear them.
 	if (m.cmd === 'start' && typeof m.clear === 'boolean') return { t: 'cmd', cmd: 'start', clear: m.clear, id };

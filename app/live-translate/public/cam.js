@@ -6,7 +6,7 @@ const $ = (id) => document.getElementById(id);
 const body = document.body;
 const room = location.pathname.split('/').filter(Boolean)[1];
 // Caption settings live in the link, as on the Heartbeat screens: change them in the card, then Copy link.
-const DEFAULTS = { lang: 'vi', lang2: '', lines: '2', size: '46', bg: '1', en: '0', hold: '10', freeze: '0', pace: '700', interim: '1', pop: '1', others: '0' };
+const DEFAULTS = { lang: 'vi', lang2: '', lines: '2', size: '46', bg: '1', en: '0', hold: '10', freeze: '0', pace: '700', interim: '1', pop: '1', others: '0', split: '0' };
 const q = new URLSearchParams(location.search);
 for (const [k, v] of Object.entries(DEFAULTS)) if (!q.has(k)) q.set(k, v);
 // A hand-edited link can't put values the controls can't show.
@@ -32,6 +32,16 @@ function captions() {
 		return `/o/${encodeURIComponent(room)}?${o}`;
 	};
 	const two = !!q.get('lang2');
+	const split = two && q.get('split') === '1';
+	$('splitwrap').hidden = !two;
+	// Top / bottom: the second frame moves into a box of its own (moving a frame reloads it, only on a change).
+	const home = split ? $('capbox2') : $('capbox');
+	if ($('captions2').parentElement !== home) {
+		// Back in the shared box it goes under the first language, as before.
+		if (split) home.prepend($('captions2'));
+		else $('captions').after($('captions2'));
+	}
+	$('capbox2').hidden = !split;
 	$('captions').src = src(q.get('lang'), two ? '0' : q.get('en'));
 	$('captions2').hidden = !two;
 	if (two) $('captions2').src = src(q.get('lang2'), q.get('en'));
@@ -60,7 +70,7 @@ for (const [id, k] of Object.entries(fields)) {
 		captions();
 	};
 }
-for (const [id, k] of Object.entries({ 'c-bg': 'bg', 'c-en': 'en', 'c-freeze': 'freeze', 'c-interim': 'interim', 'c-pop': 'pop', 'c-others': 'others' })) {
+for (const [id, k] of Object.entries({ 'c-split': 'split', 'c-bg': 'bg', 'c-en': 'en', 'c-freeze': 'freeze', 'c-interim': 'interim', 'c-pop': 'pop', 'c-others': 'others' })) {
 	$(id).checked = q.get(k) === '1';
 	$(id).onchange = (e) => {
 		q.set(k, e.target.checked ? '1' : '0');
@@ -292,13 +302,19 @@ function place() {
 		const right = inBand && onRight ? r.left - 8 : innerWidth;
 		c = { x: left / innerWidth, w: (right - left) / innerWidth, y: 1 };
 	}
+	fit($('capbox'), 'cap', c, boxH);
+	// The top box (Top / bottom): along the top until moved.
+	if (!$('capbox2').hidden) fit($('capbox2'), 'cap2', saved.cap2 || { x: 0, y: 0, w: 1 }, $('capbox2').offsetHeight);
+}
+// Keeps a caption box on screen and puts it there; a moved box's place (fractions of the window) is remembered.
+function fit(box, key, c, boxH) {
 	const cw = Math.min(Math.max(c.w, 0.2), 1);
 	const cx = Math.min(Math.max(c.x, 0), 1 - cw);
 	const cy = Math.min(Math.max(c.y, 0), Math.max(0, (innerHeight - boxH) / innerHeight));
-	if (saved.cap) Object.assign(saved.cap, { x: cx, y: cy, w: cw });
-	body.style.setProperty('--cx', `${cx * innerWidth}px`);
-	body.style.setProperty('--cy', `${cy * innerHeight}px`);
-	body.style.setProperty('--cw', `${cw * innerWidth}px`);
+	if (saved[key]) Object.assign(saved[key], { x: cx, y: cy, w: cw });
+	box.style.left = `${cx * innerWidth}px`;
+	box.style.top = `${cy * innerHeight}px`;
+	box.style.width = `${cw * innerWidth}px`;
 }
 function drag(e, resize) {
 	if (!body.classList.contains('slides')) return;
@@ -326,16 +342,16 @@ function drag(e, resize) {
 }
 cam.addEventListener('pointerdown', (e) => drag(e, false));
 // The caption box: drag to move, drag its corner to change the width. Remembered on this computer.
-function capDrag(e, resize) {
+function capDrag(e, resize, box = 'capbox', key = 'cap') {
 	e.preventDefault();
 	e.stopPropagation();
-	const r = $('capbox').getBoundingClientRect();
+	const r = $(box).getBoundingClientRect();
 	const start = { x: e.clientX, y: e.clientY };
 	body.classList.add('dragging');
 	const move = (ev) => {
 		const dx = ev.clientX - start.x;
 		const dy = ev.clientY - start.y;
-		saved.cap = resize
+		saved[key] = resize
 			? { x: r.left / innerWidth, y: r.top / innerHeight, w: (r.width + dx) / innerWidth }
 			: { x: (r.left + dx) / innerWidth, y: (r.top + dy) / innerHeight, w: r.width / innerWidth };
 		place();
@@ -352,8 +368,11 @@ function capDrag(e, resize) {
 }
 $('caphit').addEventListener('pointerdown', (e) => capDrag(e, false));
 $('capgrip').addEventListener('pointerdown', (e) => capDrag(e, true));
+$('caphit2').addEventListener('pointerdown', (e) => capDrag(e, false, 'capbox2', 'cap2'));
+$('capgrip2').addEventListener('pointerdown', (e) => capDrag(e, true, 'capbox2', 'cap2'));
 $('cap-reset').onclick = () => {
 	delete saved.cap;
+	delete saved.cap2;
 	save();
 	place();
 };

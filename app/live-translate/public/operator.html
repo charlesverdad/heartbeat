@@ -61,14 +61,6 @@
 		</section>
 		<div class="remote-bar">
 			<p id="remote-note" class="remote-note" role="status" hidden></p>
-			<div id="remote-card" class="remote-card" hidden>
-				<div id="remote-qr" class="remote-qr" aria-hidden="true"></div>
-				<div>
-					<p><b>Control from your phone.</b> Scan this, or open the link, and sign in as here. The phone presses this page's buttons: this computer keeps the microphone and Azure, so leave it running.</p>
-					<p><a id="remote-link" href="/operator/remote" target="_blank" rel="noopener">/operator/remote</a></p>
-					<button id="remote-close" type="button">Close</button>
-				</div>
-			</div>
 		</div>
 
 		<div class="cols">
@@ -214,6 +206,20 @@
 						<button id="qr-download" class="link-btn">Download QR</button>
 					</div>
 					<input id="phone-url" type="hidden" />
+				</section>
+
+				<section class="card" id="sec-remote" aria-labelledby="h-remote">
+					<h2 id="h-remote">Control from your phone</h2>
+					<div class="qrrow">
+						<div id="remote-qr" class="qr"></div>
+						<div>
+							<p class="hint nomt">Scan it, or open</p>
+							<p class="shortlink small"><a id="remote-link" href="/operator/remote" target="_blank" rel="noopener">/operator/remote</a></p>
+							<p class="hint nomt">Sign in as here. The phone changes this page; this computer keeps the microphone, so leave it open.</p>
+						</div>
+					</div>
+					<div class="btnrow tight"><button data-copy="remote-url" class="link-btn">Copy link</button></div>
+					<input id="remote-url" type="hidden" />
 				</section>
 
 				<section class="card" id="sec-zoom" aria-labelledby="h-zoomcam">
