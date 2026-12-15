@@ -198,9 +198,10 @@ function send(cmd, value, extra = {}) {
 		say('No answer from the computer. Check that its operator page is still open.', true);
 		render();
 	}, ACK_TIMEOUT_MS);
-	pending.set(id, { cmd, timer });
+	pending.set(id, { cmd, key: extra.key, timer });
 	ws.send(JSON.stringify({ t: 'cmd', cmd, id, ...(value !== undefined ? { value } : {}), ...extra }));
-	if (cmd !== 'volume') say(cmd === 'start' ? 'Starting on the computer…' : 'Sent…');
+	if (TEXT_KEYS.includes(extra.key)) $('today-saved').textContent = 'Saving…';
+	else if (cmd !== 'volume') say(cmd === 'start' ? 'Starting on the computer…' : 'Sent…');
 	render();
 }
 
@@ -209,8 +210,12 @@ function onAck(m) {
 	if (!p) return; // another phone's press, or one that timed out
 	clearTimeout(p.timer);
 	pending.delete(m.id);
+	if (TEXT_KEYS.includes(p.key)) $('today-saved').textContent = m.ok ? 'Saved on the computer.' : '';
 	if (!m.ok) say(m.error || 'The computer could not do that.', true);
-	else if (p.cmd !== 'volume') say('Done.');
+	else if (p.key === 'fix') {
+		$('fix').value = '';
+		say('Added. The next sentences use it.');
+	} else if (p.cmd !== 'volume' && !TEXT_KEYS.includes(p.key)) say('Done.');
 	render();
 }
 
@@ -221,6 +226,78 @@ function say(text, bad = false) {
 }
 
 const busy = (cmd) => [...pending.values()].some((p) => p.cmd === cmd);
+const busyKey = (key) => [...pending.values()].some((p) => p.key === key);
+
+// ---------------------------------------------------------------- the operator page's own controls
+// Each [data-key] control is the operator page's control of that name: changing it here changes it there. The page's
+// state comes back every second; a control this phone touched a moment ago (or is typing in) keeps what it shows.
+const TEXT_KEYS = ['passage', 'notes', 'extra'];
+const touched = {}; // key → when this phone last changed it
+const textTimers = {};
+const controls = () => document.querySelectorAll('[data-key]');
+function sendSet(key, value) {
+	touched[key] = performance.now();
+	send('set', value, { key });
+}
+for (const el of controls()) {
+	const key = el.dataset.key;
+	if (el.type === 'checkbox') el.onchange = () => sendSet(key, el.checked);
+	else if (el.tagName === 'SELECT') el.onchange = () => sendSet(key, el.value);
+	else {
+		// Typing: sent a moment after the last key, and at once when the field is left.
+		el.oninput = () => {
+			touched[key] = performance.now();
+			$('today-saved').textContent = '';
+			clearTimeout(textTimers[key]);
+			textTimers[key] = setTimeout(() => sendSet(key, el.value), 900);
+		};
+		el.onchange = () => {
+			clearTimeout(textTimers[key]);
+			sendSet(key, el.value);
+		};
+	}
+}
+$('fix-form').onsubmit = (e) => {
+	e.preventDefault();
+	const name = $('fix').value.trim();
+	if (name) send('set', name, { key: 'fix' });
+};
+
+let micsShown = '';
+function renderMirror(ready) {
+	const texts = (ready && op.texts) || {};
+	for (const el of document.querySelectorAll('[data-text]')) {
+		el.textContent = texts[el.dataset.text] || '';
+		if (el.hasAttribute('data-hide-empty')) el.hidden = !el.textContent;
+	}
+	$('attention').hidden = !texts['att-title'];
+	for (const el of document.querySelectorAll('[data-live]')) el.hidden = !(ready && op.running);
+	// The input list, as on the computer ("another app or tab" needs the computer, so it is shown but not choosable).
+	const mics = (ready && op.mics) || [];
+	const sig = JSON.stringify(mics);
+	if (sig !== micsShown) {
+		micsShown = sig;
+		$('mic').replaceChildren(...mics.map((m) => Object.assign(document.createElement('option'), { value: m.v, textContent: m.off ? `${m.l} (on the computer)` : m.l, disabled: m.off })));
+	}
+	const now = performance.now();
+	for (const el of [...controls(), $('fix')]) {
+		const key = el.dataset.key || 'fix';
+		const c = ready && op.controls ? op.controls[key] : null;
+		const row = el.closest('[data-row]') || el;
+		row.hidden = !c || c.hid;
+		if (!c) continue;
+		el.disabled = c.off;
+		if (el === $('fix')) continue;
+		// What the computer has, unless this phone changed it a moment ago (its own echo would undo the typing).
+		const typing = TEXT_KEYS.includes(key) && (document.activeElement === el || now - (touched[key] || 0) < 3000);
+		if (typing || busyKey(key) || now - (touched[key] || 0) < 1500) continue;
+		if (el.type === 'checkbox') el.checked = c.v;
+		else if (el.value !== c.v) el.value = c.v;
+	}
+	// A card with nothing on the operator page in this mode (Where captions show, in a Zoom class) goes too.
+	for (const card of document.querySelectorAll('[data-card]')) card.hidden = ![...card.querySelectorAll('[data-row]')].some((r) => !r.hidden);
+	if (!ready) $('fix').closest('[data-row]').hidden = true;
+}
 
 $('start').onclick = () => {
 	if (!op) return;
@@ -327,6 +404,7 @@ function render() {
 		$('volume-val').textContent = `${v}%`;
 	}
 	$('last').textContent = ready && op.note ? `On the computer: ${op.note}` : '';
+	renderMirror(ready);
 }
 
 function renderLines() {

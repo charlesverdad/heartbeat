@@ -40,6 +40,7 @@
 				<p class="r-eyebrow"><span id="pill" class="pill">Not live</span><span id="viewers"></span></p>
 				<h1 id="headline">Connecting…</h1>
 				<p id="state" class="r-state"></p>
+				<p class="r-small" data-text="ready-note" data-hide-empty></p>
 				<div class="meter" aria-label="Input level on the computer"><div id="level"></div></div>
 				<p id="input" class="r-small"></p>
 				<p id="audio-warn" class="r-warn" hidden>Chrome on the computer is holding the sound until someone clicks the operator page. Click anywhere on it once.</p>
@@ -61,10 +62,87 @@
 			</div>
 			<p id="result" class="r-result" role="status" aria-live="polite"></p>
 
+			<!-- The operator page's cards, in its order and with its words. Each control changes that page. -->
+			<section class="r-card r-attention" id="attention" hidden>
+				<h2 data-text="att-title"></h2>
+				<p data-text="att-text"></p>
+			</section>
+
+			<section class="r-card" data-live>
+				<h2>How it's going</h2>
+				<dl class="r-going">
+					<div><dt>Sound</dt><dd data-text="hw-sound"></dd></div>
+					<div><dt>Delay</dt><dd><span data-text="hw-delay"></span> <span class="chip" data-text="hw-delay-chip" data-hide-empty></span></dd></div>
+					<div><dt>Internet</dt><dd><span data-text="hw-net"></span> <span class="chip" data-text="hw-net-chip" data-hide-empty></span></dd></div>
+					<div><dt>Being read in</dt><dd data-text="langs-watched"></dd></div>
+				</dl>
+				<details class="r-numbers">
+					<summary>The numbers</summary>
+					<dl class="r-going">
+						<div><dt>Delay</dt><dd data-text="lag50"></dd></div>
+						<div><dt>Sentences</dt><dd data-text="segs"></dd></div>
+						<div><dt>Corrected</dt><dd data-text="fixed"></dd></div>
+						<div><dt>Watching</dt><dd data-text="viewers"></dd></div>
+					</dl>
+				</details>
+			</section>
+
+			<section class="r-card" data-live>
+				<h2>On the screens now</h2>
+				<p class="r-now" data-text="now-tr"></p>
+				<p class="r-now en" data-text="now-en"></p>
+			</section>
+
+			<form class="r-card r-fix" id="fix-form" data-row="fix" autocomplete="off">
+				<label for="fix"><b>A name keeps coming out wrong?</b> <span class="r-muted">Add it and the next sentences use it straight away.</span></label>
+				<div class="r-inline"><input id="fix" placeholder="e.g. Mary Magdalene" maxlength="60" /><button type="submit">Add</button></div>
+			</form>
+
 			<section class="r-card">
+				<div class="r-head"><h2>Sound</h2><span class="chip" data-text="sound-chip" data-hide-empty></span></div>
+				<label class="r-field" data-row="mic">Listen to
+					<select id="mic" data-key="mic"></select>
+				</label>
 				<label class="r-vol" for="volume"><span>Volume</span><output id="volume-val" for="volume">100%</output></label>
 				<input id="volume" type="range" min="5" max="200" step="5" value="100" />
-				<p class="r-small">Turn it down if the bar often goes red, for example with the computer next to a loudspeaker.</p>
+				<p class="r-small">Turn it down if the bar often goes red, for example with the computer next to a loudspeaker. It changes what is translated straight away, even while captioning.</p>
+				<p class="r-small" data-text="mic-note" data-hide-empty></p>
+			</section>
+
+			<section class="r-card" data-card>
+				<div class="r-head"><h2>Where captions show</h2><span class="chip" data-text="where-chip" data-hide-empty></span></div>
+				<label class="r-row" data-row="dest:projector"><span><b>Projector (FreeShow)</b><small>Captions on the big screen through a FreeShow overlay</small></span><input type="checkbox" data-key="dest:projector" /></label>
+				<label class="r-row" data-row="dest:phones"><span><b>Phones in the room</b><small>People scan the QR code on the welcome slide</small></span><input type="checkbox" data-key="dest:phones" /></label>
+				<label class="r-row" data-row="dest:livestream"><span><b>Livestream</b><small>Write the captions onto the stream picture (OBS or FreeShow output)</small></span><input type="checkbox" data-key="dest:livestream" /></label>
+				<label class="r-row" data-row="dest:zoom"><span><b>Zoom meeting</b><small>For people joining the service on Zoom</small></span><input type="checkbox" data-key="dest:zoom" /></label>
+			</section>
+
+			<section class="r-card" data-card>
+				<div class="r-head"><h2>Languages to offer</h2><span class="r-muted">Up to three</span></div>
+				<label class="r-row" data-row="target:vi"><span><b lang="vi">Tiếng Việt</b><small>Vietnamese</small></span><input type="checkbox" data-key="target:vi" /></label>
+				<label class="r-row" data-row="target:fa"><span><b lang="fa">فارسی</b><small>Farsi</small></span><input type="checkbox" data-key="target:fa" /></label>
+				<label class="r-row" data-row="target:zh-Hant"><span><b lang="zh-Hant">繁體中文</b><small>Traditional Chinese</small></span><input type="checkbox" data-key="target:zh-Hant" /></label>
+				<label class="r-field" data-row="two-way-room"><span><b>Who speaks at the front</b> <small>Two languages: each sentence is recognised as one or the other, and captioned in both</small></span>
+					<select data-key="two-way-room"><option value="en">English only</option><option value="both">English and Vietnamese</option></select>
+				</label>
+				<p class="r-small" data-text="two-way-room-note" data-hide-empty></p>
+				<label class="r-row" data-row="zoom-en"><span><b>English too</b><small>A smaller English line under each translation</small></span><input type="checkbox" data-key="zoom-en" /></label>
+				<p class="r-small">Only languages someone is reading get translated, so offering an extra one costs nothing.</p>
+			</section>
+
+			<section class="r-card" data-card>
+				<div class="r-head"><h2>Today's sermon <span class="r-muted">optional</span></h2></div>
+				<p class="r-small r-top0">A passage and a few names help the Bible quotes and names come out right. Both go to the AI straight away; names also help the speech recogniser from the next Start.</p>
+				<label class="r-field" data-row="passage">Bible passage
+					<input data-key="passage" placeholder="e.g. John 11:28-44" maxlength="120" />
+				</label>
+				<label class="r-field" data-row="notes">What's happening <span class="r-muted">(the occasion, the speaker, the topic)</span>
+					<textarea data-key="notes" rows="2" maxlength="500" placeholder="e.g. Sunday service. Pastor Josh is preaching on Practicing the Way."></textarea>
+				</label>
+				<label class="r-field" data-row="extra">Names and words that will come up <span class="r-muted">(one per line: people, places, terms)</span>
+					<textarea data-key="extra" rows="3" maxlength="3000" placeholder="e.g. Pastor Josh&#10;Practicing the Way"></textarea>
+				</label>
+				<p class="r-small" id="today-saved"></p>
 			</section>
 
 			<section class="r-card">
