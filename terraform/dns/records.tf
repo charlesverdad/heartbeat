@@ -40,3 +40,14 @@ resource "cloudflare_record" "dmarc" {
   ttl     = 1
   comment = "Terraform - DMARC (monitoring only) - owner: Charles"
 }
+
+# Domain ownership verification for the church's Apple Business account.
+# Apple looks for this TXT record on the apex; it sits beside the other apex TXT records.
+resource "cloudflare_record" "apple_business_verify" {
+  zone_id = var.cloudflare_zone_id
+  name    = "@"
+  content = "apple-domain-verification=30WtTFewr6gYYqvU"
+  type    = "TXT"
+  ttl     = 1
+  comment = "Terraform - Apple Business domain verification - owner: Charles"
+}
