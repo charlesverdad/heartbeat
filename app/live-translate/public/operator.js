@@ -38,6 +38,7 @@ const DEFAULTS = {
 	twoWay: false, // both ways: English <-> the first language, detected per sentence (in the room, or on Zoom)
 	twoWayAt: 0, // when two-way was turned on (the Sunday console turns it back off a day and a half later)
 	notes: '', // tonight's context for the AI (the occasion, the speaker, the topic), sent with each correction
+	volume: 1, // the input's volume before the level bar and Azure (1 = as captured); lower it for a loud speaker
 	agc: true, // Chrome's automatic gain: a quiet desk feed otherwise reaches Azure as silence (Sydney, 2026-12-08)
 	overlay: { lines: '2', size: '54', pos: 'bottom', bg: '0', en: false, interim: true, hold: 12 },
 	setup: null, // { v, dest: [...] } once the guided setup has been finished (or skipped); null opens it
@@ -84,6 +85,9 @@ const SHARE = 'share'; // the "another app or tab" choice in the input list
 const AGC_PARAM = new URLSearchParams(location.search).get('agc');
 const agcOn = () => (AGC_PARAM === '1' ? true : AGC_PARAM === '0' ? false : settings.agc);
 let audioCtx = null;
+let rawStream = null; // the sound as captured; mediaStream is it after the volume control
+let volCtx = null;
+let volNode = null;
 let tokenTimer = null;
 let restartTimer = null;
 let guardTimer = null;
@@ -426,6 +430,7 @@ function renderSettings() {
 // field brings back password managers, which once filled in a saved link here.)
 $('zoom-url').onfocus = (e) => (e.target.style.webkitTextSecurity = 'none');
 $('zoom-url').onblur = (e) => (e.target.style.webkitTextSecurity = 'disc');
+	showVolume();
 	$('agc').checked = agcOn();
 	$('agc').disabled = AGC_PARAM !== null;
 	for (const cb of document.querySelectorAll('input[name=target]')) cb.checked = settings.targets.includes(cb.value);
@@ -514,6 +519,13 @@ function bindSettings() {
 		showTwoWay();
 		onViewers();
 	};
+	$('volume').oninput = (e) => {
+		settings.volume = clamp(+e.target.value / 100, 0.05, 3, 1);
+		if (volNode) volNode.gain.value = settings.volume;
+		volCtx?.resume();
+		showVolume();
+	};
+	$('volume').onchange = () => save();
 	on('agc', (t) => {
 		settings.agc = t.checked;
 		if (!running) openInput(); // the level bar shows the difference straight away
@@ -699,9 +711,11 @@ async function openInput() {
 	if (!deviceId) return;
 	if (deviceId === SHARE) return openShare();
 	try {
-		mediaStream = await navigator.mediaDevices.getUserMedia({
-			audio: { deviceId: { exact: deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: agcOn(), channelCount: 1 },
-		});
+		mediaStream = withVolume(
+			await navigator.mediaDevices.getUserMedia({
+				audio: { deviceId: { exact: deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: agcOn(), channelCount: 1 },
+			}),
+		);
 		startMeter(mediaStream);
 	} catch (e) {
 		$('mic-note').textContent = `Could not open that input: ${e.message || e}`;
@@ -712,7 +726,7 @@ async function openInput() {
 async function openShare() {
 	const audio = await pickShare();
 	if (!audio) return;
-	mediaStream = new MediaStream(audio);
+	mediaStream = withVolume(new MediaStream(audio));
 	startMeter(mediaStream);
 }
 
@@ -738,7 +752,7 @@ async function openTwoWay() {
 	const dest = mixCtx.createMediaStreamDestination();
 	mixCtx.createMediaStreamSource(micStream).connect(dest);
 	mixCtx.createMediaStreamSource(new MediaStream(share)).connect(dest);
-	mediaStream = dest.stream;
+	mediaStream = withVolume(dest.stream);
 	const micName = micStream.getAudioTracks()[0]?.label || 'the microphone';
 	$('mic-note').textContent = `Two-way: listening to ${micName} and ${displayStream.getVideoTracks()[0]?.label || 'the shared window'}. Use headphones, or Zoom's sound reaches the microphone too and lines come out twice.`;
 	startMeter(mediaStream);
@@ -778,6 +792,29 @@ async function pickShare() {
 	return audio;
 }
 
+/**
+ * The volume control sits between the captured sound and everything that hears it (the level bar and Azure), so it
+ * can be turned down with a loudspeaker next to the microphone, and moved while captioning. It cannot undo sound
+ * that is already distorted on the way in: for that, move the device or turn the speaker down.
+ */
+function withVolume(stream) {
+	rawStream = stream;
+	volCtx = new AudioContext();
+	volNode = volCtx.createGain();
+	volNode.gain.value = settings.volume;
+	const dest = volCtx.createMediaStreamDestination();
+	volCtx.createMediaStreamSource(stream).connect(volNode).connect(dest);
+	return dest.stream;
+}
+
+// Chrome may hold audio made before the first click on the page paused; any click lets it run.
+document.addEventListener('pointerdown', () => (volCtx?.resume(), audioCtx?.resume()));
+
+function showVolume() {
+	$('volume').value = Math.round(settings.volume * 100);
+	$('volume-val').textContent = `${Math.round(settings.volume * 100)}%`;
+}
+
 function startMeter(stream) {
 	audioCtx = new AudioContext();
 	const src = audioCtx.createMediaStreamSource(stream);
@@ -803,6 +840,11 @@ function startMeter(stream) {
 function cleanupAudio() {
 	mediaStream?.getTracks().forEach((t) => t.stop());
 	mediaStream = null;
+	rawStream?.getTracks().forEach((t) => t.stop());
+	rawStream = null;
+	volCtx?.close();
+	volCtx = null;
+	volNode = null;
 	displayStream?.getTracks().forEach((t) => t.stop());
 	displayStream = null;
 	micStream?.getTracks().forEach((t) => t.stop());
@@ -1297,7 +1339,7 @@ document.addEventListener('visibilitychange', () => {
 	if (document.visibilityState !== 'visible' || !running) return;
 	keepAwake(true);
 	// iPadOS stops the microphone of a page left in the background (another app, the Home screen, a locked screen).
-	if (mediaStream && mediaStream.getAudioTracks().some((t) => t.readyState === 'ended'))
+	if (rawStream && rawStream.getAudioTracks().some((t) => t.readyState === 'ended'))
 		setState('The microphone stopped while this page was in the background. Press Stop captions, then Start captions again.');
 });
 
@@ -1313,8 +1355,9 @@ async function start() {
 			throw new Error('two languages at once needs the pulpit mic, desk feed or a microphone as the input under Sound, not "Another app or tab"');
 		if (twoWay() && settings.twoWayMix) {
 			if (!mixCtx || !displayStream) await openTwoWay();
-		} else if (!mediaStream || mixCtx || mediaStream.getAudioTracks().every((t) => t.readyState !== 'live')) await openInput();
+		} else if (!mediaStream || mixCtx || !rawStream || rawStream.getAudioTracks().every((t) => t.readyState !== 'live')) await openInput();
 		if (!mediaStream) throw new Error('no audio input');
+		await volCtx?.resume(); // Chrome starts audio made before a click paused; Start is a click
 		sessionId = crypto.randomUUID();
 		runId += 1;
 		running = true;

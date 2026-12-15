@@ -63,6 +63,11 @@
 							<div class="copyrow"><select id="mic"></select><button id="mic-refresh" class="icon" title="Look for inputs again" aria-label="Look for inputs again">↻</button></div>
 						</label>
 						<div class="meter" aria-label="Input level"><div id="level"></div></div>
+						<label class="volume">Volume
+							<input id="volume" type="range" min="5" max="200" step="5" value="100" aria-describedby="volume-hint" />
+							<output id="volume-val" for="volume">100%</output>
+						</label>
+						<p id="volume-hint" class="hint">Turn it down if the bar often goes red, for example with this device next to a loudspeaker. It changes what is translated straight away, even while captioning.</p>
 						<p id="mic-note" class="hint">The bar should move when someone speaks into the pulpit mic. The input can also be <strong>another app or tab</strong>, such as a Zoom meeting.</p>
 						<div id="mic-perm" class="mic-perm" role="alert" hidden>
 							<p id="mic-perm-text"></p>
