@@ -74,6 +74,16 @@ A guide for the FreeShow side, with screenshots, is served at `/guide`. Each roo
 4. Copy the **FreeShow overlay** link into a Website item on an overlay (once; the link stays the same). Put the
    **phone** QR on a welcome slide.
 
+### Remote control from a phone
+
+The operator page stays open on the computer (it keeps the microphone and Azure). From a phone, open
+`/operator/remote` (or **••• → Control from your phone** for a QR code), sign in the same way, and pick the room.
+The phone can start and stop captions, hide them from screens, caption anyway, change the input volume and clear the
+transcript; the operator page shows each press and who made it. Start from the phone cannot open Chrome's share
+picker, so a two-way Zoom-window setup or "another app or tab" input must be started on the computer.
+
+Start asks whether to clear lines from earlier (the transcript, and what phones and screens still show) when there are any.
+
 Overlay options (URL query): `lang=vi`, `lines=2`, `size=48`, `align=center|left|right`, `pos=bottom|top`,
 `interim=0|1`, `en=1` (English underneath), `hold=12` (seconds before fading), `color=ffffff`, `bg=1` (dark box).
 

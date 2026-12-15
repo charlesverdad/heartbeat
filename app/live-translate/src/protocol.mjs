@@ -6,6 +6,12 @@
 //   { t: 'final',   seg, en, tr: { vi: '...' }, lagMs?, src? }   src: language spoken, if not English (two-way)
 //   { t: 'status',  live: bool, hidden: bool }
 //   { t: 'clear' }
+//   { t: 'opstate', running, paused, hidden, ... }   for remote controls only (see cleanOpState)
+//   { t: 'ack', id, ok, error }                       the answer to a remote control's command
+// remote control (a phone, signed in like the operator) → room → publisher
+//   { t: 'cmd', cmd: 'start'|'stop'|'hide'|'show'|'force'|'volume'|'clear', value?, clear?, id }
+// room → publisher
+//   { t: 'viewers', n, langs }   { t: 'remotes', n }   { t: 'history', n }   { t: 'cmd', cmd, value?, clear?, id, by }
 // room → viewer
 //   { t: 'snapshot', cues: [cue], interim: msg|null, status }
 //   { t: 'interim', seg, en, tr }
@@ -75,12 +81,73 @@ export function parsePublisherMessage(raw) {
 			return { t: 'status', live: m.live === true, hidden: m.hidden === true };
 		case 'clear':
 			return { t: 'clear' };
+		case 'opstate':
+			return cleanOpState(m);
+		case 'ack':
+			return { t: 'ack', id: cleanId(m.id), ok: m.ok === true, error: short(m.error, 300) };
 		case 'offer':
 			// The languages the operator offers; viewers choose among them, and only languages someone watches are translated.
 			return { t: 'offer', langs: Array.isArray(m.langs) ? LANGS.filter((l) => m.langs.includes(l) && l !== 'en') : [] };
 		default:
 			return null;
 	}
+}
+
+function short(v, n) {
+	const s = cleanText(v);
+	return s ? s.slice(0, n) : '';
+}
+
+function cleanId(v) {
+	return typeof v === 'string' && /^[\w-]{1,40}$/.test(v) ? v : '';
+}
+
+const finite = (v, lo, hi) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : null);
+
+/** The operator page's state, as a remote control shows it. Only these fields, each bounded. */
+export function cleanOpState(m) {
+	return {
+		t: 'opstate',
+		running: m.running === true,
+		paused: m.paused === true,
+		hidden: m.hidden === true,
+		starting: m.starting === true,
+		headline: short(m.headline, 200),
+		state: short(m.state, 500),
+		viewers: Number.isInteger(m.viewers) ? finite(m.viewers, 0, 100000) : null,
+		volume: finite(m.volume, 0.05, 3) ?? 1,
+		level: finite(m.level, -120, 0),
+		input: short(m.input, 120),
+		pair: short(m.pair, 80),
+		langs: short(m.langs, 200),
+		audio: ['ok', 'click', 'none'].includes(m.audio) ? m.audio : 'none',
+		needs: short(m.needs, 300),
+		history: Number.isInteger(m.history) ? finite(m.history, 0, 100000) : 0,
+		note: short(m.note, 300),
+	};
+}
+
+export const REMOTE_CMDS = ['start', 'stop', 'hide', 'show', 'force', 'volume', 'clear'];
+
+/** The only message a remote control sends: one button press. */
+export function parseRemoteMessage(raw) {
+	if (typeof raw !== 'string' || raw.length > 500) return null;
+	let m;
+	try {
+		m = JSON.parse(raw);
+	} catch {
+		return null;
+	}
+	if (m?.t !== 'cmd' || !REMOTE_CMDS.includes(m.cmd)) return null;
+	const id = cleanId(m.id);
+	if (!id) return null;
+	if (m.cmd === 'volume') {
+		const v = finite(m.value, 0.05, 2);
+		return v === null ? null : { t: 'cmd', cmd: 'volume', value: v, id };
+	}
+	// Start, when the room holds lines from earlier: the phone asks first, then says whether to clear them.
+	if (m.cmd === 'start' && typeof m.clear === 'boolean') return { t: 'cmd', cmd: 'start', clear: m.clear, id };
+	return { t: 'cmd', cmd: m.cmd, id };
 }
 
 /** A language a viewer can ask for (English is the source and always there), or '' if it is not one. */

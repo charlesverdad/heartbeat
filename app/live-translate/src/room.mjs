@@ -1,10 +1,11 @@
 // One Durable Object per room (a fixed name such as "sydney"). The operator page is the single publisher;
-// phones and FreeShow overlays are subscribers. Uses the WebSocket Hibernation API, so idle
+// phones and FreeShow overlays are subscribers. Remote controls (an operator's phone, signed in through Access) press
+// the operator page's buttons through the room: the sound and Azure stay on the operator's computer. Uses the WebSocket Hibernation API, so idle
 // connections cost nothing and there is no wall-clock limit on how long a viewer stays connected.
 // https://developers.cloudflare.com/durable-objects/best-practices/websockets/
 
 import { DurableObject } from 'cloudflare:workers';
-import { countLangs, parsePublisherMessage, parseViewerMessage, viewerLang } from './protocol.mjs';
+import { countLangs, parsePublisherMessage, parseRemoteMessage, parseViewerMessage, viewerLang } from './protocol.mjs';
 import { STOP_GRACE_MS, cutoff, nextAlarm, purgeDue } from './retention.mjs';
 
 const KEEP_CUES = 300; // history kept per channel (about an hour of sermon)
@@ -100,9 +101,29 @@ export class ChannelRoom extends DurableObject {
 		}
 	}
 
+	/** Tell the operator page how many remote controls are open: it reports its state only while one is. */
+	tellRemotes(except) {
+		const data = JSON.stringify({ t: 'remotes', n: this.ctx.getWebSockets('ctl').filter((s) => s !== except).length });
+		for (const ws of this.ctx.getWebSockets('pub')) {
+			try {
+				ws.send(data);
+			} catch {}
+		}
+	}
+
+	toRemotes(msg) {
+		const data = JSON.stringify(msg);
+		for (const ws of this.ctx.getWebSockets('ctl')) {
+			try {
+				ws.send(data);
+			} catch {}
+		}
+	}
+
+	/** Viewers and remote controls (which show the latest lines too). */
 	broadcast(msg) {
 		const data = JSON.stringify(msg);
-		for (const ws of this.ctx.getWebSockets('sub')) {
+		for (const ws of [...this.ctx.getWebSockets('sub'), ...this.ctx.getWebSockets('ctl')]) {
 			try {
 				ws.send(data);
 			} catch {
@@ -114,7 +135,7 @@ export class ChannelRoom extends DurableObject {
 	async fetch(request) {
 		if (request.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket', { status: 426 });
 		const params = new URL(request.url).searchParams;
-		const role = params.get('role') === 'pub' ? 'pub' : 'sub';
+		const role = ['pub', 'ctl'].includes(params.get('role')) ? params.get('role') : 'sub';
 		const { 0: client, 1: server } = new WebSocketPair();
 		if (role === 'pub') {
 			// One operator at a time: a new operator page replaces the old one (e.g. after a reload).
@@ -127,17 +148,42 @@ export class ChannelRoom extends DurableObject {
 		const preview = role === 'sub' && params.get('preview') === '1';
 		this.ctx.acceptWebSocket(server, preview ? [role, 'preview'] : [role]);
 		if (role === 'sub') server.serializeAttachment({ lang: viewerLang(params.get('lang')) });
-		if (role === 'sub') {
+		if (role === 'ctl') {
+			server.serializeAttachment({ who: (params.get('who') || '').slice(0, 120) });
+			server.send(JSON.stringify(this.snapshot()));
+			if (this.opstate && this.ctx.getWebSockets('pub').length) server.send(JSON.stringify(this.opstate));
+			this.tellRemotes(); // the operator page sends its state as soon as it hears a remote is open
+		} else if (role === 'sub') {
 			server.send(JSON.stringify(this.snapshot()));
 			if (!preview) this.tellViewers();
 		} else {
 			this.broadcast({ ...this.status(), pub: true });
 			this.tellViewers();
+			this.tellRemotes();
+			// Lines from earlier (kept for a while after a Stop): Start asks whether to clear them.
+			const n = this.sql.exec(`SELECT COUNT(*) AS n FROM cues WHERE at >= ?`, cutoff(Date.now())).one().n;
+			server.send(JSON.stringify({ t: 'history', n }));
 		}
 		return new Response(null, { status: 101, webSocket: client });
 	}
 
 	async webSocketMessage(ws, raw) {
+		if (this.ctx.getTags(ws).includes('ctl')) {
+			const m = parseRemoteMessage(typeof raw === 'string' ? raw : '');
+			if (!m) return;
+			const pubs = this.ctx.getWebSockets('pub');
+			if (!pubs.length) {
+				ws.send(JSON.stringify({ t: 'ack', id: m.id, ok: false, error: 'The operator computer is not connected to this room.' }));
+				return;
+			}
+			const by = ws.deserializeAttachment()?.who || '';
+			for (const p of pubs) {
+				try {
+					p.send(JSON.stringify({ ...m, by }));
+				} catch {}
+			}
+			return;
+		}
 		if (!this.ctx.getTags(ws).includes('pub')) {
 			// A viewer only says which language it is showing now.
 			const m = parseViewerMessage(typeof raw === 'string' ? raw : '');
@@ -149,6 +195,16 @@ export class ChannelRoom extends DurableObject {
 		}
 		const msg = parsePublisherMessage(typeof raw === 'string' ? raw : new TextDecoder().decode(raw));
 		if (!msg) return;
+		// For remote controls only: kept in memory (it is resent every second while a remote is open), never stored.
+		if (msg.t === 'opstate') {
+			this.opstate = msg;
+			this.toRemotes(msg);
+			return;
+		}
+		if (msg.t === 'ack') {
+			this.toRemotes(msg);
+			return;
+		}
 		const status = this.getMeta('status', { live: false, hidden: false });
 
 		if (msg.t === 'status') {
@@ -196,12 +252,19 @@ export class ChannelRoom extends DurableObject {
 		try {
 			ws.close(code, reason);
 		} catch {}
-		if (this.ctx.getTags(ws).includes('pub')) this.broadcast(this.status());
-		else this.tellViewers(ws);
+		this.gone(ws);
 	}
 
 	async webSocketError(ws) {
-		if (this.ctx.getTags(ws).includes('pub')) this.broadcast(this.status());
+		this.gone(ws);
+	}
+
+	gone(ws) {
+		const tags = this.ctx.getTags(ws);
+		if (tags.includes('pub')) {
+			this.opstate = null;
+			this.broadcast(this.status());
+		} else if (tags.includes('ctl')) this.tellRemotes(ws);
 		else this.tellViewers(ws);
 	}
 }

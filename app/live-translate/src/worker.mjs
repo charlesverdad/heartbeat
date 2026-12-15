@@ -10,6 +10,9 @@
 //   /api/lines             logged lines (raw Azure, AI-corrected, translations) for review (Access)
 //   /api/usage             today's usage against the caps, and recent sessions with cost (Access)
 //   /ws/pub/<room>         operator → room WebSocket (Access)
+//   /operator/remote       remote control for a running operator page, from a phone (Access)
+//   /api/rooms             each room's state, for the remote control's room list (Access)
+//   /ws/pub/<room>/remote  remote control ↔ room WebSocket (Access); the room passes its presses to the operator page
 //   /<room>                short link for the phone QR → /c/<room>
 //   /c/<room>              phone view (public)
 //   /o/<room>              transparent overlay for a FreeShow Website item (public)
@@ -150,7 +153,8 @@ export default {
 		}
 
 		// ---- operator: Cloudflare Access ----------------------------------------
-		const needsAccess = path === '/operator' || path === '/operator/' || path.startsWith('/api/') || (parts[0] === 'ws' && parts[1] === 'pub');
+		// /operator/remote and /ws/pub/<room>/remote sit under the Access application's /operator and /ws/pub paths.
+		const needsAccess = path === '/operator' || path === '/operator/' || path === '/operator/remote' || path.startsWith('/api/') || (parts[0] === 'ws' && parts[1] === 'pub');
 		if (needsAccess) {
 			const who = await verifyAccess(request, env);
 			if (!who) return json({ error: 'forbidden' }, 403);
@@ -161,6 +165,16 @@ export default {
 			}
 
 			if (path === '/operator' || path === '/operator/') return asset(env, request, '/operator.html');
+			if (path === '/operator/remote') return asset(env, request, '/remote.html');
+			if (path === '/api/rooms' && request.method === 'GET') {
+				const list = await Promise.all(
+					rooms.map(async (room) => {
+						const s = await roomStub(env, room).status().catch(() => null);
+						return { room, pub: !!s?.pub, live: !!s?.live, hidden: !!s?.hidden };
+					}),
+				);
+				return json({ rooms: list });
+			}
 
 			if (path === '/api/token' && request.method === 'POST') {
 				if (!env.AZURE_SPEECH_KEY || !env.AZURE_SPEECH_REGION) return json({ error: 'Azure Speech is not configured' }, 503);
@@ -252,6 +266,15 @@ export default {
 					rooms,
 					customSpeechEndpointId: env.CUSTOM_SPEECH_ENDPOINT_ID || '',
 				});
+			}
+			if (parts[0] === 'ws' && parts[1] === 'pub' && parts.length === 4 && parts[3] === 'remote') {
+				if (!isRoom(parts[2], rooms)) return json({ error: 'unknown room' }, 400);
+				// The same cross-site guard as the operator's socket: a remote presses the operator's buttons.
+				if (request.headers.get('Origin') !== url.origin) return json({ error: 'bad origin' }, 403);
+				if (request.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket', { status: 426 });
+				const u = new URL(request.url);
+				u.search = `?${new URLSearchParams({ role: 'ctl', who: who.email })}`;
+				return roomStub(env, parts[2]).fetch(new Request(u, request));
 			}
 			if (parts[0] === 'ws' && parts[1] === 'pub' && parts.length === 3) {
 				if (!isRoom(parts[2], rooms)) return json({ error: 'unknown room' }, 400);

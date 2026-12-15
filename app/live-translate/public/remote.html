@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8" />
+	<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+	<meta name="theme-color" content="#ffffff" />
+	<title>Remote · Live translation</title>
+	<link rel="icon" href="/brand/favicon.svg" type="image/svg+xml" />
+	<link rel="apple-touch-icon" href="/brand/apple-touch-icon.png" />
+	<link rel="stylesheet" href="/app.css" />
+	<link rel="stylesheet" href="/remote.css" />
+</head>
+<body class="remote">
+	<header class="r-top">
+		<a class="r-home" href="/" aria-label="Heartbeat, back to home"><img src="/brand/heartbeat-lockup-black.svg" alt="Heartbeat" /></a>
+		<span class="r-app">Remote</span>
+		<span id="conn" class="pill">offline</span>
+	</header>
+
+	<main class="r-page">
+		<!-- which operator page to control -->
+		<section id="pick" aria-labelledby="h-pick">
+			<h1 id="h-pick">Which operator?</h1>
+			<p class="r-lede">Pick the room whose operator page you want to control. That computer keeps the microphone and does the translating; this phone presses its buttons.</p>
+			<ul id="rooms" class="r-rooms" aria-live="polite"></ul>
+			<p id="rooms-note" class="r-note"></p>
+			<button id="rooms-refresh" type="button" class="r-quiet">Refresh</button>
+		</section>
+
+		<!-- controlling one -->
+		<section id="ctl" hidden aria-labelledby="headline">
+			<div class="r-roombar">
+				<button id="back" type="button" class="r-back" aria-label="Choose another room">‹ Rooms</button>
+				<strong id="room-name"></strong>
+			</div>
+
+			<p id="offline" class="r-warn" hidden>The operator page for this room isn't open on a computer. Open it there (and leave it open), or choose another room.</p>
+
+			<section class="r-card r-status">
+				<p class="r-eyebrow"><span id="pill" class="pill">Not live</span><span id="viewers"></span></p>
+				<h1 id="headline">Connecting…</h1>
+				<p id="state" class="r-state"></p>
+				<div class="meter" aria-label="Input level on the computer"><div id="level"></div></div>
+				<p id="input" class="r-small"></p>
+				<p id="audio-warn" class="r-warn" hidden>Chrome on the computer is holding the sound until someone clicks the operator page. Click anywhere on it once.</p>
+				<p id="needs" class="r-warn" hidden></p>
+			</section>
+
+			<div id="start-ask" class="r-card r-ask" role="alertdialog" aria-labelledby="start-ask-text" hidden>
+				<p id="start-ask-text"></p>
+				<div class="r-ask-btns">
+					<button id="start-clear" type="button" class="primary">Clear and start</button>
+					<button id="start-keep" type="button">Keep and start</button>
+					<button id="start-cancel" type="button" class="r-quiet">Cancel</button>
+				</div>
+			</div>
+			<div class="r-actions">
+				<button id="start" type="button" class="primary">Start captions</button>
+				<button id="hide" type="button" disabled>Hide from screens</button>
+				<button id="force" type="button" hidden>Caption anyway</button>
+			</div>
+			<p id="result" class="r-result" role="status" aria-live="polite"></p>
+
+			<section class="r-card">
+				<label class="r-vol" for="volume"><span>Volume</span><output id="volume-val" for="volume">100%</output></label>
+				<input id="volume" type="range" min="5" max="200" step="5" value="100" />
+				<p class="r-small">Turn it down if the bar often goes red, for example with the computer next to a loudspeaker.</p>
+			</section>
+
+			<section class="r-card">
+				<div class="r-lines-head"><h2>Latest lines</h2><button id="clear" type="button" class="r-quiet">Clear transcript</button></div>
+				<ol id="lines" class="r-lines" aria-live="off"></ol>
+				<p id="lines-empty" class="r-small">Nothing yet.</p>
+			</section>
+
+			<p id="last" class="r-small r-foot"></p>
+		</section>
+	</main>
+	<script type="module" src="/remote.js"></script>
+</body>
+</html>

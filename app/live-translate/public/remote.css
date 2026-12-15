@@ -1,0 +1,74 @@
+/* The remote control: an operator's phone pressing a running operator page's buttons. Phone first; tokens in app.css. */
+body.remote { background: var(--subtle); min-height: 100vh; min-height: 100dvh; }
+
+.r-top { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 12px; height: 60px; padding: 0 16px; padding-top: env(safe-area-inset-top); background: var(--surface); border-bottom: 1px solid var(--line); }
+.r-home { display: inline-flex; }
+.r-home img { height: 26px; display: block; }
+.r-app { font-weight: 600; font-size: 16px; flex: 1; }
+.pill.live { background: var(--accent); color: #fff; }
+.pill.live::before { background: #fff; }
+
+.r-page { max-width: 560px; margin: 0 auto; padding: 20px 16px calc(40px + env(safe-area-inset-bottom)); }
+.r-page h1 { font-size: 30px; line-height: 1.05; letter-spacing: -0.035em; font-weight: 700; margin: 0; }
+.r-page h2 { font-size: 15px; font-weight: 600; margin: 0 0 10px; }
+.r-lede { margin: 10px 0 18px; color: var(--text-2); font-size: 15px; line-height: 1.45; }
+.r-small { margin: 8px 0 0; color: var(--text-3); font-size: 13px; line-height: 1.4; }
+.r-note { color: var(--text-3); font-size: 14px; }
+.r-quiet { border: 0; background: none; color: var(--text-3); text-decoration: underline; text-underline-offset: 2px; padding: 10px 0; min-height: 44px; }
+
+/* start: lines from earlier */
+.r-ask p { margin: 0 0 14px; font-size: 15px; line-height: 1.45; }
+.r-ask-btns { display: grid; gap: 10px; }
+.r-ask-btns button { width: 100%; min-height: 52px; font-size: 16px; font-weight: 600; border-radius: 14px; }
+.r-ask-btns .r-quiet { min-height: 44px; font-weight: 500; }
+.r-lines-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: -10px 0 0; }
+.r-lines-head h2 { margin: 0; }
+.r-lines-head .r-quiet.armed { color: var(--accent-text); font-weight: 600; }
+.r-lines-head + .r-lines, .r-lines-head ~ .r-small { margin-top: 10px; }
+
+/* rooms */
+.r-rooms { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.r-rooms button { width: 100%; display: flex; align-items: center; gap: 12px; text-align: left; padding: 16px; min-height: 64px; border-radius: 16px; border: 1px solid var(--line-strong); background: var(--surface); }
+.r-rooms button:disabled { opacity: 1; cursor: default; background: var(--subtle); color: var(--text-3); }
+.r-rooms .name { font-weight: 600; font-size: 17px; flex: 1; }
+.r-rooms .what { font-size: 13px; color: var(--text-3); }
+.r-rooms .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--text-4); flex: none; }
+.r-rooms .dot.on { background: var(--ok); }
+.r-rooms .dot.live { background: var(--accent); }
+
+/* controlling */
+.r-roombar { display: flex; align-items: center; gap: 10px; margin: -4px 0 14px; }
+.r-back { border: 0; background: none; padding: 10px 8px 10px 0; min-height: 44px; color: var(--text-3); font-size: 15px; }
+.r-roombar strong { font-size: 15px; }
+.r-card { background: var(--surface); border: 1px solid var(--line); border-radius: 18px; padding: 18px; margin: 0 0 14px; }
+.r-eyebrow { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; font-size: 13px; color: var(--text-3); }
+.r-state { margin: 8px 0 14px; color: var(--text-2); font-size: 15px; line-height: 1.45; }
+.meter { height: 10px; background: var(--line); border-radius: 99px; overflow: hidden; }
+.meter div { height: 100%; width: 0; background: var(--ink); transition: width 0.25s linear; }
+.meter div.clip { background: var(--accent); }
+.meter div.quiet { background: var(--text-4); }
+.r-warn { margin: 12px 0 0; padding: 12px 14px; border-radius: 12px; background: #fbf1da; color: #7a5410; font-size: 14px; line-height: 1.45; }
+.r-roombar + .r-warn { margin: 0 0 14px; }
+
+.r-actions { display: grid; gap: 10px; margin: 0 0 6px; }
+.r-actions button { width: 100%; min-height: 56px; font-size: 17px; font-weight: 600; border-radius: 16px; }
+.r-actions button.stop { background: var(--accent); border-color: var(--accent); color: #fff; }
+.r-actions button.confirm { background: #fff; border: 2px solid var(--accent); color: var(--accent-text); }
+.r-result { min-height: 20px; margin: 4px 2px 14px; font-size: 14px; color: var(--text-2); line-height: 1.4; }
+.r-result.bad { color: var(--accent-text); }
+
+.r-vol { display: flex; justify-content: space-between; align-items: baseline; font-weight: 600; font-size: 15px; margin: 0 0 10px; }
+.r-vol output { font-weight: 500; font-variant-numeric: tabular-nums; }
+#volume { width: 100%; padding: 0; border: 0; height: 36px; accent-color: var(--ink); }
+
+.r-lines { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+.r-lines li { font-size: 15px; line-height: 1.4; }
+.r-lines .tr { display: block; color: var(--text-3); font-size: 14px; margin-top: 2px; }
+.r-lines li.interim { color: var(--text-3); font-style: italic; }
+.r-foot { margin-top: 18px; }
+
+@media (min-width: 720px) {
+	.r-page { padding-top: 40px; }
+	.r-actions { grid-template-columns: 1fr 1fr; }
+	.r-actions #start { grid-column: 1 / -1; }
+}

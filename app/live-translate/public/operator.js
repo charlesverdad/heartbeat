@@ -96,6 +96,11 @@ let recSession = 0;
 let runId = 0; // bumped by start() and stop(): an open that finishes after either is thrown away
 // Nobody watching (no phone, no FreeShow overlay): Azure is switched off until someone opens the captions.
 let viewers = null; // null until the room has told us
+let remotes = 0; // phones open on /operator/remote for this room
+let remoteTimer = null;
+let lastDb = null; // the level bar's latest reading, for the remote's bar
+let remoteSaid = ''; // what the last remote press did, shown here and on the phones
+let roomLines = 0; // lines the room held from earlier when this page connected (Start asks whether to clear them)
 let paused = false;
 let pausedAt = 0;
 let pausedMs = 0;
@@ -183,6 +188,9 @@ function connectPublisher() {
 			langCounts = m.langs && typeof m.langs === 'object' ? m.langs : null;
 			onViewers();
 		}
+		if (m.t === 'remotes' && Number.isInteger(m.n)) onRemotes(m.n);
+		if (m.t === 'history' && Number.isInteger(m.n)) roomLines = m.n;
+		if (m.t === 'cmd' && typeof m.cmd === 'string') runRemote(m);
 	};
 }
 
@@ -306,6 +314,7 @@ function switchRoom(room) {
 	} catch {}
 	pendingFinals.length = 0;
 	viewers = null; // the new room tells us its own count
+	onRemotes(0); // and its own remote controls
 	connectPublisher();
 	renderLinks();
 }
@@ -520,10 +529,8 @@ function bindSettings() {
 		onViewers();
 	};
 	$('volume').oninput = (e) => {
-		settings.volume = clamp(+e.target.value / 100, 0.05, 3, 1);
-		if (volNode) volNode.gain.value = settings.volume;
+		setVolume(+e.target.value / 100);
 		volCtx?.resume();
-		showVolume();
 	};
 	$('volume').onchange = () => save();
 	on('agc', (t) => {
@@ -575,8 +582,18 @@ function bindSettings() {
 			setTimeout(() => (b.textContent = was), 1500);
 		};
 	}
-	$('start').onclick = () => (running ? stop('Stopped.', 'operator') : start());
+	$('start').onclick = () => {
+		if (running) return stop('Stopped.', 'operator');
+		// Lines from earlier are still on the phones and screens (and in the transcript): ask before mixing them in.
+		const n = historyCount();
+		if (!n) return start();
+		$('start-ask-text').textContent = `${n === 1 ? 'One line' : `${n} lines`} from earlier ${n === 1 ? 'is' : 'are'} still in the transcript and on the phones and screens. Clear ${n === 1 ? 'it' : 'them'} before starting?`;
+		$('start-ask').hidden = false;
+		$('start-clear').focus();
+	};
 	$('force').onclick = forceOn;
+	$('menu-remote').onclick = showRemoteCard;
+	$('remote-close').onclick = () => ($('remote-card').hidden = true);
 	$('hide').onclick = () => {
 		hidden = !hidden;
 		if (!hidden && recognizer) privateBefore = (performance.now() - streamStartMs) * 10000;
@@ -593,7 +610,11 @@ function bindSettings() {
 		a.download = `live-transcript-${settings.room}-${new Date().toISOString().slice(0, 16).replace(':', '')}.txt`;
 		a.click();
 	};
-	$('clear').onclick = () => publish({ t: 'clear' });
+	$('clear').onclick = clearTranscript;
+	$('menu-clear').onclick = clearTranscript;
+	$('start-clear').onclick = () => ($('start-ask').hidden = true, clearTranscript(), start());
+	$('start-keep').onclick = () => ($('start-ask').hidden = true, start());
+	$('start-cancel').onclick = () => ($('start-ask').hidden = true);
 	$('usage-refresh').onclick = () => loadUsage();
 }
 
@@ -810,6 +831,20 @@ function withVolume(stream) {
 // Chrome may hold audio made before the first click on the page paused; any click lets it run.
 document.addEventListener('pointerdown', () => (volCtx?.resume(), audioCtx?.resume()));
 
+function setVolume(v) {
+	settings.volume = clamp(v, 0.05, 3, 1);
+	if (volNode) volNode.gain.value = settings.volume;
+	showVolume();
+}
+
+/** Resume the audio graphs; false if Chrome still holds them (no click on this page yet). */
+async function wakeAudio() {
+	const ctxs = [volCtx, mixCtx].filter((c) => c && c.state !== 'closed');
+	if (ctxs.every((c) => c.state === 'running')) return true;
+	await Promise.race([Promise.all(ctxs.map((c) => c.resume().catch(() => {}))), new Promise((r) => setTimeout(r, 1000))]);
+	return ctxs.every((c) => c.state === 'running');
+}
+
 function showVolume() {
 	$('volume').value = Math.round(settings.volume * 100);
 	$('volume-val').textContent = `${Math.round(settings.volume * 100)}%`;
@@ -831,6 +866,7 @@ function startMeter(stream) {
 		const pct = `${Math.max(0, Math.min(100, ((db + 60) / 60) * 100))}%`;
 		$('level').style.width = $('level2').style.width = pct;
 		$('level').className = $('level2').className = db > -3 ? 'clip' : db < -50 ? 'quiet' : '';
+		lastDb = db;
 		ui?.onLevel(db);
 		requestAnimationFrame(tick);
 	};
@@ -1256,6 +1292,17 @@ function scheduleRestart() {
 }
 
 // ---------------------------------------------------------------- transcript
+const historyCount = () => Math.max(transcript.length, roomLines);
+
+/** Clears the transcript here and the room's lines (phones, overlays and the camera page clear too). */
+function clearTranscript() {
+	transcript.length = 0;
+	roomLines = 0;
+	$('log').innerHTML = '<li class="log-empty">Captions will appear here.</li>';
+	publish({ t: 'clear' });
+	sendOpState();
+}
+
 function addLog(en, tr, asr, dropped = false) {
 	const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 	transcript.push({ time, en, tr, asr, dropped });
@@ -1280,6 +1327,123 @@ function addLog(en, tr, asr, dropped = false) {
 	li.append(p1);
 	$('log').prepend(li);
 	while ($('log').children.length > 300) $('log').lastChild.remove();
+}
+
+// ---------------------------------------------------------------- remote control (a phone on /operator/remote)
+// The phone presses this page's buttons through the room. The sound and Azure stay here, so every press runs the same
+// code as a click, and the page shows what changed and who did it.
+function onRemotes(n) {
+	remotes = n;
+	clearInterval(remoteTimer);
+	remoteTimer = null;
+	if (remotes > 0) {
+		sendOpState();
+		remoteTimer = setInterval(sendOpState, 1000); // the level bar and the state, while a phone is looking
+	}
+	showRemoteNote();
+}
+
+function showRemoteNote() {
+	const parts = [];
+	if (remotes > 0) parts.push(remotes === 1 ? 'A phone is controlling this page.' : `${remotes} phones are controlling this page.`);
+	if (remoteSaid) parts.push(remoteSaid);
+	$('remote-note').textContent = parts.join(' ');
+	$('remote-note').hidden = !parts.length;
+}
+
+/** What a start from the phone cannot do alone (Chrome asks the person at the computer). */
+function remoteNeeds() {
+	if (running) return '';
+	if (twoWay() && settings.twoWayMix && !(mixCtx && displayStream)) return 'Start needs the computer: Chrome asks there which Zoom window to share.';
+	if ($('mic').value === SHARE && !mediaStream) return 'Start needs the computer: Chrome asks there which app or tab to listen to.';
+	return '';
+}
+
+function opState() {
+	return {
+		t: 'opstate',
+		running,
+		paused,
+		hidden,
+		starting: !running && $('start').disabled,
+		headline: $('headline').textContent,
+		state: $('state').textContent,
+		viewers,
+		volume: settings.volume,
+		level: lastDb === null ? null : Math.round(lastDb),
+		input: $('mic').selectedOptions[0]?.textContent || '',
+		pair: twoWay() ? pairText() : '',
+		langs: $('langs-watched')?.textContent || '',
+		audio: !mediaStream ? 'none' : [volCtx, mixCtx].some((c) => c && c.state === 'suspended') ? 'click' : 'ok',
+		needs: remoteNeeds(),
+		history: running ? 0 : historyCount(),
+		note: remoteSaid,
+	};
+}
+
+function sendOpState() {
+	if (remotes > 0) publish(opState());
+}
+
+const REMOTE_LABEL = { clear: 'Cleared the transcript', start: 'Started captions', stop: 'Stopped captions', hide: 'Hid captions from screens', show: 'Showed captions on screens', force: 'Captioning anyway', volume: 'Set the volume' };
+
+async function runRemote(m) {
+	let error = '';
+	try {
+		switch (m.cmd) {
+			case 'start': {
+				if (running || $('start').disabled) break;
+				const needs = remoteNeeds();
+				if (needs) throw new Error(needs);
+				$('start-ask').hidden = true;
+				if (m.clear === true) clearTranscript();
+				await start();
+				if (!running) error = $('state').textContent || 'Could not start.';
+				break;
+			}
+			case 'stop':
+				if (running) await stop('Stopped from a phone.', 'remote');
+				break;
+			case 'hide':
+			case 'show':
+				if (!running) throw new Error('Captions are not running.');
+				if (hidden !== (m.cmd === 'hide')) $('hide').click();
+				break;
+			case 'force':
+				if (running && paused) forceOn();
+				break;
+			case 'clear':
+				clearTranscript();
+				break;
+			case 'volume':
+				if (!Number.isFinite(m.value)) throw new Error('bad volume');
+				setVolume(m.value);
+				save();
+				break;
+			default:
+				throw new Error('unknown command');
+		}
+	} catch (e) {
+		error = String(e.message || e);
+	}
+	const who = typeof m.by === 'string' && m.by ? m.by.split('@')[0] : 'a phone';
+	const time = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+	const extra = m.cmd === 'volume' ? ` to ${Math.round(settings.volume * 100)}%` : m.cmd === 'start' && m.clear === true ? ' (transcript cleared first)' : '';
+	remoteSaid = error ? `${time}: ${who}'s phone could not do that: ${error}` : `${time}: ${REMOTE_LABEL[m.cmd]}${extra} from ${who}'s phone.`;
+	showRemoteNote();
+	publish({ t: 'ack', id: typeof m.id === 'string' ? m.id : '', ok: !error, error });
+	sendOpState();
+}
+
+function showRemoteCard() {
+	const link = `${location.origin}/operator/remote${settings.room ? `?room=${encodeURIComponent(settings.room)}` : ''}`;
+	$('remote-link').href = link;
+	$('remote-link').textContent = link;
+	const qr = qrcode(0, 'M');
+	qr.addData(link);
+	qr.make();
+	$('remote-qr').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
+	$('remote-card').hidden = false;
 }
 
 // ---------------------------------------------------------------- run / stop / guardrails
@@ -1357,7 +1521,8 @@ async function start() {
 			if (!mixCtx || !displayStream) await openTwoWay();
 		} else if (!mediaStream || mixCtx || !rawStream || rawStream.getAudioTracks().every((t) => t.readyState !== 'live')) await openInput();
 		if (!mediaStream) throw new Error('no audio input');
-		await volCtx?.resume(); // Chrome starts audio made before a click paused; Start is a click
+		// Chrome holds audio made before the page's first click; Start is a click, but a phone's Start is not.
+		if (!(await wakeAudio())) throw new Error('Chrome is holding this page\'s sound until someone clicks it. Click anywhere on the operator page on the computer once, then start again');
 		sessionId = crypto.randomUUID();
 		runId += 1;
 		running = true;
