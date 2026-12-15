@@ -383,7 +383,8 @@ function renderLinks() {
 	const cq = new URLSearchParams(q);
 	if (twoWay()) {
 		cq.set('lang2', 'en');
-		cq.set('others', '1'); // each box shows only what the other side said
+		// Each box shows every line in its own language (2026-12-15: with only the other side's words, nothing said in
+		// English ever reached the English box). "Other side only" on the camera page brings that back.
 		cq.delete('en');
 	}
 	$('cam-link').href = `/cam/${settings.room}?${cq}`;
