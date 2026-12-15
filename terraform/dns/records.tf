@@ -46,7 +46,7 @@ resource "cloudflare_record" "dmarc" {
 resource "cloudflare_record" "apple_business_verify" {
   zone_id = var.cloudflare_zone_id
   name    = "@"
-  content = "apple-domain-verification=30WtTFewr6gYYqvU"
+  content = "apple-domain-verification=pF30dGoFMi7dOWof"
   type    = "TXT"
   ttl     = 1
   comment = "Terraform - Apple Business domain verification - owner: Charles"
