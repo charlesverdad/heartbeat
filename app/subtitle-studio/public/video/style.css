@@ -383,3 +383,8 @@ mark.chg { background: #fde9a8; border-radius: 4px; padding: 0 2px; font-weight:
 .choices-cell { padding-right: 0 !important; }
 .choices-cell .choices { margin-top: 0; }
 .t td .choose { font-size: 13px; margin-top: 6px; text-align: start; }
+
+/* Names the AI should know (notes.js) */
+.notes-box { display: grid; gap: 8px; }
+.notes-label { font-size: 14px; font-weight: 600; }
+.notes-text { width: 100%; }

@@ -829,11 +829,27 @@ def stage_resolving(jc, job, work):
             return (f"AI checking part {p} of {n}: {what}", None)
 
         checked, res = set(), {}
+        # Names first, over the whole sermon (a name met in one part fixes its variants in another).
+        # Only suggestions: a failed names call is skipped with a line, never the job.
+        service = P.service_block(job.get("title"), (job.get("data") or {}).get("notes"))
+        nm = []
+        cur_text = {s["sid"]: s.get("text") for s in cur}
+        all_lines = [{"sid": s["sid"], "text": cur_text.get(s["sid"]) or s["text"]} for s in sents if s["kind"] == "speech"]
+        try:
+            with ticker(lambda _s: ("AI listing the names in the sermon", None), every=5):
+                nm = P.names(prov, all_lines, vs, service)
+            ACT.step(f"{len(nm)} name{'s' if len(nm) != 1 else ''} found to check" if nm else "No misheard names found")
+        except BudgetExceeded:
+            ACT.step("The names check stopped: this video's AI budget is used up")
+        except P.ProviderError as e:
+            ACT.step(f"Names check skipped: {resolver_reason(e)}")
         try:
             with ticker(alive, every=5):
-                res = P.resolve(prov, lines, vs, on_part=on_part, checked=checked)
+                res = P.resolve(prov, lines, vs, on_part=on_part, checked=checked, names=nm, service=service)
         except BudgetExceeded:
             ACT.step("AI suggestions stopped: this video's AI budget is used up (the unsure words are still marked)")
+        if nm:
+            P.merge_name_fixes(res, lines, nm)
         for sid in checked:
             if suggestions.get(sid, {}).get("decision") == "unchecked":
                 suggestions[sid]["decision"] = "keep"   # the AI read it and found it fine

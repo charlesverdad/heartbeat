@@ -7,6 +7,7 @@ import * as B from './briefs.gen.mjs';
 export const MAX_TOKENS = 16000;
 export const KIND_TRANSLATE = 'translate';
 export const KIND_RESOLVE = 'resolve';
+export const KIND_NAMES = 'names';
 
 /** Lines missing after the first answer are asked for one by one when there are at most this many. */
 export const ALONE_MAX = 10;
@@ -123,6 +124,118 @@ export async function translateBatch(complete, lang, batch, brief, glossary, { m
 	return { translations: Object.fromEntries(got), missing: items.filter((s) => !got.has(s.id)).map((s) => s.id) };
 }
 
+// ---------------------------------------------------------------- names pass (provider.py names())
+
+export const NAMES_MAX_ROWS = 2000;
+// Verbatim from provider.py NAMES_SYSTEM (test/names.test.mjs checks the two are the same).
+export const NAMES_SYSTEM = `You read the whole transcript of a church service, produced by speech recognition, and list
+the NAMES in it that the recogniser got wrong. Names are the commonest and costliest error: people (first
+names, full names), places, the church, ministries, Bible people and places, and any unusual proper word.
+
+For every name that is spoken in this service, give its right spelling and EVERY way the transcript
+misheard it (each variant exactly as it appears in the lines: "Hanky", "Han Kyu", "Hunky's" ...). Use the
+whole transcript: a name introduced or spelled out in one place tells you what a garbled copy elsewhere was.
+A sound-alike of a known name or of a name in "This service" is a mishearing. Keep the spelling of the
+known names and "This service" EXACTLY as written there, case included. Do not list a name the recogniser
+spelled right everywhere. Do not list ordinary words used as words.
+
+\`always\` is true ONLY when the heard form can be nothing else in this sermon, so it may be replaced on
+every line without looking (a made-up sound-alike such as "Harpik" for "Heartbeat"). It is false when the
+heard form might be a real, different word or person ("Justin" might really be Justin), or it depends on
+the sentence. When unsure, false.
+
+Reply with ONLY this JSON, no prose and no code fence:
+{"names": [{"right": "<right spelling>", "heard": ["<variant>", "..."], "always": true, "why": "<short>"}]}
+If nothing needs fixing: {"names": []}. The user message is the transcript, one line per row: \`<id> <text>\`.`;
+
+export const RESOLVER_NAMES = `
+
+## Names in this sermon (from the whole transcript)
+
+These names were found by reading the whole sermon. Fix every variant of them on ANY line, marked \`**\` or
+not, and list that line. A name-only fix is applied even when it touches many words. "(only where the
+sentence fits)" means the heard form is sometimes a real different word: decide by the sentence.
+
+`;
+
+/** The "## This service" text for the prompts (empty when the person told us nothing). */
+export function serviceBlock(title, notes) {
+	const bits = [];
+	if (title && String(title).trim()) bits.push(`Video title (typed by the person, so its names are right): ${String(title).trim().slice(0, 300)}`);
+	if (notes && String(notes).trim()) bits.push('Notes from the person (names are spelled right here): ' + String(notes).trim().slice(0, 1000));
+	return bits.join('\n');
+}
+
+/** The list of names handed to each resolver part. */
+export function namesBlock(names) {
+	return (names || []).map((n) => `- ${n.right}: heard as ` + n.heard.map((h) => `"${h}"`).join(', ') + (n.always ? '' : ' (only where the sentence fits)')).join('\n');
+}
+
+function cleanNames(obj) {
+	const out = [];
+	for (const n of Array.isArray(obj.names) ? obj.names : []) {
+		if (!isObj(n) || typeof n.right !== 'string' || !n.right.trim()) continue;
+		const right = n.right.trim().slice(0, 60);
+		const heard = uniq((Array.isArray(n.heard) ? n.heard : []).filter((h) => typeof h === 'string' && h.trim()).map((h) => h.trim().slice(0, 60)).filter((h) => h !== right));
+		if (heard.length) out.push({ right, heard, always: n.always === true, why: String(n.why ?? '').slice(0, 200) });
+	}
+	return out;
+}
+
+/**
+ * One call over the WHOLE transcript -> [{right, heard: [...], always, why}] (possibly empty). `lines` are
+ * {sid, text} for every speech line; `service` is serviceBlock(); `vocab` the known names. An error thrown by
+ * `complete` propagates (the caller skips the pass); an unusable reply yields [].
+ */
+export async function names(complete, lines, vocab, service) {
+	let system = NAMES_SYSTEM;
+	if (vocab && vocab.length) system += '\n\n## Known names (asr_vocab.txt)\n\n' + vocab.join('\n');
+	if (service) system += '\n\n## This service\n\n' + service;
+	const user = lines.slice(0, NAMES_MAX_ROWS).map((ln) => `${ln.sid} ${ln.text}`).join('\n');
+	const obj = tryJson(await complete(system, user, { kind: KIND_NAMES, max_tokens: MAX_TOKENS }));
+	return obj ? cleanNames(obj) : [];
+}
+
+const escapeRe = (w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Replace every `always` heard form in `text` with its right spelling: whole words only (a possessive 's is
+ * kept), multi-word forms allowed ("Han Kyu"), any case ("HANKY" -> "HANQ"). A heard form that is itself the
+ * right spelling of another name is never replaced. Mirrors provider.py apply_names().
+ */
+export function applyNames(text, names) {
+	const rights = new Set((names || []).map((n) => n.right.toLowerCase()));
+	for (const n of names || []) {
+		if (!n.always) continue;
+		for (const heard of [...n.heard].sort((a, b) => b.length - a.length)) {
+			if (heard.length < 3 || rights.has(heard.toLowerCase())) continue;
+			const parts = heard.trim().split(/[\s-]+/).filter(Boolean).map(escapeRe);
+			if (!parts.length) continue;
+			const rx = new RegExp('(?<![\\p{L}\\p{N}_])' + parts.join('[\\s-]+') + '(?![\\p{L}\\p{N}_])', 'giu');
+			text = text.replace(rx, (got) => (got.length > 1 && got === got.toUpperCase() && got !== got.toLowerCase() && n.right !== n.right.toUpperCase() ? n.right.toUpperCase() : n.right));
+		}
+	}
+	return text;
+}
+
+/**
+ * Fold the deterministic `always` replacements into the resolver's answer `res` (in place, returned): a line
+ * the resolver fixed keeps its fix (replacements applied to it too); a line it only asked or noted about gets
+ * the plain name fix instead; any other line changed by a replacement becomes an ordinary fix.
+ */
+export function mergeNameFixes(res, lines, names) {
+	for (const ln of lines) {
+		const neu = applyNames(ln.text, names);
+		const cur = res[ln.sid];
+		if (cur && cur.decision === 'fix' && cur.suggest) cur.suggest = applyNames(cur.suggest, names);
+		else if (neu !== ln.text) {
+			const why = 'a name heard wrong (names pass)';
+			res[ln.sid] = { suggest: neu, why, reason: why, confidence: 'high', options: [], decision: 'fix', meaning_changes: false };
+		}
+	}
+	return res;
+}
+
 // ---------------------------------------------------------------- ASR resolver
 
 export function mmss(t) {
@@ -152,7 +265,11 @@ function resolverRows(lines) {
  * difflib.SequenceMatcher(autojunk=False) counts them: recursive longest-matching-block, not a true LCS.
  */
 export function changedWords(a, b) {
-	const x = a.split(/\s+/).filter(Boolean), y = b.split(/\s+/).filter(Boolean);
+	return diffSpans(a.split(/\s+/).filter(Boolean), b.split(/\s+/).filter(Boolean)).reduce((t, [i1, i2, j1, j2]) => t + Math.max(i2 - i1, j2 - j1), 0);
+}
+
+/** The changed spans [i1, i2, j1, j2] between word lists x and y (the gaps between difflib's matching blocks). */
+function diffSpans(x, y) {
 	const b2j = new Map();
 	y.forEach((w, j) => { if (!b2j.has(w)) b2j.set(w, []); b2j.get(w).push(j); });
 	const longest = (alo, ahi, blo, bhi) => {
@@ -181,23 +298,45 @@ export function changedWords(a, b) {
 	}
 	blocks.sort((p, q) => p[0] - q[0] || p[1] - q[1]);
 	blocks.push([x.length, y.length, 0]);
-	let i = 0, j = 0, total = 0;
+	let i = 0, j = 0;
+	const spans = [];
 	for (const [ai, bj, size] of blocks) {
-		if (i < ai || j < bj) total += Math.max(ai - i, bj - j);
+		if (i < ai || j < bj) spans.push([i, ai, j, bj]);
 		i = ai + size; j = bj + size;
 	}
-	return total;
+	return spans;
+}
+
+const nwords = (t) => String(t).toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+const nameWords = (names) => new Set((names || []).flatMap((n) => nwords(n.right ?? '')));
+
+/**
+ * True when every changed span of a -> b replaces words with (the words of) a right spelling from `names`:
+ * such a fix is not held to FIX_MAX_CHANGED_WORDS. Mirrors provider.py name_only_change().
+ */
+export function nameOnlyChange(a, b, names) {
+	const right = nameWords(names);
+	if (!right.size) return false;
+	const y = b.split(/\s+/).filter(Boolean);
+	let seen = false;
+	for (const [i1, i2, j1, j2] of diffSpans(a.split(/\s+/).filter(Boolean), y)) {
+		if (i1 === i2 || j1 === j2) return false; // a pure insert or delete is not a replacement
+		const neu = y.slice(j1, j2).flatMap((t) => nwords(t.replace(/['\u2019]s\b/gi, '')));
+		if (!neu.length || neu.some((w) => !right.has(w))) return false;
+		seen = true;
+	}
+	return seen;
 }
 
 /** The runner's rule over the model's answer for one line -> 'keep' | 'fix' | 'ask' | 'note'. See provider.py decide(). */
-export function decide(f, text) {
+export function decide(f, text, names) {
 	const conf = String(f.confidence || 'low').toLowerCase();
 	const d = String(f.decision || (FIX_CONFIDENCE.includes(conf) ? 'fix' : 'ask')).toLowerCase();
 	const en = typeof f.en === 'string' ? f.en.trim() : '';
 	const changed = !!en && en !== text.trim();
 	const meaning = f.meaning_changes === true;
 	if (d === 'keep' && !changed) return 'keep';
-	if (d === 'fix' && changed && FIX_CONFIDENCE.includes(conf) && changedWords(text, en) <= FIX_MAX_CHANGED_WORDS) return 'fix';
+	if (d === 'fix' && changed && FIX_CONFIDENCE.includes(conf) && (changedWords(text, en) <= FIX_MAX_CHANGED_WORDS || nameOnlyChange(text, en, names))) return 'fix';
 	if ((d === 'fix' || d === 'ask') && (meaning || !ASK_NEEDS_MEANING_CHANGE) && (!FIX_CONFIDENCE.includes(conf) || changed)) return 'ask';
 	return changed || f.options ? 'note' : 'keep';
 }
@@ -215,7 +354,7 @@ const uniq = (list) => [...new Set(list)];
  * confidence item, carries `options`: 2-3 complete candidate lines (the suggestion first; the line as
  * heard is added when the model gave fewer than 2).
  */
-export async function resolve(complete, lines, vocab, { onPart, checked, chunk = RESOLVE_CHUNK, context = RESOLVE_CONTEXT } = {}) {
+export async function resolve(complete, lines, vocab, { onPart, checked, chunk = RESOLVE_CHUNK, context = RESOLVE_CONTEXT, names, service } = {}) {
 	const starts = [];
 	for (let i = 0; i < lines.length; i += chunk) starts.push(i);
 	const out = {};
@@ -224,7 +363,7 @@ export async function resolve(complete, lines, vocab, { onPart, checked, chunk =
 		k++;
 		let got;
 		try {
-			got = await resolvePart(complete, lines, vocab, lo, Math.min(lo + chunk, lines.length), { k, n: starts.length, context });
+			got = await resolvePart(complete, lines, vocab, lo, Math.min(lo + chunk, lines.length), { k, n: starts.length, context, names, service });
 		} catch (e) {
 			if (e && e.fatal) throw e;
 			if (onPart) onPart(k, starts.length, e);
@@ -242,8 +381,9 @@ export async function resolve(complete, lines, vocab, { onPart, checked, chunk =
  * context only. k of n numbers the part in the prompt. Returns {out, checked}; a failed call throws
  * (the server runs each part as its own step, so parts run side by side and retry on their own).
  */
-export async function resolvePart(complete, lines, vocab, lo, hi, { k = 1, n = 1, context = RESOLVE_CONTEXT } = {}) {
-	const base = B.RESOLVER_BRIEF + (vocab && vocab.length ? '\n\n## Known names (asr_vocab.txt)\n\n' + vocab.join('\n') : '') + RESOLVER_RUNTIME;
+export async function resolvePart(complete, lines, vocab, lo, hi, { k = 1, n = 1, context = RESOLVE_CONTEXT, names: nm, service } = {}) {
+	const base = B.RESOLVER_BRIEF + (vocab && vocab.length ? '\n\n## Known names (asr_vocab.txt)\n\n' + vocab.join('\n') : '')
+		+ (service ? '\n\n## This service\n\n' + service : '') + (nm && nm.length ? RESOLVER_NAMES + namesBlock(nm) : '') + RESOLVER_RUNTIME;
 	const part = lines.slice(lo, hi);
 	const bySid = new Map(part.map((ln) => [ln.sid, ln.text]));
 	const before = lines.slice(Math.max(0, lo - context), lo), after = lines.slice(hi, hi + context);
@@ -257,7 +397,7 @@ export async function resolvePart(complete, lines, vocab, lo, hi, { k = 1, n = 1
 		const sid = isObj(f) ? f.id : null;
 		if (typeof sid !== 'string' || !bySid.has(sid)) continue;
 		const text = bySid.get(sid);
-		const d = decide(f, text);
+		const d = decide(f, text, nm);
 		if (d === 'keep') continue;
 		let en = typeof f.en === 'string' ? f.en.trim() : '';
 		let opts = (Array.isArray(f.options) ? f.options : []).filter((o) => typeof o === 'string' && o.trim()).map((o) => o.trim());

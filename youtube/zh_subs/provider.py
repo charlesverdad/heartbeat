@@ -480,7 +480,7 @@ def names(provider, lines, vocab=None, service=None):
         system += "\n\n## This service\n\n" + service
     user = "\n".join(f"{ln['sid']} {ln['text']}" for ln in lines[:NAMES_MAX_ROWS])
     try:
-        return _clean_names(_json_object(provider.complete(system, user)))
+        return _clean_names(_json_object(provider.complete(system, user, retries=2)))
     except ValueError:
         return []
 

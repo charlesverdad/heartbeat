@@ -1490,6 +1490,58 @@ def test_provider():
             def complete(self, *a, **k): return "sorry, I cannot"
         check("an unparseable resolver reply yields no suggestions, not a crash", P.resolve(Junk(), lines) == {})
 
+        # --- names pass (invented names: the repo is public)
+        NM = [{"right": "Zorbo", "heard": ["Zorbow", "Zor Bo", "Zorboo"], "always": True, "why": ""},
+              {"right": "Quillan", "heard": ["Killian"], "always": False, "why": ""}]
+        nl = [{"sid": "s0001", "text": "Zorbow is here."}, {"sid": "s0002", "text": "We pray."}]
+        class NamesP(P.Provider):
+            def __init__(self, reply): super().__init__(); self.reply, self.seen = reply, []
+            def complete(self, system, user, max_tokens=0, retries=None):
+                self.seen.append((system, user))
+                if isinstance(self.reply, Exception): raise self.reply
+                return self.reply
+        np_ = NamesP(json.dumps({"names": [{"right": "Zorbo", "heard": ["Zorbow", " Zor Bo ", "Zorbo", 7], "always": True, "why": "speaker"},
+                                           {"right": "Quillan", "heard": []}, {"right": "", "heard": ["x"]}, "junk"]}))
+        got = P.names(np_, nl, ["Heartbeat Church"], P.service_block("Sunday Zorbo", "Speakers: Zorbo"))
+        check("names: one call, parsed and cleaned", len(np_.seen) == 1 and got == [{"right": "Zorbo", "heard": ["Zorbow", "Zor Bo"], "always": True, "why": "speaker"}], got)
+        check("names: prompt has vocab, service and one `sid text` row per line",
+              np_.seen[0][0].startswith(P.NAMES_SYSTEM) and "Heartbeat Church" in np_.seen[0][0] and "## This service" in np_.seen[0][0]
+              and "Speakers: Zorbo" in np_.seen[0][0] and np_.seen[0][1] == "s0001 Zorbow is here.\ns0002 We pray.")
+        try:
+            P.names(NamesP(P.ProviderError("503")), nl); raised = False
+        except P.ProviderError:
+            raised = True
+        check("names: a ProviderError propagates (the stage skips the pass)", raised and P.names(NamesP("sorry"), nl) == [])
+        check("apply_names: whole words, possessive, multi-word, case",
+              P.apply_names("Zorbow's here and Zor Bo and zor-bo.", NM) == "Zorbo's here and Zorbo and Zorbo."
+              and P.apply_names("ZORBOW SAID", NM) == "ZORBO SAID"
+              and P.apply_names("Zorbowing and azorbow", NM) == "Zorbowing and azorbow")
+        check("apply_names: always:false is not applied", P.apply_names("Killian came", NM) == "Killian came")
+        mres = P.merge_name_fixes({"s0002": {"suggest": "We pray, Zor Bo.", "decision": "fix"}},
+                                  nl + [{"sid": "s0003", "text": "Killian too."}], NM)
+        check("merge_name_fixes: plain fix on any line, resolver fix cleaned, always:false untouched",
+              mres["s0001"]["decision"] == "fix" and mres["s0001"]["suggest"] == "Zorbo is here."
+              and mres["s0002"]["suggest"] == "We pray, Zorbo." and "s0003" not in mres, mres)
+        asked = P.merge_name_fixes({"s0001": {"suggest": "x", "decision": "ask", "options": ["a", "b"]}}, nl, NM)
+        check("merge_name_fixes: a mere ask on a line gives way to the certain fix", asked["s0001"]["decision"] == "fix" and asked["s0001"]["options"] == [])
+        before = "a " + " and ".join(["Zorbow"] * (P.FIX_MAX_CHANGED_WORDS + 2)) + " b"
+        after = before.replace("Zorbow", "Zorbo")
+        ff = {"decision": "fix", "confidence": "high", "en": after}
+        check("cap: a name-only rewrite may exceed FIX_MAX_CHANGED_WORDS, others may not",
+              P.decide(ff, before) == "note" and P.decide(ff, before, NM) == "fix"
+              and P.name_only_change("a Zor Bo b", "a Zorbo b", NM) and not P.name_only_change(before, before.replace(" b", " c"), NM))
+        class Seen(P.Provider):
+            def __init__(self): super().__init__(); self.systems = []
+            def complete(self, system, user, max_tokens=0, retries=None):
+                self.systems.append(system); return '{"fixes":[]}'
+        sp = Seen()
+        P.resolve(sp, [{"sid": f"s{i:04d}", "start": i, "text": f"line {i}"} for i in range(1, 300)], chunk=250, names=NM,
+                  service=P.service_block("T", "Speakers: Zorbo"))
+        check("resolve: every part's prompt carries the names and the service",
+              len(sp.systems) == 2 and all("## Names in this sermon (from the whole transcript)" in x
+              and '- Zorbo: heard as "Zorbow", "Zor Bo", "Zorboo"' in x and '- Quillan: heard as "Killian" (only where the sentence fits)' in x
+              and "## This service" in x for x in sp.systems))
+
         # --- resolve in parts: one call for a whole sermon outran the Worker's 110 s (2026-12-13)
         many = [{"sid": f"s{i:04d}", "start": i, "text": f"line {i} word"} for i in range(1, 251)]
         class Parts(P.Provider):

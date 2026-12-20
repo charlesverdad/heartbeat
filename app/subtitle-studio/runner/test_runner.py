@@ -1740,7 +1740,7 @@ class AzureTranscription(unittest.TestCase):
 class ResolverNeverFailsTheJob(unittest.TestCase):
     """2026-12-13: the whole sermon in one /llm call timed out (503) and failed the job at resolving."""
 
-    def run_stage(self, http, sus=None, current=None):
+    def run_stage(self, http, sus=None, current=None, job=None, texts=None):
         import provider as P, service, activity
 
         class Prov(P.Provider):
@@ -1757,7 +1757,7 @@ class ResolverNeverFailsTheJob(unittest.TestCase):
         jc = J()
         lines = []
         out = []
-        sents = [{"sid": f"s{i:04d}", "start": i, "end": i + 1, "kind": "speech", "text": f"line {i}"} for i in range(1, 301)]
+        sents = [{"sid": f"s{i:04d}", "start": i, "end": i + 1, "kind": "speech", "text": (texts or {}).get(i, f"line {i}")} for i in range(1, 301)]
         act = activity.Activity(jc, "resolving", out=lambda *a, **k: out.append(a))
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.object(stages, "ACT", act), \
@@ -1768,7 +1768,7 @@ class ResolverNeverFailsTheJob(unittest.TestCase):
                 mock.patch.object(stages, "provider", lambda jc: Prov(http=http, sleep=lambda s: None)), \
                 mock.patch.object(service, "suspects", lambda *a, **k: sus or {"s0002": {"words": ["line"]}}), \
                 mock.patch.object(service, "make_sentences", lambda w: sents):
-            stages.stage_resolving(jc, {}, pathlib.Path(d))
+            stages.stage_resolving(jc, job or {}, pathlib.Path(d))
         return jc, act
 
     def test_a_timed_out_part_is_skipped_with_a_plain_line_and_the_stage_finishes(self):
@@ -1776,17 +1776,51 @@ class ResolverNeverFailsTheJob(unittest.TestCase):
 
         def http(url, headers, body):
             calls.append(1)
-            if len(calls) in (2, 3):   # part 2, and its one retry
+            if len(calls) in (3, 4):   # part 2, and its one retry (call 1 is the names pass)
                 return 503, b"the AI service did not answer in time: try again"
             return 200, _json.dumps({"choices": [{"message": {"content": '{"fixes": []}'}}]}).encode()
         jc, act = self.run_stage(http)
-        self.assertEqual(len(calls), 3, "2 parts of at most 250 lines; part 2 tried twice")
+        self.assertEqual(len(calls), 4, "the names pass, then 2 parts of at most 250 lines; part 2 tried twice")
         self.assertEqual(jc.reports[-1][0], "resolving")
         self.assertTrue(jc.reports[-1][1].get("ok"))
         lines = [a if isinstance(a, str) else a.get("text") for _, kw in jc.reports for a in (kw.get("activity") or [])]
         self.assertIn("AI suggestions skipped for part 2 of 2: the AI service timed out", lines)
         # s0002 is in part 1, which the AI answered (with nothing to fix): its unsure word was fine.
         self.assertEqual(jc.suggestions, [{"sid": "s0002", "suggest": {"words": ["line"], "decision": "keep"}}])
+
+    def test_names_pass_sees_the_whole_sermon_and_its_certain_fixes_land_on_any_line(self):
+        seen = []
+
+        def http(url, headers, body):
+            seen.append(1)
+            if len(seen) == 1:   # the names pass comes first
+                reply = {"names": [{"right": "Zorbo", "heard": ["Zorbow", "Zor Bo"], "always": True},
+                                   {"right": "Quillan", "heard": ["Killian"], "always": False}]}
+            else:
+                reply = {"fixes": []}
+            return 200, _json.dumps({"choices": [{"message": {"content": _json.dumps(reply)}}]}).encode()
+        texts = {5: "Zorbow's hat", 280: "Zor Bo spoke and Killian", 7: "line seven"}
+        current = [{"sid": "s0007", "text": "Zorbow typed by hand", "base": "line 7", "kind": "speech"}]
+        jc, _ = self.run_stage(http, job={"title": "Sunday Zorbo", "data": {"notes": "Speakers: Zorbo"}}, texts=texts, current=current)
+        self.assertEqual(len(seen), 3, "one names call over everything, then 2 parts")
+        fixes = {f["sid"]: f for f in jc.fixes}
+        self.assertEqual(fixes["s0005"], {"sid": "s0005", "from": "Zorbow's hat", "text": "Zorbo's hat"})
+        self.assertEqual(fixes["s0280"]["text"], "Zorbo spoke and Killian", "always:false is left alone")
+        self.assertNotIn("s0007", fixes, "a line a person changed is theirs")
+
+    def test_a_failed_names_call_never_fails_the_job(self):
+        calls = []
+
+        def http(url, headers, body):
+            calls.append(1)
+            if len(calls) <= 2:    # the names call and its one retry
+                return 503, b"the website could not be reached"
+            return 200, _json.dumps({"choices": [{"message": {"content": '{"fixes": []}'}}]}).encode()
+        jc, _ = self.run_stage(http)
+        self.assertTrue(jc.reports[-1][1].get("ok"))
+        lines = [a if isinstance(a, str) else a.get("text") for _, kw in jc.reports for a in (kw.get("activity") or [])]
+        self.assertTrue(any(l.startswith("Names check skipped") for l in lines), lines)
+        self.assertEqual(len(calls), 4, "names (2 tries) then both parts")
 
     def test_every_part_failing_still_keeps_the_suspects(self):
         jc, _ = self.run_stage(lambda u, h, b: (503, b"the website could not be reached"))

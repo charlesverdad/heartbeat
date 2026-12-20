@@ -25,6 +25,23 @@ Hebrew and Greek words, and Bible references.
 - **Known names:** see `asr_vocab.txt`. "Pastor" is a title only Pastor Josh
   holds; others are shepherds. Don't promote anyone.
 
+## Names
+
+Names are the most common error and the most costly: a wrong name reaches every
+subtitle language. Check **every** line for them, not only the `**` ones. Whisper
+is often confident and wrong.
+
+- A sound-alike of a known name, of a name in "This service" or of a name in
+  "Names in this sermon" is a mishearing, not a different person or place:
+  "the Harpy community" or "Harpik Church" -> "the Heartbeat community", "Heartbeat Church".
+- A name the speaker introduces anywhere in the sermon fixes its variants on every
+  other line. Fix them all, including possessives ("Zorbo's").
+- If the sound-alike could be a real different person or word in this sentence,
+  it is a question (`ask`), not a fix.
+- Keep the person's spelling exactly, case included ("Zorbo" is not "ZORBO" or "zorbo").
+  Never invent a name that nothing in the sermon, the vocabulary or the service
+  notes supports.
+
 ## What NOT to change
 
 - Spoken style: "gonna", "um", repetitions, false starts, run-on sentences,

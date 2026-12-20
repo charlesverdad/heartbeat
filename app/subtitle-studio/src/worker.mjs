@@ -253,6 +253,10 @@ async function pageApi(request, env, path, who, now) {
 		const body = await readJson(request);
 		return json({ job: S.publicJob(await S.saveChoices(db, r[1], validateStyle(body.style), now), now) });
 	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/notes$/)) && method === 'PUT') {
+		const body = await readJson(request);
+		return json({ job: S.publicJob(await S.saveNotes(db, r[1], body.notes, now), now) });
+	}
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/span$/)) && method === 'POST') {
 		const body = await readJson(request);
 		return json({ job: S.publicJob(await S.setSpan(db, r[1], body.start, body.end, now)) });
