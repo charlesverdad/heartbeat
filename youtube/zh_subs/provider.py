@@ -361,17 +361,25 @@ def changed_words(a, b):
                difflib.SequenceMatcher(a=x, b=y, autojunk=False).get_opcodes() if op != "equal")
 
 
-def _name_words(names):
-    """Lower-cased words of every right spelling (what a name-only rewrite may write)."""
-    return {w for n in names or [] for w in re.findall(r"[^\W_]+", str(n.get("right", "")).lower())}
+def _words(t):
+    return [w for w in re.findall(r"[^\W_]+", re.sub(r"['’]s\b", "", str(t), flags=re.I).lower())]
+
+
+def _has_run(big, small):
+    return bool(small) and any(big[i:i + len(small)] == small for i in range(len(big)))
 
 
 def name_only_change(a, b, names):
-    """True when every changed span of a -> b replaces words with (the words of) a right spelling from
-    `names`: such a fix is not held to FIX_MAX_CHANGED_WORDS."""
+    """True when every changed span of a -> b swaps old words for (the words of) ONE right spelling from
+    `names`, and the old words are (within one word of) a way that name was heard: such a fix is not held to
+    FIX_MAX_CHANGED_WORDS. A long deletion plus a name word is not name-only."""
     import difflib
-    right = _name_words(names)
-    if not right:
+    lst = []
+    for n in names or []:
+        right = set(re.findall(r"[^\W_]+", str(n.get("right", "")).lower()))
+        if right:
+            lst.append((right, [w for w in (_words(h) for h in n.get("heard") or []) if w]))
+    if not lst:
         return False
     x, y = a.split(), b.split()
     seen = False
@@ -380,8 +388,14 @@ def name_only_change(a, b, names):
             continue
         if op != "replace":
             return False
-        new = [w.lower() for t in y[j1:j2] for w in re.findall(r"[^\W_]+", re.sub(r"['\u2019]s\b", "", t))]
-        if not new or any(w not in right for w in new):
+        new = [w for t in y[j1:j2] for w in _words(t)]
+        old = [w for t in x[i1:i2] for w in _words(t)]
+        ok = bool(new) and any(
+            all(w in right or (w.endswith("s") and w[:-1] in right) for w in new)
+            and any(len(old) <= len(hw) + 1 and (_has_run(old, hw) or _has_run(hw, old)) and abs(len(old) - len(hw)) <= 1
+                    for hw in heard)
+            for right, heard in lst)
+        if not ok:
             return False
         seen = True
     return seen
@@ -454,15 +468,22 @@ def names_block(names):
     return "\n".join(rows)
 
 
-def _clean_names(obj):
+def _spelled_right(h, vocab, service):
+    """A heard form that is already spelled right: a known name (asr_vocab / word list) or in the title / notes."""
+    if h in (vocab or []):
+        return True
+    return bool(service) and re.search(r"(?<![\w])" + r"[\s\-]+".join(re.escape(w) for w in re.split(r"[\s\-]+", h)) + r"(?!\w)", service) is not None
+
+
+def _clean_names(obj, vocab=None, service=None):
     out = []
     for n in obj.get("names") or []:
         if not isinstance(n, dict) or not isinstance(n.get("right"), str) or not n["right"].strip():
             continue
         right = n["right"].strip()[:60]
         # "Zorbow's" is the variant "Zorbow" with its possessive: replace the stem, keep the 's on the line.
-        heard = [re.sub(r"['\u2019]s$", "", h.strip())[:60] for h in n.get("heard") or [] if isinstance(h, str) and h.strip()]
-        heard = [h for h in heard if h and h != right]
+        heard = [re.sub(r"['’]s$", "", h.strip())[:60] for h in n.get("heard") or [] if isinstance(h, str) and h.strip()]
+        heard = [h for h in heard if h and h != right and not _spelled_right(h, vocab, service)]
         if heard:
             out.append({"right": right, "heard": list(dict.fromkeys(heard)),
                         "always": n.get("always") is True, "why": str(n.get("why", ""))[:200]})
@@ -483,49 +504,96 @@ def names(provider, lines, vocab=None, service=None):
         system += "\n\n## This service\n\n" + service
     user = "\n".join(f"{ln['sid']} {ln['text']}" for ln in lines[:NAMES_MAX_ROWS])
     try:
-        return _clean_names(_json_object(provider.complete(system, user, retries=2)))
+        return _clean_names(_json_object(provider.complete(system, user, retries=2)), vocab, service)
     except ValueError:
         return []
 
 
-def _variant_re(heard):
-    words = [re.escape(w) for w in re.split(r"[\s\-]+", heard.strip()) if w]
-    return re.compile(r"(?<![\w])" + r"[\s\-]+".join(words) + r"(?!\w)", re.IGNORECASE) if words else None
+_COMMON = None
+
+
+def _common_words():
+    """The ordinary English words of public/video/commonwords.js (one list, shared with the Studio's word-list
+    check); empty when that file is not beside this one (then single words are not refused)."""
+    global _COMMON
+    if _COMMON is None:
+        _COMMON = set()
+        for rel in ("../../app/subtitle-studio/public/video/commonwords.js", "commonwords.js"):
+            f = (HERE / rel)
+            if f.exists():
+                js = f.read_text(encoding="utf-8")
+                for blk in re.findall(r"(?:FUNCTION_WORDS = new Set\(\[|COMMON = new Set\(\[)(.*?)\]\)", js, re.S):
+                    _COMMON.update(w.lower() for w in re.findall(r'"([^"]+)"', blk))
+                break
+    return _COMMON
+
+
+def _variant_re(words):
+    ws = [re.escape(w) for w in words]
+    ups = [re.escape(w.upper()) for w in words]
+    sep = r"[\s\-]+"
+    return re.compile(r"(?<![\w])(?:" + sep.join(ws) + "|" + sep.join(ups) + r")(?!\w)")
 
 
 def apply_names(text, names):
     """Replace every `always` heard form in `text` with its right spelling: whole words only (a possessive
-    's is kept), multi-word forms allowed ("Zor Bo"), any case ("ZORBOW" -> "ZORBO"). A heard form that is
-    itself the right spelling of another name is never replaced. Returns the new text."""
+    's is kept), multi-word forms allowed ("Zor Bo"), the form exactly as given or in ALL CAPS ("ZORBOW" ->
+    "ZORBO"). Longest forms first across all names. A single-word form that is an ordinary English word is
+    never replaced, nor one that is itself the right spelling of a name. A plural without apostrophe
+    ("Zorbows") whose stem is also a heard form keeps its s ("Zorbos"). Returns the new text."""
     rights = {n["right"].lower() for n in names or []}
+    common = _common_words()
+    pairs = []
     for n in names or []:
         if not n.get("always"):
             continue
-        for heard in sorted(n["heard"], key=len, reverse=True):
-            if len(heard) < 3 or heard.lower() in rights:
+        for heard in n["heard"]:
+            h = heard.strip()
+            words = [w for w in re.split(r"[\s\-]+", h) if w]
+            if len(h) < 3 or not words or h.lower() in rights or (len(words) == 1 and h.lower().replace("’", "'") in common):
                 continue
-            rx = _variant_re(heard)
-            if rx is None:
-                continue
-            def sub(m, right=n["right"]):
-                got = m.group(0)
-                return right.upper() if len(got) > 1 and got.isupper() and not right.isupper() else right
-            text = rx.sub(sub, text)
+            plural = h.endswith("s") and not n["right"].endswith("s") and h[:-1] in n["heard"]
+            pairs.append((h, words, n["right"] + "s" if plural else n["right"]))
+    pairs.sort(key=lambda p: len(p[0]), reverse=True)
+    for _h, words, right in pairs:
+        def sub(m, right=right):
+            got = m.group(0)
+            return right.upper() if len(got) > 1 and got.isupper() and not right.isupper() else right
+        text = _variant_re(words).sub(sub, text)
     return text
+
+
+MAX_OPTIONS = 3
 
 
 def merge_name_fixes(res, lines, names):
     """Fold the deterministic `always` replacements into the resolver's answer `res` (in place, returned).
 
-    A line the resolver fixed keeps its fix (with the replacements applied to it too); a line it only asked
-    or noted about gets the plain name fix instead (the replacement is certain); any other line changed by
-    a replacement becomes an ordinary fix. All are decision "fix", so they show under "Fixed by AI"."""
+    A line the resolver fixed keeps its fix with the replacements applied (options too); when that makes it
+    the line as heard, the entry is dropped (a fix equal to its line is refused by the Worker). A line the
+    resolver asked about stays an ask (the unrelated doubt is not lost): suggest and options get the
+    replacements, and the first option is the line as heard with only the name fixed. A line it only noted,
+    or did not list, gets the plain name fix (decision fix, so it shows under "Fixed by AI")."""
+    def ap(t):
+        return apply_names(t, names) if isinstance(t, str) else t
     for ln in lines:
-        new = apply_names(ln["text"], names)
+        text = ln["text"]
+        new = apply_names(text, names)
         cur = res.get(ln["sid"])
         if cur and cur.get("decision") == "fix" and cur.get("suggest"):
-            cur["suggest"] = apply_names(cur["suggest"], names)
-        elif new != ln["text"]:
+            sug = ap(cur["suggest"])
+            if sug.strip() == text.strip():
+                del res[ln["sid"]]
+            else:
+                cur["suggest"] = sug
+                if isinstance(cur.get("options"), list):
+                    cur["options"] = [o for o in dict.fromkeys(ap(o) for o in cur["options"]) if o.strip() != text.strip()]
+        elif cur and cur.get("decision") == "ask":
+            sug = ap(cur.get("suggest"))
+            cur["suggest"] = sug if sug and sug.strip() != text.strip() else None
+            opts = ([new] if new != text else []) + [ap(o) for o in cur.get("options") or []] + ([cur["suggest"]] if cur["suggest"] else [])
+            cur["options"] = list(dict.fromkeys(opts))[:MAX_OPTIONS]
+        elif new != text:
             res[ln["sid"]] = {"suggest": new, "why": "a name heard wrong (names pass)", "confidence": "high",
                               "options": [], "decision": "fix", "meaning_changes": False}
     return res

@@ -2,6 +2,7 @@
 // providers), as pure async functions. Each takes `complete(system, user, {kind, max_tokens})`, an async function
 // returning the model's text; the Worker supplies one that goes through src/llm.mjs. No I/O happens here.
 import * as B from './briefs.gen.mjs';
+import { COMMON, FUNCTION_WORDS } from '../../public/video/commonwords.js';
 
 /** What provider.py's WorkerProvider sends per call: min(max_tokens, 16000), and the call kinds of llm.mjs KINDS. */
 export const MAX_TOKENS = 16000;
@@ -173,12 +174,18 @@ export function namesBlock(names) {
 	return (names || []).map((n) => `- ${n.right}: heard as ` + n.heard.map((h) => `"${h}"`).join(', ') + (n.always ? '' : ' (only where the sentence fits)')).join('\n');
 }
 
-function cleanNames(obj) {
+/** A heard form that is already spelled right: a known name (asr_vocab / word list) or in the title / notes. */
+function spelledRight(h, vocab, service) {
+	if ((vocab || []).includes(h)) return true;
+	return !!service && new RegExp('(?<![\\p{L}\\p{N}_])' + h.split(/[\s-]+/).map(escapeRe).join('[\\s-]+') + '(?![\\p{L}\\p{N}_])', 'u').test(service);
+}
+
+function cleanNames(obj, vocab, service) {
 	const out = [];
 	for (const n of Array.isArray(obj.names) ? obj.names : []) {
 		if (!isObj(n) || typeof n.right !== 'string' || !n.right.trim()) continue;
 		const right = n.right.trim().slice(0, 60);
-		const heard = uniq((Array.isArray(n.heard) ? n.heard : []).filter((h) => typeof h === 'string' && h.trim()).map((h) => h.trim().replace(/['\u2019]s$/, '').slice(0, 60)).filter((h) => h && h !== right)); // a possessive form is its stem plus the possessive
+		const heard = uniq((Array.isArray(n.heard) ? n.heard : []).filter((h) => typeof h === 'string' && h.trim()).map((h) => h.trim().replace(/['’]s$/, '').slice(0, 60)).filter((h) => h && h !== right && !spelledRight(h, vocab, service))); // a possessive form is its stem plus the possessive; a form already spelled right is not a mishearing
 		if (heard.length) out.push({ right, heard, always: n.always === true, why: String(n.why ?? '').slice(0, 200) });
 	}
 	return out;
@@ -195,42 +202,67 @@ export async function names(complete, lines, vocab, service) {
 	if (service) system += '\n\n## This service\n\n' + service;
 	const user = lines.slice(0, NAMES_MAX_ROWS).map((ln) => `${ln.sid} ${ln.text}`).join('\n');
 	const obj = tryJson(await complete(system, user, { kind: KIND_NAMES, max_tokens: MAX_TOKENS }));
-	return obj ? cleanNames(obj) : [];
+	return obj ? cleanNames(obj, vocab, service) : [];
 }
 
-const escapeRe = (w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function escapeRe(w) { return w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+
+/** An ordinary English word (never replaced by `always`): the same list the word-list check uses. */
+const isCommonWord = (h) => { const w = h.toLowerCase().replace(/’/g, "'"); return COMMON.has(w) || FUNCTION_WORDS.has(w); };
 
 /**
  * Replace every `always` heard form in `text` with its right spelling: whole words only (a possessive 's is
- * kept), multi-word forms allowed ("Zor Bo"), any case ("ZORBOW" -> "ZORBO"). A heard form that is itself the
- * right spelling of another name is never replaced. Mirrors provider.py apply_names().
+ * kept), multi-word forms allowed ("Zor Bo"), the form exactly as given or in ALL CAPS ("ZORBOW" -> "ZORBO").
+ * Longest forms first across all names. A single-word form that is an ordinary English word is never
+ * replaced, nor one that is itself the right spelling of a name. A plural without apostrophe ("Zorbows")
+ * whose stem is also a heard form keeps its s ("Zorbos"). Mirrors provider.py apply_names().
  */
 export function applyNames(text, names) {
 	const rights = new Set((names || []).map((n) => n.right.toLowerCase()));
+	const pairs = [];
 	for (const n of names || []) {
 		if (!n.always) continue;
-		for (const heard of [...n.heard].sort((a, b) => b.length - a.length)) {
-			if (heard.length < 3 || rights.has(heard.toLowerCase())) continue;
-			const parts = heard.trim().split(/[\s-]+/).filter(Boolean).map(escapeRe);
-			if (!parts.length) continue;
-			const rx = new RegExp('(?<![\\p{L}\\p{N}_])' + parts.join('[\\s-]+') + '(?![\\p{L}\\p{N}_])', 'giu');
-			text = text.replace(rx, (got) => (got.length > 1 && got === got.toUpperCase() && got !== got.toLowerCase() && n.right !== n.right.toUpperCase() ? n.right.toUpperCase() : n.right));
+		for (const heard of n.heard) {
+			const h = heard.trim();
+			const words = h.split(/[\s-]+/).filter(Boolean);
+			if (h.length < 3 || !words.length || rights.has(h.toLowerCase()) || (words.length === 1 && isCommonWord(h))) continue;
+			const plural = h.endsWith('s') && !n.right.endsWith('s') && n.heard.includes(h.slice(0, -1));
+			pairs.push({ h, words, right: plural ? n.right + 's' : n.right });
 		}
+	}
+	pairs.sort((a, b) => b.h.length - a.h.length);
+	for (const { h, words, right } of pairs) {
+		const esc = words.map(escapeRe);
+		const form = (ws) => ws.join('[\\s-]+');
+		const rx = new RegExp('(?<![\\p{L}\\p{N}_])(?:' + form(esc) + '|' + form(words.map((w) => escapeRe(w.toUpperCase()))) + ')(?![\\p{L}\\p{N}_])', 'gu');
+		text = text.replace(rx, (got) => (got.length > 1 && got === got.toUpperCase() && got !== got.toLowerCase() && right !== right.toUpperCase() ? right.toUpperCase() : right));
 	}
 	return text;
 }
 
 /**
- * Fold the deterministic `always` replacements into the resolver's answer `res` (in place, returned): a line
- * the resolver fixed keeps its fix (replacements applied to it too); a line it only asked or noted about gets
- * the plain name fix instead; any other line changed by a replacement becomes an ordinary fix.
+ * Fold the deterministic `always` replacements into the resolver's answer `res` (in place, returned).
+ * - a line the resolver fixed keeps its fix with the replacements applied (options too); when that makes it
+ *   the line as heard, the entry is dropped (a fix equal to its line would be refused by the Worker);
+ * - a line the resolver asked about stays an ask (the unrelated doubt is not lost): suggest and options get the
+ *   replacements, and the first option is the line as heard with only the name fixed;
+ * - a line it only noted, or did not list, gets the plain name fix (decision fix, shown under "Fixed by AI").
  */
 export function mergeNameFixes(res, lines, names) {
+	const apply = (t) => (typeof t === 'string' ? applyNames(t, names) : t);
 	for (const ln of lines) {
 		const neu = applyNames(ln.text, names);
 		const cur = res[ln.sid];
-		if (cur && cur.decision === 'fix' && cur.suggest) cur.suggest = applyNames(cur.suggest, names);
-		else if (neu !== ln.text) {
+		if (cur && cur.decision === 'fix' && cur.suggest) {
+			const sug = apply(cur.suggest);
+			if (sug.trim() === ln.text.trim()) delete res[ln.sid];
+			else { cur.suggest = sug; if (Array.isArray(cur.options)) cur.options = uniq(cur.options.map(apply)).filter((o) => o.trim() !== ln.text.trim()); }
+		} else if (cur && cur.decision === 'ask') {
+			const sug = apply(cur.suggest);
+			cur.suggest = sug && sug.trim() !== ln.text.trim() ? sug : null;
+			const opts = uniq([...(neu !== ln.text ? [neu] : []), ...(Array.isArray(cur.options) ? cur.options.map(apply) : []), ...(cur.suggest ? [cur.suggest] : [])]);
+			cur.options = opts.slice(0, MAX_OPTIONS);
+		} else if (neu !== ln.text) {
 			const why = 'a name heard wrong (names pass)';
 			res[ln.sid] = { suggest: neu, why, reason: why, confidence: 'high', options: [], decision: 'fix', meaning_changes: false };
 		}
@@ -310,21 +342,26 @@ function diffSpans(x, y) {
 }
 
 const nwords = (t) => String(t).toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
-const nameWords = (names) => new Set((names || []).flatMap((n) => nwords(n.right ?? '')));
+const stripPoss = (t) => t.replace(/['’]s\b/gi, '');
+const hasRun = (big, small) => small.length > 0 && big.some((_, i) => small.every((w, k) => big[i + k] === w));
 
 /**
- * True when every changed span of a -> b replaces words with (the words of) a right spelling from `names`:
- * such a fix is not held to FIX_MAX_CHANGED_WORDS. Mirrors provider.py name_only_change().
+ * True when every changed span of a -> b swaps old words for (the words of) ONE right spelling from `names`,
+ * and the old words are (within one word of) a way that name was heard: such a fix is not held to
+ * FIX_MAX_CHANGED_WORDS. A long deletion plus a name word is not name-only. Mirrors provider.py name_only_change().
  */
 export function nameOnlyChange(a, b, names) {
-	const right = nameWords(names);
-	if (!right.size) return false;
-	const y = b.split(/\s+/).filter(Boolean);
+	const list = (names || []).map((n) => ({ right: new Set(nwords(n.right ?? '')), heard: (n.heard || []).map(nwords).filter((w) => w.length) })).filter((n) => n.right.size);
+	if (!list.length) return false;
+	const x = a.split(/\s+/).filter(Boolean), y = b.split(/\s+/).filter(Boolean);
 	let seen = false;
-	for (const [i1, i2, j1, j2] of diffSpans(a.split(/\s+/).filter(Boolean), y)) {
+	for (const [i1, i2, j1, j2] of diffSpans(x, y)) {
 		if (i1 === i2 || j1 === j2) return false; // a pure insert or delete is not a replacement
-		const neu = y.slice(j1, j2).flatMap((t) => nwords(t.replace(/['\u2019]s\b/gi, '')));
-		if (!neu.length || neu.some((w) => !right.has(w))) return false;
+		const neu = y.slice(j1, j2).flatMap((t) => nwords(stripPoss(t)));
+		const old = x.slice(i1, i2).flatMap((t) => nwords(stripPoss(t)));
+		const ok = neu.length && list.some((n) => neu.every((w) => n.right.has(w) || (w.endsWith('s') && n.right.has(w.slice(0, -1))))
+			&& n.heard.some((hw) => old.length <= hw.length + 1 && (hasRun(old, hw) || hasRun(hw, old)) && Math.abs(old.length - hw.length) <= 1));
+		if (!ok) return false;
 		seen = true;
 	}
 	return seen;

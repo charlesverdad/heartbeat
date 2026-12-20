@@ -228,6 +228,12 @@ const DATA_MAX = 32_000;
 const GOTO = { rendering: 'check', delivering: 'rendering' };
 
 /** A runner's stage report: progress, done (advance), or failed. */
+/**
+ * `data = <snapshot>` for a write that read the job first: the service notes a person saved in the
+ * meantime (PUT /notes, which does not bump the epoch) are carried over, never reverted. Two binds.
+ */
+export const DATA_KEEP_NOTES = `data = CASE WHEN json_extract(data, '$.notes') IS NULL THEN ? ELSE json_set(?, '$.notes', json_extract(data, '$.notes')) END`;
+
 export async function report(db, id, runner, { epoch, stage, ok, progress, error, data, goto, activity }, now, { thin = false } = {}) {
 	if (goto !== undefined && (ok !== true || GOTO[stage] !== goto)) throw new HttpError(400, 'goto');
 	const job = await fenced(db, id, runner, epoch);
@@ -235,6 +241,8 @@ export async function report(db, id, runner, { epoch, stage, ok, progress, error
 	const merged = { ...job.data, ...(data && typeof data === 'object' ? data : {}) };
 	// data.now is the live line under the bar ("Downloading: 45%"); it ends with the stage.
 	if (ok !== undefined) delete merged.now;
+	// A real failure is not a pause, even when the job was paused once before.
+	if (ok === false) delete merged.paused;
 	else if (merged.now !== undefined) merged.now = activityLines(merged.now)[0] ?? null;
 	// A stage asked to run again (src/rewind.mjs) has used up its cache bypass when it finishes. After
 	// getting the video again, the job returns to the person step it came from.
@@ -266,11 +274,11 @@ export async function report(db, id, runner, { epoch, stage, ok, progress, error
 
 	let sql, args;
 	if (phaseDone) {
-		sql = `UPDATE jobs SET runner = NULL, lease_until = 0, progress = NULL, data = ?, updated_at = ?`;
-		args = [mergedText, now];
+		sql = `UPDATE jobs SET runner = NULL, lease_until = 0, progress = NULL, ${DATA_KEEP_NOTES}, updated_at = ?`;
+		args = [mergedText, mergedText, now];
 	} else if (ok === false) {
-		sql = `UPDATE jobs SET state = 'failed', failed_stage = ?, error = ?, runner = NULL, lease_until = 0, progress = NULL, data = ?, updated_at = ?`;
-		args = [stage, String(error || 'failed').slice(0, 2000), mergedText, now];
+		sql = `UPDATE jobs SET state = 'failed', failed_stage = ?, error = ?, runner = NULL, lease_until = 0, progress = NULL, ${DATA_KEEP_NOTES}, updated_at = ?`;
+		args = [stage, String(error || 'failed').slice(0, 2000), mergedText, mergedText, now];
 	} else if (ok === true) {
 		const next = goto ?? returnTo ?? NEXT[stage];
 		const extra = [];
@@ -285,16 +293,16 @@ export async function report(db, id, runner, { epoch, stage, ok, progress, error
 				extra.push('span_start = ?', 'span_end = ?'), extraArgs.push(Number(g[0]), Number(g[1]));
 			}
 		}
-		sql = `UPDATE jobs SET state = ?, failed_stage = NULL, error = NULL, runner = NULL, lease_until = 0, progress = NULL, data = ?, updated_at = ?${extra.map((e) => ', ' + e).join('')}`;
-		args = [next, mergedText, now, ...extraArgs];
+		sql = `UPDATE jobs SET state = ?, failed_stage = NULL, error = NULL, runner = NULL, lease_until = 0, progress = NULL, ${DATA_KEEP_NOTES}, updated_at = ?${extra.map((e) => ', ' + e).join('')}`;
+		args = [next, mergedText, mergedText, now, ...extraArgs];
 	} else if (progress === undefined) {
 		// An activity line alone leaves the bar where it is.
-		sql = `UPDATE jobs SET data = ?, updated_at = ?`;
-		args = [mergedText, now];
+		sql = `UPDATE jobs SET ${DATA_KEEP_NOTES}, updated_at = ?`;
+		args = [mergedText, mergedText, now];
 	} else {
 		const p = typeof progress === 'number' && progress >= 0 && progress <= 1 ? progress : null;
-		sql = `UPDATE jobs SET progress = ?, data = ?, updated_at = ?`;
-		args = [p, mergedText, now];
+		sql = `UPDATE jobs SET progress = ?, ${DATA_KEEP_NOTES}, updated_at = ?`;
+		args = [p, mergedText, mergedText, now];
 	}
 	// Activity lines go in the same batch, before the update, fenced by the same condition: a runner
 	// that lost its lease writes neither. (After an ok/failed update the job has no runner, so the
@@ -510,8 +518,8 @@ export const NOTES_MAX = 1000;
 
 /**
  * Names the AI check should know (job.data.notes): speakers, people and places mentioned. Plain text, set
- * at any time before the job is purged; the AI check reads it when it next runs. Written with json_set so a
- * runner's own report (which rewrites data) and this never overwrite each other's keys.
+ * at any time before the job is purged; the AI check reads it when it next runs. Written with json_set; the
+ * writes that rewrite data from a snapshot (report, rewind) carry the notes over (DATA_KEEP_NOTES).
  */
 export async function saveNotes(db, id, notes, now) {
 	refusePurged(await getJob(db, id));
@@ -918,13 +926,14 @@ export async function pause(db, id, by, now) {
 	const job = await getJob(db, id);
 	refusePurged(job);
 	if (!MACHINE.includes(job.state)) throw new HttpError(409, 'only work in progress can be paused', 'wrong_state');
-	const data = { ...job.data, paused: { at: now, by } };
+	// Only its own keys change (json_set), so a report or a notes save landing meanwhile is kept.
 	const r = await db
 		.prepare(
-			`UPDATE jobs SET state = 'failed', failed_stage = state, error = 'Paused', runner = NULL, lease_until = 0, epoch = epoch + 1, progress = NULL, data = ?, updated_at = ?
+			`UPDATE jobs SET state = 'failed', failed_stage = state, error = 'Paused', runner = NULL, lease_until = 0, epoch = epoch + 1, progress = NULL,
+			 data = json_remove(json_set(COALESCE(data, '{}'), '$.paused', json(?)), '$.now'), updated_at = ?
 			 WHERE id = ? AND state = ? AND epoch = ?`,
 		)
-		.bind(JSON.stringify(data), now, id, job.state, job.epoch)
+		.bind(JSON.stringify({ at: now, by }), now, id, job.state, job.epoch)
 		.run();
 	if (!r.meta.changes) throw new HttpError(409, 'state changed', 'wrong_state');
 	await addActivity(db, id, job.state, `Paused (by ${by}).`, now);
@@ -936,10 +945,9 @@ export async function resume(db, id, by, now) {
 	const job = await getJob(db, id);
 	refusePurged(job);
 	if (job.state !== 'failed' || !job.data?.paused || !MACHINE.includes(job.failed_stage)) throw new HttpError(409, 'this video is not paused', 'wrong_state');
-	const { paused, ...data } = job.data;
 	const r = await db
-		.prepare(`UPDATE jobs SET state = failed_stage, failed_stage = NULL, error = NULL, runner = NULL, lease_until = 0, data = ?, updated_at = ? WHERE id = ? AND state = 'failed' AND epoch = ?`)
-		.bind(JSON.stringify(data), now, id, job.epoch)
+		.prepare(`UPDATE jobs SET state = failed_stage, failed_stage = NULL, error = NULL, runner = NULL, lease_until = 0, data = json_remove(data, '$.paused'), updated_at = ? WHERE id = ? AND state = 'failed' AND epoch = ?`)
+		.bind(now, id, job.epoch)
 		.run();
 	if (!r.meta.changes) throw new HttpError(409, 'state changed', 'wrong_state');
 	await addActivity(db, id, job.failed_stage, `Resumed (by ${by}).`, now);

@@ -46,7 +46,8 @@ test('the prompt text is the same as provider.py (NAMES_SYSTEM, RESOLVER_NAMES)'
 });
 
 test('applyNames: whole words, possessive, multi-word, case; only always:true', () => {
-	assert.equal(applyNames("Zorbow's here and Zor Bo and zor-bo.", NAMES), "Zorbo's here and Zorbo and Zorbo.");
+	assert.equal(applyNames("Zorbow's here and Zor Bo and Zor-Bo.", NAMES), "Zorbo's here and Zorbo and Zorbo.");
+	assert.equal(applyNames('zorbow is not the heard form (case-sensitive)', NAMES), 'zorbow is not the heard form (case-sensitive)');
 	assert.equal(applyNames('ZORBOW SAID', NAMES), 'ZORBO SAID');
 	assert.equal(applyNames('Zorbowing is a word; azorbow too', NAMES), 'Zorbowing is a word; azorbow too', 'not inside other words');
 	assert.equal(applyNames('Killian came', NAMES), 'Killian came', 'always:false is left to the resolver');
@@ -63,8 +64,55 @@ test('mergeNameFixes: plain fix on any line, locked lines are not in `lines`, a 
 	assert.equal(out.s0003, undefined);
 	// a line the resolver only asked about gets the certain replacement instead
 	const asked = mergeNameFixes({ s0001: { suggest: 'x', decision: 'ask', options: ['a', 'b'] } }, L, NAMES);
-	assert.equal(asked.s0001.decision, 'fix');
-	assert.deepEqual(asked.s0001.options, []);
+	assert.equal(asked.s0001.decision, 'ask', 'the unrelated doubt is not lost');
+	assert.deepEqual(asked.s0001.options, ['Zorbo is here.', 'a', 'b']);
+	assert.equal(asked.s0001.suggest, 'x');
+	const asked2 = mergeNameFixes({ s0001: { suggest: 'Zorbow is here!', decision: 'ask', options: ['Zorbow is here!', 'Zorbow is near.'], meaning_changes: true } }, L, NAMES);
+	assert.deepEqual(asked2.s0001.options, ['Zorbo is here.', 'Zorbo is here!', 'Zorbo is near.']);
+	assert.equal(asked2.s0001.suggest, 'Zorbo is here!');
+	assert.equal(asked2.s0001.meaning_changes, true);
+	// a note gives way to the certain fix
+	assert.equal(mergeNameFixes({ s0001: { suggest: 'x', decision: 'note', options: ['x'] } }, L, NAMES).s0001.decision, 'fix');
+});
+
+test('mergeNameFixes: a resolver fix that the names turn back into the heard line is dropped (the Worker refuses fix text === from)', () => {
+	const res = mergeNameFixes({ s0001: { suggest: 'Zorbo is here.', decision: 'fix' } }, [{ sid: 's0001', start: 1, text: 'Zorbo is here.' }], NAMES);
+	assert.equal(res.s0001, undefined);
+	const res2 = mergeNameFixes({ s0001: { suggest: 'Zorbow is here.', decision: 'fix', options: ['Zorbo is here.'] } }, [{ sid: 's0001', start: 1, text: 'Zorbo is here.' }], NAMES);
+	assert.equal(res2.s0001, undefined);
+});
+
+test('applyNames: ordinary words are never replaced, longest form first across names, plural keeps its s', () => {
+	const joy = [{ right: 'Joi', heard: ['Joy', 'Joyy'], always: true }];
+	assert.equal(applyNames('Joy and Joyy', joy), 'Joy and Joi', 'a real word is refused, an invented form is not');
+	const nm = [{ right: 'Aaa', heard: ['Zork'], always: true }, { right: 'Bbb', heard: ['Zork Bix'], always: true }];
+	assert.equal(applyNames('Zork Bix and Zork', nm), 'Bbb and Aaa', 'global longest first');
+	const pl = [{ right: 'Zorbo', heard: ['Zorbow', 'Zorbows'], always: true }];
+	assert.equal(applyNames('Zorbows and Zorbow', pl), 'Zorbos and Zorbo');
+	assert.equal(applyNames('ZORBOWS', pl), 'ZORBOS');
+});
+
+test('names: a heard form already spelled right (vocab, title, notes) is dropped', async () => {
+	const o = seq([JSON.stringify({ names: [{ right: 'Zorbo', heard: ['Zorbow', 'Quillan', 'Vexa Lune'], always: true }] })]);
+	const got = await names(o.complete, L, ['Quillan'], serviceBlock('Sunday', 'Guest: Vexa Lune'));
+	assert.deepEqual(got[0].heard, ['Zorbow']);
+});
+
+test('python parity: apply_names and name_only_change agree with the JS', async () => {
+	const { execFileSync } = await import('node:child_process');
+	const cases = [["Zorbow's here and Zor Bo and Zor-Bo.", 0], ['ZORBOWS said Zorbows and Zorbow', 0], ['Joy and Joyy', 0], ['Zork Bix and Zork', 0]];
+	const sets = [[{ right: 'Zorbo', heard: ['Zorbow', 'Zor Bo', 'Zorbows'], always: true }, { right: 'Aaa', heard: ['Zork'], always: true }, { right: 'Bbb', heard: ['Zork Bix'], always: true }, { right: 'Joi', heard: ['Joy', 'Joyy'], always: true }]];
+	const only = [['a Zor Bo b', 'a Zorbo b'], ['a one two three four five six Zorbow b', 'a Zorbo b']];
+	const py = JSON.parse(execFileSync('python3', ['-c', `
+import json, sys
+sys.path.insert(0, '../../youtube/zh_subs')
+import provider as P
+d = json.load(sys.stdin)
+print(json.dumps({"apply": [P.apply_names(t, d["names"]) for t, _ in d["cases"]], "only": [P.name_only_change(a, b, d["names"]) for a, b in d["only"]]}))
+`], { input: JSON.stringify({ names: sets[0], cases, only }), encoding: 'utf8', cwd: new URL('..', import.meta.url) }));
+	assert.deepEqual(py.apply, cases.map(([t]) => applyNames(t, sets[0])));
+	assert.deepEqual(py.only, only.map(([a, b]) => nameOnlyChange(a, b, sets[0])));
+	assert.deepEqual(py.only, [true, false]);
 });
 
 test('the fix cap: name-only rewrites may exceed it, other rewrites may not', () => {
@@ -76,6 +124,13 @@ test('the fix cap: name-only rewrites may exceed it, other rewrites may not', ()
 	assert.equal(decide(f, before, NAMES), 'fix');
 	assert.equal(nameOnlyChange('a Zor Bo b', 'a Zorbo b', NAMES), true);
 	assert.equal(nameOnlyChange("Zorbow's hat", "Zorbo's hat", NAMES), true);
+	// the cap cannot be bypassed by hiding a long deletion/rewrite next to a name word
+	assert.equal(nameOnlyChange('a one two three four five six Zorbow b', 'a Zorbo b', NAMES), false, 'a long deletion plus a name word is over the cap');
+	assert.equal(nameOnlyChange('a one two three four five six seven Zorbow b', 'a Zorbo b', NAMES), false);
+	assert.equal(nameOnlyChange('a totally different words here b', 'a Zorbo b', NAMES), false, 'the old side must be a heard form of that name');
+	assert.equal(nameOnlyChange('a Zorbow b', 'a Quillan b', NAMES), false, 'old side of one name, new spelling of another');
+	assert.equal(nameOnlyChange('a Zorbowe b', 'a Zorbo b', NAMES), false, 'an unlisted form is held to the cap');
+	assert.equal(nameOnlyChange('a very Zorbow b', 'a Zorbo b', NAMES), true, 'one extra word is still within the heard form + 1');
 	const other = 'x1 x2 x3 x4 x5 x6 x7 x8'.split(' ').join(' ');
 	assert.equal(nameOnlyChange(before, before.replace('b', 'c'), NAMES), false, 'a non-name change is not name-only');
 	assert.equal(decide({ decision: 'fix', confidence: 'high', en: other.toUpperCase() }, other, NAMES), 'note');
@@ -83,8 +138,8 @@ test('the fix cap: name-only rewrites may exceed it, other rewrites may not', ()
 
 test('resolve: every part gets the names and the service; a name-only fix over the cap is applied', async () => {
 	const many = Array.from({ length: 300 }, (_, i) => ({ sid: `s${String(i + 1).padStart(4, '0')}`, start: i, text: `line ${i} word` }));
-	many[0].text = Array.from({ length: 8 }, () => 'Zorbow').join(' ');
-	const reply = JSON.stringify({ fixes: [{ id: 's0001', decision: 'fix', confidence: 'high', en: Array.from({ length: 8 }, () => 'Zorbo').join(' '), why: 'name' }] });
+	many[0].text = Array.from({ length: 8 }, () => 'Zorbow').join(' and ');
+	const reply = JSON.stringify({ fixes: [{ id: 's0001', decision: 'fix', confidence: 'high', en: Array.from({ length: 8 }, () => 'Zorbo').join(' and '), why: 'name' }] });
 	const o = seq([reply, '{"fixes":[]}']);
 	const res = await resolve(o.complete, many, [], { chunk: 250, names: NAMES, service: serviceBlock('T', 'Speakers: Zorbo') });
 	assert.equal(o.seen.length, 2);

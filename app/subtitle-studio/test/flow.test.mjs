@@ -1090,3 +1090,17 @@ test('the church computer can pause and resume too; a person step cannot be paus
 	assert.equal((await call('POST', `/api/runner/jobs/${id}/resume`, {}, { runner: 'mini' })).body.job.state, 'translating');
 	assert.equal((await call('POST', `/api/runner/jobs/${id}/pause`, {})).status, 401, 'needs a runner key');
 });
+
+test('going back from a paused job forgets the pause; notes saved meanwhile survive the move and reports', async () => {
+	const { call } = await setup();
+	const id = await toEnglish(call);
+	await call('POST', `/api/jobs/${id}/advance`, { from: 'english' });
+	await call('POST', `/api/jobs/${id}/advance`, { from: 'style', style: STYLE });
+	assert.equal((await call('POST', `/api/jobs/${id}/pause`)).status, 200);
+	assert.equal((await call('PUT', `/api/jobs/${id}/notes`, { notes: 'Speakers: Zorbo' })).status, 200);
+	const back = await call('POST', `/api/jobs/${id}/back`, { to: 'english' });
+	assert.equal(back.status, 200, JSON.stringify(back.body));
+	assert.equal(back.body.job.state, 'english');
+	assert.equal(back.body.job.data.paused, undefined, 'the pause does not ride along');
+	assert.equal(back.body.job.data.notes, 'Speakers: Zorbo');
+});

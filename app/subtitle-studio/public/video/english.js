@@ -199,6 +199,7 @@ export async function mountEnglish(root, ctx) {
 	// Lines answered in this visit stay on screen (with the choice lit) until the list is drawn again,
 	// so the list doesn't jump under the person's finger.
 	const answered = new Set();
+	const drafts = new Map(); // sid -> typed text not saved yet
 	const offers = new Map(); // sid -> {find, replace, n}: "change it everywhere" after a pick
 
 	/** The whole-line choices for a line that needs a look: as it is first, then the AI's. */
@@ -228,11 +229,15 @@ export async function mountEnglish(root, ctx) {
 		}
 
 		const ta = h('textarea', { class: 'linebox', rows: 1, spellcheck: 'true', 'aria-label': `The line at ${fmt(s.start - t0)}` });
-		ta.value = s.text;
-		ta.addEventListener('input', () => autosize(ta));
+		ta.value = drafts.get(s.sid) ?? s.text;
+		ta.addEventListener('input', () => {
+			autosize(ta);
+			if (normText(ta.value) !== s.text) drafts.set(s.sid, ta.value);
+			else drafts.delete(s.sid);
+		});
 		ta.addEventListener('keydown', (e) => {
 			if (e.key === 'Enter' && !e.shiftKey) (e.preventDefault(), ta.blur());
-			else if (e.key === 'Escape') ((ta.value = s.text), ta.blur());
+			else if (e.key === 'Escape') ((ta.value = s.text), drafts.delete(s.sid), ta.blur());
 		});
 		ta.addEventListener('blur', () => {
 			if (normText(ta.value) !== s.text) commit(s, ta.value);
@@ -316,8 +321,15 @@ export async function mountEnglish(root, ctx) {
 			rows.delete(sid);
 			return drawCounts();
 		}
+		const act = document.activeElement;
+		const focused = old.contains(act) && act.tagName === 'TEXTAREA' ? [act.selectionStart, act.selectionEnd] : null;
 		const li = row(s);
 		old.replaceWith(li);
+		if (focused) {
+			const ta = li.querySelector('textarea');
+			ta?.focus({ preventScroll: true });
+			ta?.setSelectionRange(...focused);
+		}
 		seen.unobserve(old);
 		seen.observe(li);
 		drawCounts();
@@ -385,7 +397,12 @@ export async function mountEnglish(root, ctx) {
 			notes.set(s.sid, 'A line can’t be empty. Use “Leave out” instead.');
 			return redraw(s.sid);
 		}
-		if (t !== s.text && (await sendEdit(s, 'en', t))) toast('Saved.');
+		// What the person typed stays in the box (drafts) until a save lands; a failed save keeps it.
+		answered.add(s.sid);
+		if (t !== s.text && (await sendEdit(s, 'en', t))) {
+			if (normText(drafts.get(s.sid) ?? '') === t) drafts.delete(s.sid);
+			toast('Saved.');
+		}
 		bump(s);
 		redraw(s.sid);
 	}
@@ -592,6 +609,8 @@ export async function mountEnglish(root, ctx) {
 		next.disabled = true;
 		err.textContent = '';
 		try {
+			await Promise.all([...queue.values()]);
+			if (drafts.size) throw new Error('A line could not be saved. Look at the line marked in red.');
 			ctx.setJob((await api('POST', `/jobs/${id}/advance`, { from: 'english' })).job);
 		} catch (e) {
 			next.disabled = false;
@@ -640,9 +659,29 @@ export async function mountEnglish(root, ctx) {
 		allIn.checked = false;
 	}
 	drawList();
+	// Blur never fires on a reload, a closed tab or an app switch: save what is typed then.
+	const flush = () => {
+		const a = document.activeElement;
+		if (a?.classList?.contains('linebox')) a.blur();
+		for (const [sid, text] of drafts) {
+			const s = sentences.find((x) => x.sid === sid);
+			if (s && normText(text) && normText(text) !== s.text) commit(s, text);
+		}
+	};
+	const onHide = () => document.visibilityState === 'hidden' && flush();
+	const onLeave = (e) => {
+		flush();
+		if (drafts.size) e.preventDefault();
+	};
+	document.addEventListener('visibilitychange', onHide);
+	window.addEventListener('beforeunload', onLeave);
+	next.addEventListener('click', flush, { capture: true });
 	ctx.setNext(next);
 	return {
 		destroy() {
+			flush();
+			document.removeEventListener('visibilitychange', onHide);
+			window.removeEventListener('beforeunload', onLeave);
 			offPlayer();
 			player.destroy();
 			seen.disconnect();

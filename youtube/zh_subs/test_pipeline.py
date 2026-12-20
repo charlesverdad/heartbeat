@@ -1513,7 +1513,7 @@ def test_provider():
             raised = True
         check("names: a ProviderError propagates (the stage skips the pass)", raised and P.names(NamesP("sorry"), nl) == [])
         check("apply_names: whole words, possessive, multi-word, case",
-              P.apply_names("Zorbow's here and Zor Bo and zor-bo.", NM) == "Zorbo's here and Zorbo and Zorbo."
+              P.apply_names("Zorbow's here and Zor Bo and Zor-Bo.", NM) == "Zorbo's here and Zorbo and Zorbo."
               and P.apply_names("ZORBOW SAID", NM) == "ZORBO SAID"
               and P.apply_names("Zorbowing and azorbow", NM) == "Zorbowing and azorbow")
         check("apply_names: always:false is not applied", P.apply_names("Killian came", NM) == "Killian came")
@@ -1523,7 +1523,27 @@ def test_provider():
               mres["s0001"]["decision"] == "fix" and mres["s0001"]["suggest"] == "Zorbo is here."
               and mres["s0002"]["suggest"] == "We pray, Zorbo." and "s0003" not in mres, mres)
         asked = P.merge_name_fixes({"s0001": {"suggest": "x", "decision": "ask", "options": ["a", "b"]}}, nl, NM)
-        check("merge_name_fixes: a mere ask on a line gives way to the certain fix", asked["s0001"]["decision"] == "fix" and asked["s0001"]["options"] == [])
+        check("merge_name_fixes: an ask stays an ask, with the name fixed in its first option",
+              asked["s0001"]["decision"] == "ask" and asked["s0001"]["options"] == ["Zorbo is here.", "a", "b"] and asked["s0001"]["suggest"] == "x", asked)
+        check("merge_name_fixes: a note gives way to the certain fix",
+              P.merge_name_fixes({"s0001": {"suggest": "x", "decision": "note", "options": ["x"]}}, nl, NM)["s0001"]["decision"] == "fix")
+        check("merge_name_fixes: a resolver fix the names turn back into the heard line is dropped",
+              "s0001" not in P.merge_name_fixes({"s0001": {"suggest": "Zorbo is here.", "decision": "fix"}}, [{"sid": "s0001", "text": "Zorbo is here."}], NM))
+        JOY = [{"right": "Joi", "heard": ["Joy", "Joyy"], "always": True}]
+        check("apply_names: an ordinary word is refused, an invented form is not; case-sensitive", P.apply_names("Joy and Joyy", JOY) == "Joy and Joi"
+              and P.apply_names("zorbow", NM) == "zorbow")
+        check("apply_names: longest form first across names",
+              P.apply_names("Zork Bix and Zork", [{"right": "Aaa", "heard": ["Zork"], "always": True}, {"right": "Bbb", "heard": ["Zork Bix"], "always": True}]) == "Bbb and Aaa")
+        PL = [{"right": "Zorbo", "heard": ["Zorbow", "Zorbows"], "always": True}]
+        check("apply_names: a plural keeps its s", P.apply_names("Zorbows and Zorbow", PL) == "Zorbos and Zorbo" and P.apply_names("ZORBOWS", PL) == "ZORBOS")
+        check("names: a heard form already spelled right (vocab / notes) is dropped",
+              P._clean_names({"names": [{"right": "Zorbo", "heard": ["Zorbow", "Quillan", "Vexa Lune"], "always": True}]}, ["Quillan"], "Guest: Vexa Lune")[0]["heard"] == ["Zorbow"])
+        check("cap: a long deletion next to a name word is not name-only",
+              not P.name_only_change("a one two three four five six Zorbow b", "a Zorbo b", NM)
+              and not P.name_only_change("a totally different words here b", "a Zorbo b", NM)
+              and not P.name_only_change("a Zorbow b", "a Quillan b", NM)
+              and not P.name_only_change("a Zorbowe b", "a Zorbo b", NM)
+              and P.name_only_change("a very Zorbow b", "a Zorbo b", NM))
         before = "a " + " and ".join(["Zorbow"] * (P.FIX_MAX_CHANGED_WORDS + 2)) + " b"
         after = before.replace("Zorbow", "Zorbo")
         ff = {"decision": "fix", "confidence": "high", "en": after}

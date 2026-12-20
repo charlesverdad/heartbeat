@@ -505,13 +505,22 @@ class Runner:
                     log.warning("renew: %s", e)
         finally:
             logf.close()
-            (job_dir / "stage.pid").unlink(missing_ok=True)
             with self.lock:
-                self.active.discard(jid)
                 self.children.discard(child.pid)
-                self.running.pop(jid, None)
+                # A newer run of the same job (resumed and claimed again while this one was being
+                # stopped) owns the job's entries and stage.pid now: leave them to it.
+                mine = self.running.get(jid, (child,))[0] is child
+                if mine:
+                    self.active.discard(jid)
+                    self.running.pop(jid, None)
+                    try:
+                        if (job_dir / "stage.pid").read_text().strip() == str(child.pid):
+                            (job_dir / "stage.pid").unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 stopped_on_purpose = jid in self.pausing
-                self.pausing.discard(jid)
+                if mine:
+                    self.pausing.discard(jid)
         if lost or stopped_on_purpose:
             return
         if child.returncode not in (0, None):

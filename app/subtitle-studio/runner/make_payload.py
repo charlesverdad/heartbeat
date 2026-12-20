@@ -16,6 +16,8 @@ import argparse, gzip, hashlib, io, json, pathlib, re, subprocess, sys, tarfile
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent.parent.parent
 DIRS = ["app/subtitle-studio/runner", "youtube/zh_subs", "youtube/captions"]
+# Single files from elsewhere: the names pass reads the common-word list the Studio pages use.
+EXTRA = ["app/subtitle-studio/public/video/commonwords.js"]
 LEAVE_OUT = re.compile(r"(^|/)(test_[^/]*\.py|tests?/.*|[^/]*\.md|__pycache__/.*|install\.command\.in|launchd\.plist)$")
 
 
@@ -25,7 +27,7 @@ def version():
 
 
 def files():
-    out = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z", "--", *DIRS], capture_output=True, check=True).stdout
+    out = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z", "--", *DIRS, *EXTRA], capture_output=True, check=True).stdout
     return sorted(f for f in out.decode().split("\0") if f and not LEAVE_OUT.search(f) and (REPO / f).is_file())
 
 
