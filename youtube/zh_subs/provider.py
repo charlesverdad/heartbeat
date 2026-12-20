@@ -321,6 +321,16 @@ ASK_NEEDS_MEANING_CHANGE = True   # "needs a look" only when the readings differ
 RESOLVE_CHUNK = 250    # speech lines asked about per call (120 while the Worker cut calls off at 110 s; now streamed)
 RESOLVE_CONTEXT = 6    # lines either side, shown as context only
 
+RESOLVER_NAMES = """
+
+## Names in this sermon (from the whole transcript)
+
+These names were found by reading the whole sermon. Fix every variant of them on ANY line, marked `**` or
+not, and list that line. A name-only fix is applied even when it touches many words. "(only where the
+sentence fits)" means the heard form is sometimes a real different word: decide by the sentence.
+
+"""
+
 RESOLVER_PART = """
 
 This is part {i} of {n} of the sermon. Lines under "Context only" are there so you can read
@@ -351,7 +361,33 @@ def changed_words(a, b):
                difflib.SequenceMatcher(a=x, b=y, autojunk=False).get_opcodes() if op != "equal")
 
 
-def decide(f, text):
+def _name_words(names):
+    """Lower-cased words of every right spelling (what a name-only rewrite may write)."""
+    return {w for n in names or [] for w in re.findall(r"[^\W_]+", str(n.get("right", "")).lower())}
+
+
+def name_only_change(a, b, names):
+    """True when every changed span of a -> b replaces words with (the words of) a right spelling from
+    `names`: such a fix is not held to FIX_MAX_CHANGED_WORDS."""
+    import difflib
+    right = _name_words(names)
+    if not right:
+        return False
+    x, y = a.split(), b.split()
+    seen = False
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(a=x, b=y, autojunk=False).get_opcodes():
+        if op == "equal":
+            continue
+        if op != "replace":
+            return False
+        new = [w.lower() for t in y[j1:j2] for w in re.findall(r"[^\W_]+", re.sub(r"['\u2019]s\b", "", t))]
+        if not new or any(w not in right for w in new):
+            return False
+        seen = True
+    return seen
+
+
+def decide(f, text, names=None):
     """The runner's rule over the model's answer for one line -> keep | fix | ask | note.
 
     fix: applied by itself (and listed under "Fixed by AI"); ask: "Needs a look"; note: kept as it
@@ -364,15 +400,136 @@ def decide(f, text):
     meaning = f.get("meaning_changes") is True
     if d == "keep" and not changed:
         return "keep"
-    if d == "fix" and changed and conf in FIX_CONFIDENCE and changed_words(text, en) <= FIX_MAX_CHANGED_WORDS:
+    if (d == "fix" and changed and conf in FIX_CONFIDENCE
+            and (changed_words(text, en) <= FIX_MAX_CHANGED_WORDS or name_only_change(text, en, names))):
         return "fix"
     if d in ("fix", "ask") and (meaning or not ASK_NEEDS_MEANING_CHANGE) and (conf not in FIX_CONFIDENCE or changed):
         return "ask"
     return "note" if changed or f.get("options") else "keep"
 
 
+# ---------------------------------------------------------------- names pass
+
+NAMES_SYSTEM = """You read the whole transcript of a church service, produced by speech recognition, and list
+the NAMES in it that the recogniser got wrong. Names are the commonest and costliest error: people (first
+names, full names), places, the church, ministries, Bible people and places, and any unusual proper word.
+
+For every name that is spoken in this service, give its right spelling and EVERY way the transcript
+misheard it (each variant exactly as it appears in the lines: "Hanky", "Han Kyu", "Hunky's" ...). Use the
+whole transcript: a name introduced or spelled out in one place tells you what a garbled copy elsewhere was.
+A sound-alike of a known name or of a name in "This service" is a mishearing. Keep the spelling of the
+known names and "This service" EXACTLY as written there, case included. Do not list a name the recogniser
+spelled right everywhere. Do not list ordinary words used as words.
+
+`always` is true ONLY when the heard form can be nothing else in this sermon, so it may be replaced on
+every line without looking (a made-up sound-alike such as "Harpik" for "Heartbeat"). It is false when the
+heard form might be a real, different word or person ("Justin" might really be Justin), or it depends on
+the sentence. When unsure, false.
+
+Reply with ONLY this JSON, no prose and no code fence:
+{"names": [{"right": "<right spelling>", "heard": ["<variant>", "..."], "always": true, "why": "<short>"}]}
+If nothing needs fixing: {"names": []}. The user message is the transcript, one line per row: `<id> <text>`."""
+
+NAMES_MAX_ROWS = 2000     # a sermon is ~600 lines; never send a runaway transcript in one call
+
+
+def service_block(title=None, notes=None):
+    """The "## This service" text for the prompts (empty when the person told us nothing)."""
+    bits = []
+    if title and str(title).strip():
+        bits.append(f"Video title (typed by the person, so its names are right): {str(title).strip()[:300]}")
+    if notes and str(notes).strip():
+        bits.append("Notes from the person (names are spelled right here): " + str(notes).strip()[:1000])
+    return "\n".join(bits)
+
+
+def names_block(names):
+    """The list of names handed to each resolver part."""
+    rows = []
+    for n in names or []:
+        rows.append(f"- {n['right']}: heard as " + ", ".join(f'"{h}"' for h in n["heard"])
+                    + ("" if n.get("always") else " (only where the sentence fits)"))
+    return "\n".join(rows)
+
+
+def _clean_names(obj):
+    out = []
+    for n in obj.get("names") or []:
+        if not isinstance(n, dict) or not isinstance(n.get("right"), str) or not n["right"].strip():
+            continue
+        right = n["right"].strip()[:60]
+        heard = [h.strip()[:60] for h in n.get("heard") or [] if isinstance(h, str) and h.strip()
+                 and h.strip() != right]
+        if heard:
+            out.append({"right": right, "heard": list(dict.fromkeys(heard)),
+                        "always": n.get("always") is True, "why": str(n.get("why", ""))[:200]})
+    return out
+
+
+def names(provider, lines, vocab=None, service=None):
+    """One call over the WHOLE transcript -> [{right, heard:[...], always, why}] (possibly empty).
+
+    `lines` are {sid, text} for every speech line; `service` is service_block(); `vocab` the known names.
+    A ProviderError propagates (the caller skips the pass); an unusable reply yields []."""
+    if hasattr(provider, "call_kind"):
+        provider.call_kind = "names"      # the Worker sets a medium reasoning effort for this
+    system = NAMES_SYSTEM
+    if vocab:
+        system += "\n\n## Known names (asr_vocab.txt)\n\n" + "\n".join(vocab)
+    if service:
+        system += "\n\n## This service\n\n" + service
+    user = "\n".join(f"{ln['sid']} {ln['text']}" for ln in lines[:NAMES_MAX_ROWS])
+    try:
+        return _clean_names(_json_object(provider.complete(system, user)))
+    except ValueError:
+        return []
+
+
+def _variant_re(heard):
+    words = [re.escape(w) for w in re.split(r"[\s\-]+", heard.strip()) if w]
+    return re.compile(r"(?<![\w])" + r"[\s\-]+".join(words) + r"(?!\w)", re.IGNORECASE) if words else None
+
+
+def apply_names(text, names):
+    """Replace every `always` heard form in `text` with its right spelling: whole words only (a possessive
+    's is kept), multi-word forms allowed ("Han Kyu"), any case ("HANKY" -> "HANQ"). A heard form that is
+    itself the right spelling of another name is never replaced. Returns the new text."""
+    rights = {n["right"].lower() for n in names or []}
+    for n in names or []:
+        if not n.get("always"):
+            continue
+        for heard in sorted(n["heard"], key=len, reverse=True):
+            if len(heard) < 3 or heard.lower() in rights:
+                continue
+            rx = _variant_re(heard)
+            if rx is None:
+                continue
+            def sub(m, right=n["right"]):
+                got = m.group(0)
+                return right.upper() if len(got) > 1 and got.isupper() and not right.isupper() else right
+            text = rx.sub(sub, text)
+    return text
+
+
+def merge_name_fixes(res, lines, names):
+    """Fold the deterministic `always` replacements into the resolver's answer `res` (in place, returned).
+
+    A line the resolver fixed keeps its fix (with the replacements applied to it too); a line it only asked
+    or noted about gets the plain name fix instead (the replacement is certain); any other line changed by
+    a replacement becomes an ordinary fix. All are decision "fix", so they show under "Fixed by AI"."""
+    for ln in lines:
+        new = apply_names(ln["text"], names)
+        cur = res.get(ln["sid"])
+        if cur and cur.get("decision") == "fix" and cur.get("suggest"):
+            cur["suggest"] = apply_names(cur["suggest"], names)
+        elif new != ln["text"]:
+            res[ln["sid"]] = {"suggest": new, "why": "a name heard wrong (names pass)", "confidence": "high",
+                              "options": [], "decision": "fix", "meaning_changes": False}
+    return res
+
+
 def resolve(provider, lines, vocab=None, chunk=RESOLVE_CHUNK, context=RESOLVE_CONTEXT, on_part=None, retries=2,
-            checked=None):
+            checked=None, names=None, service=None):
     """Ask the model to fix mishearings -> {sid: {suggest, why, confidence, options}}.
 
     `lines` is every speech line in order: {sid, start, text, low?:[[k,word,p]],
@@ -386,13 +543,17 @@ def resolve(provider, lines, vocab=None, chunk=RESOLVE_CHUNK, context=RESOLVE_CO
     after one retry on 429/5xx) is skipped, not fatal: on_part(i, n, error_or_None) hears about
     every part. A lost lease (StaleEpoch) is not a ProviderError and still stops the stage.
 
+    `names` (from names()) and `service` (service_block()) go into every part's prompt; a fix that only
+    swaps words for a right spelling from `names` is not held to FIX_MAX_CHANGED_WORDS.
+
     Each result carries `decision` (fix | ask | note, see decide(); keep is left out), and
     `meaning_changes`. `checked`, a set if given, gets the sid of every line in a part that was answered."""
     if hasattr(provider, "call_kind"):
         provider.call_kind = "resolve"   # the Worker sets a low reasoning effort for these
     brief = (HERE / "ASR_RESOLVER_BRIEF.md").read_text(encoding="utf-8")
     base = brief + ("\n\n## Known names (asr_vocab.txt)\n\n" + "\n".join(vocab) if vocab else "") \
-        + RESOLVER_RUNTIME
+        + (("\n\n## This service\n\n" + service) if service else "") \
+        + (RESOLVER_NAMES + names_block(names) if names else "") + RESOLVER_RUNTIME
     parts = [(i, min(i + chunk, len(lines))) for i in range(0, len(lines), chunk)]
     out = {}
     for k, (lo, hi) in enumerate(parts, 1):
@@ -419,7 +580,7 @@ def resolve(provider, lines, vocab=None, chunk=RESOLVE_CHUNK, context=RESOLVE_CO
             sid = f.get("id") if isinstance(f, dict) else None
             if sid not in by_sid:
                 continue
-            d = decide(f, by_sid[sid])
+            d = decide(f, by_sid[sid], names)
             if d == "keep":
                 continue
             en = f.get("en").strip() if isinstance(f.get("en"), str) else ""
