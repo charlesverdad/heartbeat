@@ -2454,5 +2454,119 @@ class ThinTasks(unittest.TestCase):
                 self.assertFalse((jd / "task.json").exists(), "a stale task is never run for a claim without one")
 
 
+class MenuBarControls(unittest.TestCase):
+    """The app's Pause this video / Resume: a control file -> the website's API -> the stage stopped."""
+    JID = "c" * 32
+
+    def make(self, d):
+        r = daemon.Runner.__new__(daemon.Runner)
+        r.args = type("A", (), {"name": "mini"})()
+        r.workdir = pathlib.Path(d)
+        r.lock = threading.Lock()
+        r.active = set()
+        r.children = set()
+        r.paused = threading.Event()
+        r.stop = threading.Event()
+        r.wake_gen = 0
+        r.last_ok, r.problem = time.time(), None
+        r._init_control()
+        r.calls = []
+        r.client = mock.Mock()
+        r.client.pause.side_effect = lambda jid: r.calls.append(("pause", jid))
+        r.client.resume.side_effect = lambda jid: r.calls.append(("resume", jid))
+        return r
+
+    def test_client_pause_and_resume_post_to_the_job(self):
+        sent = []
+        c = client.Client("http://x", "t")
+        c._req = lambda method, path, body=None, **kw: sent.append((method, path)) or {}
+        c.pause(self.JID)
+        c.resume(self.JID)
+        self.assertEqual(sent, [("POST", f"/jobs/{self.JID}/pause"), ("POST", f"/jobs/{self.JID}/resume")])
+
+    def test_a_pause_file_calls_the_api_and_stops_the_stage_at_once(self):
+        import json as _json
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as ctl:
+            r = self.make(d)
+            jd = r.workdir / self.JID
+            jd.mkdir()
+            (jd / "status.json").write_text(_json.dumps({"title": "Sunday", "stage": "fetching", "overall": 0.2, "now": "Downloading", "lines": ["a"]}))
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+            jc = FakeJob()
+            r.active.add(self.JID)
+            r.running[self.JID] = (child, jc, "fetching")
+            (pathlib.Path(ctl)).mkdir(exist_ok=True)
+            with mock.patch.dict(os.environ, {"SUBS_CONTROL": ctl}):
+                (pathlib.Path(ctl) / f"pause-{self.JID}").write_text("")
+                (pathlib.Path(ctl) / "pause-not-an-id").write_text("")
+                t0 = time.monotonic()
+                self.assertEqual(r.process_controls(), 1)
+                self.assertFalse((pathlib.Path(ctl) / f"pause-{self.JID}").exists(), "the request is consumed")
+                self.assertTrue((pathlib.Path(ctl) / "pause-not-an-id").exists(), "odd names are left alone")
+            self.assertEqual(r.calls, [("pause", self.JID)])
+            self.assertLess(time.monotonic() - t0, 10, "stopped now, not at the next renew")
+            self.assertIsNotNone(child.poll(), "the stage process is gone")
+            self.assertIn(self.JID, r.pausing)
+            self.assertEqual(jc.reports[0][1]["activity"], ["Paused on the church computer"])
+            st = r.status()
+            self.assertEqual(st["paused_jobs"], [{"id": self.JID, "title": "Sunday"}])
+            j = st["jobs"][0]
+            self.assertEqual((j["id"], j["title"], j["stage"], j["overall"], j["now"]), (self.JID, "Sunday", "fetching", 0.2, "Downloading"))
+            self.assertEqual(j["lines"], ["a", "Paused on the church computer"])
+            # the stage's loop sees the paused job and neither reports a crash nor keeps the lease
+            r.client = mock.Mock(job=lambda *a: jc)
+            r.args = mock.Mock(base="http://x", name="n")
+            jc.renew = lambda: None
+            real = subprocess.Popen
+            r.pausing.add(self.JID)
+            with mock.patch.object(subprocess, "Popen", lambda cmd, **k: real([sys.executable, "-c", "import sys; sys.exit(3)"])):
+                r.run_stage({"id": self.JID, "state": "fetching"}, 2)
+            self.assertFalse([x for x in jc.reports if x[1].get("ok") is False], "a paused stage is not reported as a crash")
+            self.assertNotIn(self.JID, r.pausing)
+
+    def test_a_refused_pause_stops_nothing(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as ctl:
+            r = self.make(d)
+            r.client.pause.side_effect = client.ApiError(409, "not in a machine stage")
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+            try:
+                r.running[self.JID] = (child, FakeJob(), "fetching")
+                with mock.patch.dict(os.environ, {"SUBS_CONTROL": ctl}):
+                    (pathlib.Path(ctl) / f"pause-{self.JID}").write_text("")
+                    r.process_controls()
+                self.assertIsNone(child.poll())
+                self.assertEqual(r.status()["paused_jobs"], [])
+            finally:
+                child.kill()
+                child.wait()
+
+    def test_a_resume_file_calls_the_api_and_clears_the_offer(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as ctl:
+            r = self.make(d)
+            r.paused_jobs[self.JID] = {"id": self.JID, "title": "Sunday", "at": time.time()}
+            with mock.patch.dict(os.environ, {"SUBS_CONTROL": ctl}):
+                (pathlib.Path(ctl) / f"resume-{self.JID}").write_text("")
+                r.process_controls()
+            self.assertEqual(r.calls, [("resume", self.JID)])
+            self.assertEqual(r.status()["paused_jobs"], [])
+            self.assertEqual(r.wake_gen, 1, "the slots ask for work at once")
+
+    def test_old_paused_videos_are_no_longer_offered(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = self.make(d)
+            r.paused_jobs[self.JID] = {"id": self.JID, "title": "Old", "at": time.time() - daemon.PAUSED_KEEP_S - 5}
+            self.assertEqual(r.status()["paused_jobs"], [])
+
+    def test_activity_keeps_the_last_five_lines_for_the_app(self):
+        import activity, json as _json
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "status.json"
+            act = activity.Activity(FakeJob(), "fetching", clock=lambda: 0, out=lambda *a, **k: None, status_path=path)
+            for i in range(8):
+                act.step(f"line {i}")
+                act.flush()
+            self.assertEqual(_json.loads(path.read_text())["lines"], [f"line {i}" for i in range(3, 8)])
+
+
 if __name__ == "__main__":
     unittest.main()

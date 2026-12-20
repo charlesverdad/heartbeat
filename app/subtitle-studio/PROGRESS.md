@@ -282,3 +282,11 @@ On job 3d61fd8b the delivered video was cut 1:15:29-1:44:18 (the runner's guess)
       again" (behind a confirm). "Our best guess" shows only while the span is still the guess.
 - [x] Tests: flow +2 (Worker 215 with `--test-concurrency=1`; the parallel run's failures were a missing `npm ci`).
       Clicked through locally on a copy of job 3d61 (done → back to start and end → 38:50 → English check, 553 lines).
+
+## Mac app: see each video and pause it (2026-12-20, Sonnet-5.5)
+
+Decided by Sonnet-5.5. The menu now lists every video being worked on: title, the step in plain words with the % of the whole job, the live line, a "What it's doing" submenu (last 5 lines), "Pause this video" and "Open in the browser". Videos paused from the Mac are listed as "Resume <title>" for 24 h. The whole-runner button is now "Pause the church computer (all videos)".
+- Control channel: the app leaves an empty `pause-<job id>` / `resume-<job id>` file in `SUBS_CONTROL` (app: `~/Library/Application Support/Subtitle Studio/control`; default `<workdir>/control`). `status_loop` reads and deletes them every 2 s (names must match exactly 32 hex digits). No sockets. Pause: report "Paused on the church computer", `POST /runner/jobs/<id>/pause`, then kill the stage group at once (the stage's loop returns without a crash report). A refused pause (job not in a machine stage) stops nothing. Resume calls the API and wakes both slots.
+- `runner-status.json`: each job has `id, title, stage, overall, now, lines` (`lines` = last 5 activity lines, also kept by `activity.py` in the stage's `status.json`); new `paused_jobs: [{id, title}]` (in memory: lost if the runner restarts).
+- Runner VERSION 0.6.1; MIN_RUNNER_VERSION untouched. The menu still refreshes on open only.
+- Tests: 145 pass (`python3 runner/test_runner.py`). `macapp/main.swift` compiles with Xcode's swiftc as the build script does; the full `build-mac-app.sh` bundle was not run, and the app was not run against production.
