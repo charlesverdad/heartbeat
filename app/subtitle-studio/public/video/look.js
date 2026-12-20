@@ -1,7 +1,7 @@
 // Step 3: languages and style, with a live preview over a saved frame. The same editor is
 // used on the last page to restyle a finished video.
 import { api, say, artifact } from './api.js';
-import { h, icon, progressBar, setProgress, runnerNote, failedCard, workLog, wholeJob, machineLoader } from './ui.js';
+import { h, icon, progressBar, setProgress, runnerNote, failedCard, workLog, wholeJob, machineLoader, pauseControl } from './ui.js';
 
 export const LANGS = {
 	fa: { native: 'فارسی', english: 'Farsi', dir: 'rtl', family: "Vazirmatn, 'Noto Sans Arabic', -apple-system, 'Segoe UI', sans-serif", weight: 600, bump: 4, text: 'عیسی به او گفت: «من قیامت و حیات هستم.»' },
@@ -215,8 +215,8 @@ export function createStyleEditor({ job, style, fixedLangs, onChange }) {
 }
 
 const STAGES = [
-	['translating', 'Translating', 'About 10 minutes. The church computer does each language at once.'],
-	['building', 'Checking the subtitles', 'Looking for lines that are too long or too fast, and taking test pictures.'],
+	['translating', 'Translating', 'About 10 minutes.'],
+	['building', 'Checking the subtitles', ''],
 ];
 
 export async function mountLook(root, ctx) {
@@ -230,6 +230,7 @@ function editor(root, ctx) {
 	const ed = createStyleEditor({ job, style: job.style });
 	const err = h('p', { class: 'warnline', role: 'alert' });
 	const go = h('button', { type: 'button', class: 'btn primary' }, 'Translate', icon('arrow', 18));
+	ctx.setNext(go);
 	go.addEventListener('click', async () => {
 		go.disabled = true;
 		err.textContent = '';
@@ -242,7 +243,7 @@ function editor(root, ctx) {
 		}
 	});
 	root.append(
-		h('section', { class: 'intro' }, h('h1', { text: 'Languages and style' }), h('p', { text: 'Up to two languages. Each shows one line at a time, so together they never cover more than a third of the picture. What you see here is what gets burned in.' })),
+		h('section', { class: 'intro' }, h('h1', { text: 'Languages and style' }), h('p', { text: 'Pick up to two languages.' })),
 		h(
 			'div',
 			{ class: 'cols' },
@@ -251,10 +252,7 @@ function editor(root, ctx) {
 				'aside',
 				{},
 				ed.presets,
-				h('section', { class: 'well', 'aria-labelledby': 'ph' }, h('h2', { id: 'ph', text: 'Watching on a phone?' }), h('p', { class: 'hint', text: 'Large is the smallest size that stays readable on a phone. Most of our older viewers watch that way.' })),
 				err,
-				go,
-				h('p', { class: 'hint', text: 'About 10 minutes. You can change the style again afterwards without translating again.' }),
 			),
 		),
 	);
@@ -270,15 +268,17 @@ function progress(root, ctx) {
 	const note = h('div');
 	const fail = h('div');
 	const spin = machineLoader();
+	const pause = pauseControl(ctx);
 	function draw() {
 		const job = ctx.job;
 		spin.update(job);
+		pause.update();
 		const failed = job.state === 'failed';
 		const state = failed ? job.failed_stage : job.state;
 		const at = Math.max(0, STAGES.findIndex((s) => s[0] === state));
 		stages.replaceChildren(...STAGES.map(([, label], i) => h('li', { class: i < at ? 'done' : i === at && !failed ? 'now' : '' }, h('span', { class: 'mk', text: i < at ? '✓' : '' }), label)));
-		head.textContent = failed ? 'Stopped' : STAGES[at][1];
-		sub.textContent = STAGES[at][2];
+		head.textContent = failed ? (job.data?.paused ? 'Paused' : 'Stopped') : STAGES[at][1];
+		sub.textContent = failed ? '' : STAGES[at][2];
 		bar.hidden = failed;
 		setProgress(bar, wholeJob(job));
 		note.replaceChildren(runnerNote(job, ctx.online, ctx.lowDisk) || '');
@@ -298,8 +298,8 @@ function progress(root, ctx) {
 		);
 	}
 	root.append(
-		h('section', { class: 'intro' }, h('h1', { text: 'Translating' }), h('p', { text: "You can leave this page. It keeps going, and the next step opens when it's done." })),
-		h('div', { class: 'cols' }, h('div', { class: 'main' }, h('section', { class: 'panel', 'aria-live': 'polite' }, h('div', { class: 'workhead' }, spin.el, head), sub, bar, log.live, stages, log.heard, note, fail), log.box)),
+		h('section', { class: 'intro' }, h('h1', { text: 'Translating' }), h('p', { text: 'You can close this page. It keeps going.' })),
+		h('div', { class: 'cols' }, h('div', { class: 'main' }, h('section', { class: 'panel', 'aria-live': 'polite' }, h('div', { class: 'workhead' }, spin.el, head), sub, bar, log.live, stages, log.heard, note, fail, pause.el), log.box)),
 	);
 	draw();
 	return { update: draw };

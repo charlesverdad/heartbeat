@@ -2,24 +2,22 @@
 // mount(root, ctx) -> { update?(ctx), destroy?() }. Hash routes:
 //   #/                  home: which service, and recent videos
 //   #/job/<id>          the screen that fits the job's state
-//   #/job/<id>/<step>   any step up to the one the job is at: the step bar is the way back. A step the
-//                       job has moved past shows what going back to it keeps (past.js), and one button.
+//   #/job/<id>/<step>   any step up to the one the job is at. The step bar and Previous / Next move between
+//                       steps; going back past a step the job has finished asks the Worker (POST /back).
 //   #/setup             set up the church computer: runner keys and the installer
 import { api, say } from './api.js';
-import { h, toast, purgedWords } from './ui.js';
+import { h, toast, purgedWords, icon } from './ui.js';
 import { mountHome } from './pick.js';
 import { mountSetup } from './setup.js';
 import { mountVideo, mountTrim } from './video.js';
-import { mountPast } from './past.js';
 import { mountEnglish } from './english.js';
 import { mountLook } from './look.js';
 import { mountSend } from './send.js';
 import { currentUpload, onUpload, dismissUpload } from './upload.js';
-import { rewindPanel } from './rewind.js';
 
 const app = document.getElementById('app');
 const stepsEl = document.getElementById('steps');
-const rewind = rewindPanel(document.getElementById('rewind'));
+const navEl = document.getElementById('stepnav');
 const STEPS = [
 	['video', '1 Video', 'Video'],
 	['trim', '2 Start and end', 'Start and end'],
@@ -37,7 +35,7 @@ function mountPurged(root, ctx) {
 	);
 	return {};
 }
-const MODS = { video: mountVideo, trim: mountTrim, english: mountEnglish, look: mountLook, send: mountSend, purged: mountPurged, past: mountPast };
+const MODS = { video: mountVideo, trim: mountTrim, english: mountEnglish, look: mountLook, send: mountSend, purged: mountPurged };
 const MACHINE = ['queued', 'fetching', 'transcribing', 'resolving', 'translating', 'building', 'rendering', 'delivering', 'publishing'];
 const FAILED_VIEW = { fetching: 'video', transcribing: 'video', resolving: 'video', translating: 'look', building: 'look' };
 
@@ -52,6 +50,11 @@ const ctx = {
 	seenAt: null, // when the church computer holding the job was last heard from (server clock, ms)
 	skew: 0, // the server's clock minus this browser's
 	go: (hash) => (location.hash = hash),
+	/** A screen's own Next button (or null), shown at the bottom right beside Previous. */
+	setNext(el) {
+		nextEl = el;
+		drawNav();
+	},
 	/** Refetch the job now (after an action) and re-render if its state moved. */
 	async refresh() {
 		const r = await api('GET', `/jobs/${ctx.job.id}`);
@@ -89,7 +92,49 @@ function pickView(job, step) {
 	const home = stateView(job);
 	if (!STEP_IDS.includes(step) || step === home) return home;
 	if (STEP_IDS.indexOf(step) > STEP_IDS.indexOf(home)) return home; // not there yet
-	return editable(job, step) ? step : 'past';
+	return editable(job, step) ? step : home; // a finished step opens through goTo (it goes back first)
+}
+
+// Step bar id -> the Worker's going-back target (src/steps.mjs BACK_TO).
+const BACK = { trim: 'trim', english: 'english', look: 'style', send: 'check' };
+const RUNNING = { fetching: 'getting the video', transcribing: 'writing out the English', resolving: 'checking the English', translating: 'translating', building: 'checking the subtitles', rendering: 'making the video', delivering: 'saving the video', publishing: 'adding the YouTube tracks' };
+
+/** Open a step: straight there if it can be changed as it is, else go back to it first. */
+async function goTo(step) {
+	const job = ctx.job;
+	if (!job) return;
+	if (step === stateView(job) || editable(job, step)) return void (location.hash = `#/job/${job.id}/${step}`);
+	const to = BACK[step];
+	if (!to || !job.rewind?.back?.includes(to)) return toast('That step can’t be opened right now.', true);
+	if (RUNNING[job.state] && !confirm(`Stop ${RUNNING[job.state]} and go back?`)) return;
+	try {
+		const r = await api('POST', `/jobs/${job.id}/back`, { to });
+		if (to === 'english' || to === 'trim') localStorage.setItem(`hb-span-seen:${job.id}`, '1');
+		history.replaceState(null, '', `#/job/${job.id}/${step}`);
+		ctx.setJob(r.job);
+	} catch (e) {
+		toast(say(e), true);
+		if (e.code === 'wrong_state') ctx.refresh().catch(() => {});
+	}
+}
+
+// Previous / Next under every step. Next is the screen's own button (ctx.setNext); a screen with
+// nothing to finish gets a plain "Next" to the following step when the job has been there.
+let nextEl = null;
+function drawNav() {
+	const job = ctx.job;
+	if (!job || job.purged_at || !STEP_IDS.includes(ctx.step)) return (navEl.hidden = true), navEl.replaceChildren();
+	const i = STEP_IDS.indexOf(ctx.step);
+	const home = STEP_IDS.indexOf(stateView(job));
+	const prev = i > 0 ? h('button', { type: 'button', class: 'btn ghost' }, icon('back', 18), 'Previous') : h('span');
+	if (i > 0) prev.addEventListener('click', () => goTo(STEP_IDS[i - 1]));
+	let next = nextEl;
+	if (!next && i < home) {
+		next = h('button', { type: 'button', class: 'btn' }, 'Next', icon('arrow', 18));
+		next.addEventListener('click', () => goTo(editable(job, STEP_IDS[i + 1]) ? STEP_IDS[i + 1] : STEP_IDS[home]));
+	}
+	navEl.hidden = false;
+	navEl.replaceChildren(prev, next || h('span'));
 }
 
 // The step bar is the way around a job: every step up to the one it is at is a link. One it has
@@ -101,7 +146,7 @@ function renderSteps(current, job) {
 		...STEPS.map(([id, label, short], i) => {
 			const text = i < at ? `✓ ${short}` : label;
 			if (i === idx) return h('span', { 'aria-current': 'step' }, text);
-			if (job && !job.purged_at && i <= at) return h('a', { href: `#/job/${job.id}/${id}`, title: i < at && !editable(job, id) ? 'Go back to this step' : undefined }, text);
+			if (job && !job.purged_at && i <= at) return h('a', { href: `#/job/${job.id}/${id}`, onclick: (e) => (e.preventDefault(), goTo(id)) }, text);
 			return h('span', {}, text);
 		}),
 	);
@@ -124,7 +169,7 @@ function apply(job, online, more) {
 	if (more) (ctx.delivers = more.delivers || []), (ctx.localDir = more.local_dir || null), (ctx.video = more.video || null), (ctx.lowDisk = !!more.runner_low_disk), takeActivity(more);
 	if (prev.state !== job.state || prev.failed_stage !== job.failed_stage || !!prev.purged_at !== !!job.purged_at || !!prev.data?.span_open !== !!job.data?.span_open) handle();
 	else view?.mod?.update?.(ctx);
-	rewind.update(ctx);
+	drawNav();
 }
 
 let gen = 0; // each route change takes a number; an older one that is still awaiting must give up
@@ -142,7 +187,7 @@ async function handle() {
 		view?.mod?.destroy?.();
 		view = null;
 		ctx.job = null;
-		rewind.update(ctx);
+		drawNav();
 		stepsEl.replaceChildren(h('span', { 'aria-current': 'page' }, 'Set up the church computer'));
 		const root = h('div');
 		app.replaceChildren(root);
@@ -155,7 +200,7 @@ async function handle() {
 		view?.mod?.destroy?.();
 		view = null;
 		ctx.job = null;
-		rewind.update(ctx);
+		drawNav();
 		renderSteps('video', null);
 		const root = h('div');
 		app.replaceChildren(root);
@@ -174,7 +219,7 @@ async function handle() {
 			view?.mod?.destroy?.();
 			view = null;
 			ctx.job = null;
-		rewind.update(ctx);
+		drawNav();
 			renderSteps('video', null);
 			app.replaceChildren(h('div', { class: 'intro' }, h('h1', { text: "Can't open that video" }), h('p', { text: say(e) }), h('a', { href: '#/' }, 'Back to the start')));
 			return;
@@ -192,11 +237,12 @@ async function handle() {
 		takeActivity(r);
 	}
 	const name = pickView(ctx.job, parts[2]);
-	ctx.step = name === 'past' ? parts[2] : name; // which step a 'past' page is about
+	ctx.step = name;
 	const key = `${id}:${name}:${ctx.step}:${ctx.job.state}:${ctx.job.failed_stage || ''}:${!!ctx.job.data?.span_open}`;
 	if (view?.key !== key) {
 		view?.mod?.destroy?.();
 		view = null;
+		nextEl = null;
 		renderSteps(ctx.step, ctx.job);
 		const root = h('div', { class: 'view' });
 		app.replaceChildren(root);
@@ -205,7 +251,7 @@ async function handle() {
 		if (superseded()) return mod?.destroy?.();
 		view = { key, mod };
 	}
-	rewind.update(ctx);
+	drawNav();
 	schedulePoll();
 }
 

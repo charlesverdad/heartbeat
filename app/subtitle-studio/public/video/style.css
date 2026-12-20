@@ -340,15 +340,7 @@ h2 + .cards, .cards { margin-top: 0; }
 .again .row { gap: 8px; }
 .meanwhile .shot { max-width: 640px; }
 
-/* Go back, or do a step again (rewind.js) */
-.rewind-wrap { max-width: 1360px; margin: -40px auto 0; padding: 0 36px 64px; }
-.rewind { max-width: 780px; gap: 14px; padding: 18px 24px; }
-.rewind summary { cursor: pointer; font-size: 15px; }
-.rewind summary .hint { display: block; margin-top: 4px; }
-.rewind-list { list-style: none; margin: 6px 0 10px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-.rewind-list li.open { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 14px; }
-.rewind-list label.row { gap: 8px; font-size: 14px; }
-@media (max-width: 900px) { .rewind-wrap { padding: 0 20px 48px; } }
+
 
 /* Change it everywhere: the preview (english.js) and the undo list */
 .fixes li { flex-wrap: wrap; }
@@ -383,3 +375,9 @@ mark.chg { background: #fde9a8; border-radius: 4px; padding: 0 2px; font-weight:
 .choices-cell { padding-right: 0 !important; }
 .choices-cell .choices { margin-top: 0; }
 .t td .choose { font-size: 13px; margin-top: 6px; text-align: start; }
+
+/* ---------- Previous / Next under every step */
+.stepnav { display: flex; justify-content: space-between; align-items: center; gap: 16px; max-width: 1360px; margin: -24px auto 0; padding: 20px 36px 64px; }
+.stepnav .btn { width: auto; flex: 0 0 auto; min-width: 140px; justify-content: center; }
+.stepnav .btn svg { width: 18px; height: 18px; }
+@media (max-width: 900px) { .stepnav { padding: 16px 20px 48px; } .stepnav .btn { min-width: 0; } }

@@ -1,6 +1,6 @@
 // Home: "Which service?" (Drive recording, upload, or YouTube link) and the recent videos.
 import { api, say } from './api.js';
-import { h, icon, fmtSize, fmtDate, fmtLong, toast, progressBar, setProgress, STATE_WORDS, purgedWords, wholeJob } from './ui.js';
+import { h, icon, fmtSize, fmtDate, fmtLong, toast, progressBar, setProgress, STATE_WORDS, stateWords, purgedWords, wholeJob } from './ui.js';
 import { beginUpload, currentUpload, onUpload, dismissUpload } from './upload.js';
 
 const YT = /(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:.*&)?v=|live\/|embed\/|shorts\/))([A-Za-z0-9_-]{11})/;
@@ -63,7 +63,7 @@ export async function mountHome(root, ctx) {
 	const opts = {
 		drive: h('div', { class: 'opt', hidden: true }, h('label', { class: 'field', for: 'other' }, 'Recording', pickSel)),
 		upload: h('div', { class: 'opt', hidden: true }, h('label', { class: 'field', for: 'file' }, 'Video file', file), upBox),
-		youtube: h('div', { class: 'opt', hidden: true }, h('label', { class: 'field', for: 'yt' }, 'YouTube link', ytUrl), h('p', { class: 'hint', text: 'It can fail if YouTube refuses the church computer. An upload or a recording on the church computer is more reliable.' })),
+		youtube: h('div', { class: 'opt', hidden: true }, h('label', { class: 'field', for: 'yt' }, 'YouTube link', ytUrl), h('p', { class: 'hint', text: 'YouTube sometimes blocks this. A recording or an upload is safer.' })),
 	};
 
 	const newest = items[0];
@@ -71,7 +71,7 @@ export async function mountHome(root, ctx) {
 		['newest', newest ? newest.name : 'Newest recording on the church computer', newest ? `${local ? 'Saved on the church computer' + (recs.folder ? ' in ' + recs.folder : '') : 'Stream recording on the HBC Media drive'}${newest.size ? ' · ' + fmtSize(newest.size) : ''}${newest.duration ? ' · ' + fmtLong(newest.duration) : ''}${newest.modified ? ' · ' + fmtDate(isoDay(newest.modified)) : ''}` : `Nothing found yet. The church computer looks in ${recs.folder || 'its recordings folder'} while it is on.`, newest ? 'Newest' : null, !newest],
 		['drive', `Another recording on ${place}`, items.length > 1 ? (local ? 'Pick any video in the recordings folder' : 'Pick any video in the shared drive') : 'No other recordings found', null, items.length < 2],
 		['upload', 'Upload a video file', 'MP4 or MOV, for example one downloaded from YouTube Studio', null, false],
-		['youtube', 'A YouTube link from our channel', 'Fetched by the church computer, so it needs to be switched on', null, false],
+		['youtube', 'A YouTube link from our channel', 'The church computer downloads it', null, false],
 	];
 	const cards = cardsDef.map(([id, name, meta, badge, off]) => {
 		const input = h('input', { type: 'radio', name: 'src', value: id, disabled: off || undefined, checked: id === option || undefined });
@@ -170,10 +170,10 @@ export async function mountHome(root, ctx) {
 		!online ? 'The church computer is off' : lowDisk ? 'The church computer is on, but low on disk' : 'The church computer is on',
 	);
 	const runnerNote = lowDisk
-		? h('p', { class: 'hint', text: 'It is nearly out of disk space, so new videos wait until space is cleared. Nothing is lost.' })
+		? h('p', { class: 'hint', text: 'Free up some space on it.' })
 		: online
 			? null
-			: h('p', { class: 'hint', text: 'Recordings, uploads and YouTube links all wait for it. Pick one anyway: it starts by itself once the computer is switched on.' });
+			: h('p', { class: 'hint', text: 'You can still start. It begins when the computer is on.' });
 
 	const recent = jobs.length
 		? h(
@@ -185,13 +185,13 @@ export async function mountHome(root, ctx) {
 					{ class: 'recent' },
 					jobs.map((j) => {
 						const href = j.state === 'uploading' ? null : `#/job/${j.id}`;
-						const sub = [j.date ? fmtDate(j.date) : null, j.purged_at ? purgedWords(j) : STATE_WORDS[j.state] || j.state, !j.purged_at && !['done', 'failed', 'uploading'].includes(j.state) && wholeJob(j) != null ? `${Math.round(wholeJob(j) * 100)}% done` : null].filter(Boolean).join(' · ');
+						const sub = [j.date ? fmtDate(j.date) : null, j.purged_at ? purgedWords(j) : stateWords(j), !j.purged_at && !['done', 'failed', 'uploading'].includes(j.state) && wholeJob(j) != null ? `${Math.round(wholeJob(j) * 100)}% done` : null].filter(Boolean).join(' · ');
 						return h(
 							'li',
 							{},
 							h('div', { class: 't' }, h('b', { text: j.title }), h('span', { text: sub })),
 							j.purged_at ? h('span', { class: 'badge', text: 'Text deleted' }) : null,
-							j.state === 'failed' && !j.purged_at ? h('span', { class: 'badge red', text: 'Stopped' }) : null,
+							j.state === 'failed' && !j.purged_at ? h('span', { class: 'badge' + (j.data?.paused ? '' : ' red'), text: j.data?.paused ? 'Paused' : 'Stopped' }) : null,
 							j.state === 'done' && !j.purged_at ? h('span', { class: 'badge ok', text: 'Done' }) : null,
 							href ? h('a', { class: 'btn small', href, 'aria-label': `Open ${j.title}` }, j.state === 'done' || j.purged_at ? 'Open' : 'Continue') : null,
 						);
@@ -204,7 +204,7 @@ export async function mountHome(root, ctx) {
 		h(
 			'div',
 			{ class: 'view' },
-			h('section', { class: 'intro' }, h('h1', { text: 'Which service?' }), h('p', { text: "Start from the recording the streaming computer saved: it's sharper than YouTube's copy and there's nothing to download. Subtitles are usually ready within an hour or two, including your checks." })),
+			h('section', { class: 'intro' }, h('h1', { text: 'Which service?' }), h('p', { text: 'Pick the video to subtitle.' })),
 			loadError ? h('div', { class: 'note problem', role: 'alert', text: loadError }) : null,
 			h(
 				'div',
@@ -217,13 +217,13 @@ export async function mountHome(root, ctx) {
 						'section',
 						{ class: 'panel', 'aria-labelledby': 'about' },
 						h('h2', { id: 'about', text: 'Name it' }),
-						h('div', { class: 'ends' }, h('label', { class: 'field', for: 'title' }, 'Name', title), h('label', { class: 'field', for: 'date' }, 'Service date (used in the file name)', date)),
+						h('div', { class: 'ends' }, h('label', { class: 'field', for: 'title' }, 'Name', title), h('label', { class: 'field', for: 'date' }, 'Service date', date)),
 					),
 				),
 				h(
 					'aside',
 					{},
-					h('section', { class: 'well', 'aria-label': 'The church computer' }, runnerPill, runnerNote, h('p', { class: 'hint', text: 'The English transcript is ready in about 5 minutes once it starts. Then you pick where the sermon starts and ends.' }), h('p', { class: 'hint' }, h('a', { href: '#/setup' }, 'Set up the church computer'))),
+					h('section', { class: 'well', 'aria-label': 'The church computer' }, runnerPill, runnerNote, h('p', { class: 'hint' }, h('a', { href: '#/setup' }, 'Set up the church computer'))),
 					err,
 					go,
 				),
