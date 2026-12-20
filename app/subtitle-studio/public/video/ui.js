@@ -86,7 +86,7 @@ export function icon(kind, size = 14) {
 	if (kind === 'play') (p.setAttribute('d', 'M7 4.5v15l12.5-7.5z'), p.setAttribute('fill', 'currentColor'));
 	else if (kind === 'pause') (p.setAttribute('d', 'M6 4h4v16H6zM14 4h4v16h-4z'), p.setAttribute('fill', 'currentColor'));
 	else {
-		p.setAttribute('d', 'M5 12h14M13 6l6 6-6 6');
+		p.setAttribute('d', kind === 'back' ? 'M19 12H5M11 6l-6 6 6 6' : 'M5 12h14M13 6l6 6-6 6');
 		p.setAttribute('fill', 'none');
 		p.setAttribute('stroke', 'currentColor');
 		p.setAttribute('stroke-width', '2');
@@ -122,8 +122,11 @@ export const STATE_WORDS = {
 	delivering: 'Sending it',
 	publishing: 'Publishing the tracks',
 	done: 'Done',
-	failed: 'Stopped: needs a retry',
+	failed: 'Stopped',
 };
+
+/** The words for a job's state, with a paused one told apart from a stopped one. */
+export const stateWords = (job) => (job.state === 'failed' && job.data?.paused ? 'Paused' : STATE_WORDS[job.state] || job.state);
 
 export function progressBar(p) {
 	const bar = h('div', { class: 'bar', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100 }, h('span'));
@@ -156,8 +159,8 @@ function ago(s) {
 const QUIET_S = 120; // a computer not heard from for this long may be asleep
 
 const WAITING_WORDS = {
-	computer: 'Waiting for the church computer to pick this up',
-	person: 'Waiting for you: nothing moves until you go on',
+	computer: 'Waiting for the church computer',
+	person: 'Waiting for you',
 };
 
 /** A clock time on the server's clock, shown in this browser's time zone ("3:42 pm"). */
@@ -166,15 +169,15 @@ const clockAt = (ms, skew = 0) => new Date(ms - skew).toLocaleTimeString([], { h
 /** Why a machine stage is waiting, in plain words (wait: the Worker's waitReason). Exported for tests. */
 export function waitWords(wait, skew = 0) {
 	if (!wait) return WAITING_WORDS.computer;
-	if (wait.reason === 'home') return `Waiting for the church computer (${wait.home}), which has the video’s files: it takes this next.`;
+	if (wait.reason === 'home') return `Waiting for ${wait.home}`;
 	if (wait.reason === 'home_quiet') {
 		const what = wait.revoked ? `The computer that downloaded the video (${wait.home}) has been removed` : `The computer that downloaded the video (${wait.home}) has gone quiet`;
 		if (!wait.others) return `Waiting for the church computer. ${what}, and no other church computer is on right now.`;
 		const soon = wait.takeover_at - (Date.now() + skew) < 30_000;
 		return `Waiting for the church computer. ${what}; another one will take over ${soon ? 'now' : `by ${clockAt(wait.takeover_at, skew)}`}.`;
 	}
-	if (wait.reason === 'none') return 'Waiting for the church computer: none is switched on right now.';
-	return 'Waiting for the church computer: it will pick this up as soon as it is free.';
+	if (wait.reason === 'none') return '';
+	return 'Waiting for the church computer';
 }
 
 /**
@@ -196,9 +199,9 @@ export function workLog(ctx) {
 	const live = h('p', { class: 'live' });
 	const heard = h('p', { class: 'hint heard' });
 	const list = h('ol', { class: 'worklog' });
-	const empty = h('p', { class: 'hint', text: 'Nothing yet. Steps appear here as the church computer works.' });
+	const empty = h('p', { class: 'hint', text: 'Nothing yet.' });
 	const key = 'hb-worklog-open';
-	const det = h('details', { class: 'worklogbox' }, h('summary', {}, 'What the church computer is doing'), empty, list);
+	const det = h('details', { class: 'worklogbox' }, h('summary', {}, 'Details'), empty, list);
 	det.open = localStorage.getItem(key) !== '0';
 	det.addEventListener('toggle', () => localStorage.setItem(key, det.open ? '1' : '0'));
 	let drawn = '';
@@ -207,7 +210,7 @@ export function workLog(ctx) {
 		const job = ctx.job;
 		const working = !!job.runner && !job.waiting_on && job.state !== 'failed';
 		const whole = wholeJob(job);
-		const pct = job.state !== 'failed' && whole != null ? `${Math.round(whole * 100)}% of the whole job` : '';
+		const pct = job.state !== 'failed' && whole != null ? `${Math.round(whole * 100)}% done` : '';
 		const now = working ? job.data?.now || '' : job.waiting_on === 'computer' ? waitWords(ctx.wait, ctx.skew) : WAITING_WORDS[job.waiting_on] || '';
 		// The bar's gentle wave runs only while the computer is actually at it (style.css .bar.active).
 		live.parentElement?.querySelector('.bar')?.classList.toggle('active', working);
@@ -215,9 +218,9 @@ export function workLog(ctx) {
 		live.hidden = !pct && !now;
 		if (ctx.seenAt && (working || job.waiting_for_runner)) {
 			const s = (Date.now() + (ctx.skew || 0) - ctx.seenAt) / 1000;
-			heard.textContent = s > QUIET_S ? `Not heard from the church computer for ${ago(s)}. It may be asleep, switched off or offline.` : `Last heard from the church computer ${ago(s)} ago.`;
+			heard.textContent = s > QUIET_S ? `No word from the church computer for ${ago(s)}. Is it on?` : '';
 			heard.classList.toggle('quiet', s > QUIET_S);
-			heard.hidden = false;
+			heard.hidden = !heard.textContent;
 		} else heard.hidden = true;
 		const items = ctx.activity || [];
 		const sig = items.length ? `${items.length}:${items.at(-1).at}:${items.at(-1).text}` : '';
@@ -237,14 +240,14 @@ const HEAVY_STATES = ['fetching', 'transcribing', 'resolving', 'building', 'rend
 export function runnerNote(job, online, lowDisk = false) {
 	if (!job.waiting_for_runner) return null;
 	if (online && lowDisk && HEAVY_STATES.includes(job.state)) {
-		return h('div', { class: 'note problem', role: 'status' }, h('div', { class: 'grow' }, h('b', { text: 'The church computer is low on disk space.' }), h('span', { text: 'This is waiting until some space is cleared. Nothing is lost.' })));
+		return h('div', { class: 'note problem', role: 'status' }, h('div', { class: 'grow' }, h('b', { text: 'The church computer is almost full.' }), h('span', { text: 'Free up some space on it and this carries on.' })));
 	}
 	if (online) return null;
-	return h('div', { class: 'note problem', role: 'status' }, h('div', { class: 'grow' }, h('b', { text: 'The church computer is switched off.' }), h('span', { text: "This will start by itself once it's on again. Nothing is lost." })));
+	return h('div', { class: 'note problem', role: 'status' }, h('div', { class: 'grow' }, h('b', { text: 'The church computer is off.' }), h('span', { text: 'Turn it on and this carries on by itself.' })));
 }
 
 /** What a finished job's text retention means, in plain words (DESIGN.md "Retention"). */
-export const RETENTION_NOTE = 'The text is deleted 30 days after the video is made; the video on the church computer stays.';
+export const RETENTION_NOTE = 'The text here is deleted after 30 days. The video stays.';
 export const TEXT_DELETED = 'Text deleted after 30 days';
 
 /** The words for a job whose text is gone ("Deleted after 30 days" is the title the Worker gives an aged-out one). */
@@ -270,12 +273,37 @@ export function deleteNowControl(job) {
 			err.textContent = say(e);
 		}
 	});
-	box.append(btn, h('span', { class: 'hint', text: 'Removes the text from this website at once, instead of waiting 30 days.' }));
+	box.append(btn);
 	return h('div', {}, box, err);
 }
 
-/** A failed job: what stopped, and a button to try again. */
+const WORKING = ['fetching', 'transcribing', 'resolving', 'translating', 'building', 'rendering', 'delivering', 'publishing'];
+
+/** "Pause" while the church computer works on the job (Resume is on the paused card). */
+export function pauseControl(ctx) {
+	const el = h('div', { class: 'row pausebox' });
+	const btn = h('button', { type: 'button', class: 'btn ghost small' }, icon('pause'), 'Pause');
+	btn.addEventListener('click', async () => {
+		btn.disabled = true;
+		try {
+			ctx.setJob((await api('POST', `/jobs/${ctx.job.id}/pause`)).job);
+		} catch (e) {
+			toast(say(e), true);
+		} finally {
+			btn.disabled = false;
+		}
+	});
+	const update = () => el.replaceChildren(...(WORKING.includes(ctx.job.state) ? [btn] : []));
+	update();
+	return { el, update };
+}
+
+/** A failed job: what stopped, and a button to try again. A paused one: Resume. */
 export function failedCard(job, onRetry) {
+	if (job.data?.paused) {
+		const btn = h('button', { type: 'button', class: 'btn primary', onclick: () => onRetry(btn) }, icon('play'), 'Resume');
+		return h('div', { class: 'note', role: 'status' }, h('div', { class: 'grow' }, h('b', { text: 'Paused.' }), h('span', { class: 'row' }, btn)));
+	}
 	if (job.error === 'expired') {
 		// Left untouched for too long: cleared, and not something to retry.
 		return h('div', { class: 'note problem', role: 'alert' }, h('div', { class: 'grow' }, h('b', { text: 'This video was left for too long and has been cleared.' }), h('span', { class: 'small', text: 'Unfinished videos are cleared after 14 days. Start it again from the front page.' }), h('span', { class: 'row' }, h('a', { class: 'btn', href: '#/' }, 'Back to the start')), deleteNowControl(job)));
@@ -285,6 +313,6 @@ export function failedCard(job, onRetry) {
 	return h(
 		'div',
 		{ class: 'note problem', role: 'alert' },
-		h('div', { class: 'grow' }, h('b', { text: `It stopped while ${WHAT[job.failed_stage] || 'working'}.` }), job.error ? h('span', { class: 'small', text: job.error }) : null, h('span', { class: 'row' }, btn), h('span', { class: 'hint', text: RETENTION_NOTE }), deleteNowControl(job)),
+		h('div', { class: 'grow' }, h('b', { text: `It stopped while ${WHAT[job.failed_stage] || 'working'}.` }), job.error ? h('span', { class: 'small', text: job.error }) : null, h('span', { class: 'row' }, btn)),
 	);
 }

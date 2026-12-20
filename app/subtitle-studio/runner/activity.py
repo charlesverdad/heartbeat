@@ -21,6 +21,7 @@ from redact import redact
 STATUS_S = 4.0
 STATUS_LINE_S = 30.0
 STEP_S = 1.0
+RECENT_LINES = 5
 
 
 def fmt_bytes(n):
@@ -61,6 +62,7 @@ class Activity:
         self.last_send = -1e9
         self.last_status_line = -1e9
         self.last_news = -1e9
+        self.recent = []           # the last RECENT_LINES lines, kept here too for the menu-bar app
 
     # -- what stages call
     def step(self, text):
@@ -68,6 +70,7 @@ class Activity:
         self.out(f"[step] {text}", flush=True)
         with self.lock:
             self.lines.append(text)
+            self.recent = (self.recent + [text])[-RECENT_LINES:]
             self.now_text, self.dirty = text, True
             self.last_news = self.clock()
         self._maybe_send(STEP_S)
@@ -86,6 +89,7 @@ class Activity:
             t = self.clock()
             if t - self.last_status_line >= STATUS_LINE_S:
                 self.lines.append(text)
+                self.recent = (self.recent + [text])[-RECENT_LINES:]
                 self.last_status_line = t
                 self.out(f"[status] {text}", flush=True)
         self._maybe_send(STATUS_S)
@@ -133,7 +137,8 @@ class Activity:
         try:
             tmp = self.status_path.with_name("tmp-status.json")
             tmp.write_text(json.dumps({"job": getattr(self.jc, "id", None), "title": self.title, "stage": self.stage,
-                                       "overall": self.overall, "now": now, "at": time.time()}), encoding="utf-8")
+                                       "overall": self.overall, "now": now, "lines": list(self.recent),
+                                       "at": time.time()}), encoding="utf-8")
             tmp.replace(self.status_path)
         except OSError:
             pass

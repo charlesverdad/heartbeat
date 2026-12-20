@@ -122,6 +122,14 @@ class Client:
         """Ids of jobs the Worker expired (idle too long) or purged (text deleted): their working folders can go."""
         return (self._req("GET", "/expired") or {}).get("ids", [])
 
+    def pause(self, job_id):
+        """Pause a job (only while it is in a machine stage): the job stops where it is and waits for a person."""
+        return self._req("POST", f"/jobs/{job_id}/pause", {}, retries=1)
+
+    def resume(self, job_id):
+        """Start a paused job's stage again."""
+        return self._req("POST", f"/jobs/{job_id}/resume", {}, retries=1)
+
     def self_info(self):
         return self._req("GET", "/self")
 

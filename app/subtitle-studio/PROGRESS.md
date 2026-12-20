@@ -264,3 +264,49 @@ Deploy (Charles's OK): `deploy.sh --secret` (sets AZURE_SPEECH_KEY), then `scrip
 - [x] Change it everywhere: names only, never pre-checked, preview + "Change all n", Undo (also for older replaces), word list Remove on the setup page. Worker tests.
 - [x] A line with no translation no longer fails the job; it waits on the translation check for a person to type it.
 - [x] Translation in parallel: ~200-line parts, 4 in flight; 854 lines x 2 languages 13.2 min -> 2.7 min in the fake-upstream test.
+
+## The step bar is the way back; "Start and end" is its own step (2026-12-20, Opus-5.5; asked for by Charles)
+
+Charles: "a lot of steps are impossible to go back to … video download has to be done if i want to re-trim the start/end".
+On job 3d61fd8b the delivered video was cut 1:15:29-1:44:18 (the runner's guess) and the only way found to re-trim was
+"Download the video again", which also re-ran Whisper and the AI check.
+- [x] Five steps: Video · Start and end · Check the English · Languages and style · Check and send. Every step up to
+      the job's own is a link. A step it has moved past opens `past.js`: what going back keeps (the rewind panel's words)
+      and one "Go back" button; nothing changes until it is pressed.
+- [x] `POST /jobs/:id/back {to:'trim'}`: the job returns to the English check's state with `data.span_open`; the page
+      opens the start/end picker, "Next" on the English is refused until the span is set again (setSpan clears it).
+      Nothing is downloaded or heard again (the whole recording is written out); lines that come into the sermon are
+      translated when the person goes on. Decided by Opus-5.5: re-trim still passes through the English check (new
+      lines there need a look) rather than jumping straight to translating.
+- [x] Step 1 after the fetch shows what was fetched, the current span, "Change the start and end", and "Download it
+      again" (behind a confirm). "Our best guess" shows only while the span is still the guess.
+- [x] Tests: flow +2 (Worker 215 with `--test-concurrency=1`; the parallel run's failures were a missing `npm ci`).
+      Clicked through locally on a copy of job 3d61 (done → back to start and end → 38:50 → English check, 553 lines).
+
+## Names pass (2026-12-20, decided by Sonnet-5.5; not acknowledged by Charles yet)
+
+Cause of a production job leaving many names wrong: parts were checked alone, the brief looked at `**` lines
+only, nothing said who was speaking, effort was low. Built:
+- [x] `names()` (provider.py, ai.mjs): one call over the WHOLE transcript -> `{names:[{right, heard[], always, why}]}`,
+      with the job title and `job.data.notes` as "## This service". Call kind `names` (medium effort, src/llm.mjs KINDS).
+- [x] Every resolver part gets "Names in this sermon"; `always:true` forms are replaced deterministically (whole word,
+      possessive, multi-word, case-aware) on lines the person has not locked, as ordinary `fix` rows (Undo works).
+      A failed names call is skipped with an activity line, never the job. Worker thin mode has the same (engine.mjs `names` step).
+- [x] Name-only fixes may exceed FIX_MAX_CHANGED_WORDS (`name_only_change` / `nameOnlyChange`); other rewrites keep the cap.
+- [x] `PUT /api/jobs/:id/notes {notes}` (<= 1000 chars, refused once purged); `public/video/notes.js` `notesBox(ctx)`, not mounted yet.
+- [x] Brief: "Names" section. Tests: py 330, runner 141, node 220, all green.
+- Eval (replay of a real 614-line job, speech lines after the sermon starts, raw Whisper text in, no `**` marks, model
+  gpt-6.2-astra, 1 run each; remaining mishearings, lower is better): raw 27; old resolve 24; names pass v1 16; v2 (per-variant
+  `always`) 9. By name (speaker A, speaker B, church, campus, name C, pair, name D): raw 13/3/3/1/2/1/4,
+  old 13/3/0/1/2/1/4, v2 1/2/0/0/2/1/3. The model is cautious with `always`; v2 asks it to split each
+  name into a safe entry and a doubtful entry. Left over: "Justin"/"Johnson" for a speaker, and name C and D variants.
+- Found in the eval and fixed: a heard form with a possessive ("Zorbow's") dropped the 's; stems are used now.
+- Not done: raising the resolver's own effort; mounting notesBox.
+
+## Mac app: see each video and pause it (2026-12-20, Sonnet-5.5)
+
+Decided by Sonnet-5.5. The menu now lists every video being worked on: title, the step in plain words with the % of the whole job, the live line, a "What it's doing" submenu (last 5 lines), "Pause this video" and "Open in the browser". Videos paused from the Mac are listed as "Resume <title>" for 24 h. The whole-runner button is now "Pause the church computer (all videos)".
+- Control channel: the app leaves an empty `pause-<job id>` / `resume-<job id>` file in `SUBS_CONTROL` (app: `~/Library/Application Support/Subtitle Studio/control`; default `<workdir>/control`). `status_loop` reads and deletes them every 2 s (names must match exactly 32 hex digits). No sockets. Pause: report "Paused on the church computer", `POST /runner/jobs/<id>/pause`, then kill the stage group at once (the stage's loop returns without a crash report). A refused pause (job not in a machine stage) stops nothing. Resume calls the API and wakes both slots.
+- `runner-status.json`: each job has `id, title, stage, overall, now, lines` (`lines` = last 5 activity lines, also kept by `activity.py` in the stage's `status.json`); new `paused_jobs: [{id, title}]` (in memory: lost if the runner restarts).
+- Runner VERSION 0.6.1; MIN_RUNNER_VERSION untouched. The menu still refreshes on open only.
+- Tests: 145 pass (`python3 runner/test_runner.py`). `macapp/main.swift` compiles with Xcode's swiftc as the build script does; the full `build-mac-app.sh` bundle was not run, and the app was not run against production.

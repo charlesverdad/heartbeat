@@ -16,6 +16,7 @@ The runner key is read from the login keychain (the installer puts it there; the
 /video/#/setup page makes it). Configuration that is not secret comes from the environment:
 
     SUBS_WORKDIR        where job folders live (default ~/Library/Application Support/heartbeat-subtitles)
+    SUBS_CONTROL        where the menu-bar app leaves pause-<job id> / resume-<job id> files (default <workdir>/control)
     SUBS_RECORDINGS     where recordings are picked up: a folder on this computer (e.g. ~/Movies), or an
                         rclone path of a Drive folder, e.g. "gdrive:HBC Media/Stream Recordings"
     SUBS_DELIVER_TO     where finished videos go, comma separated: "local:<folder>" (default
@@ -37,7 +38,7 @@ from redact import redact, safe_traceback  # noqa: E402
 import stagecache  # noqa: E402
 import payload as PL  # noqa: E402
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 # Idle: each slot asks for work every POLL_S (two slots, so about one cheap claim every 5 s per computer).
 # "Check for work now" (SIGHUP, from the menu-bar app) and Resume wake both slots at once.
 POLL_S = 10
@@ -51,6 +52,11 @@ KEEP_FREE_GB = 30          # default of SUBS_MIN_FREE_GB
 JOB_ID = re.compile(r"[0-9a-f]{32}")
 # The Mac app's "Cached jobs: … Clear…" leaves this file in the working folder; the daemon clears and deletes it.
 CLEAR_REQUEST = "clear-cache.request"
+# The app's "Pause this video" / "Resume <title>" leave an empty file named pause-<job id> or resume-<job id> in
+# the control folder (SUBS_CONTROL, default <workdir>/control); the daemon reads and deletes it within 2 s.
+CONTROL_FILE = re.compile(r"(pause|resume)-([0-9a-f]{32})")
+PAUSED_KEEP_S = 24 * 3600   # how long a paused video stays on offer in the menu
+PAUSED_LINE = "Paused on the church computer"
 
 log = logging.getLogger("runner")
 
@@ -201,11 +207,18 @@ class Runner:
         self._cache_info = None
         self.children = set()   # pids of running stage processes (each leads its own group)
         self.lock = threading.Lock()
+        self._init_control()
         # Runner payload (0.6): a newer runner code the website named; installed between tasks.
         self.updating = threading.Event()
         self.slots_busy = 0     # slots between "about to claim" and "task done"
         self.pending_payload = None
         self.payload_ok_said = False
+
+    def _init_control(self):
+        self.running = {}       # job id -> (stage child, its JobClient, stage), for the app's "Pause this video"
+        self.pausing = set()    # jobs paused from the app: their stage was stopped on purpose
+        self.paused_jobs = {}   # job id -> {id, title, at}: paused here recently, offered for Resume
+        self.notes = {}         # job id -> lines only this computer says (e.g. "Paused on the church computer")
 
     def low_disk(self):
         return disk_free_gb(self.workdir) < min_free_gb()
@@ -448,12 +461,18 @@ class Runner:
         jc = self.client.job(jid, epoch)
         job_dir = self.workdir / jid
         job_dir.mkdir(exist_ok=True)
+        # This run owns the job from here (before the stale stage is killed): an older run's cleanup
+        # compares against this token and leaves the job's entries alone once it is not the owner.
+        token = object()
+        with self.lock:
+            if not hasattr(self, "owners"):
+                self.owners = {}
+            self.owners[jid] = token
+            self.active.add(jid)
         kill_stale_stage(job_dir)
         (job_dir / ".done").unlink(missing_ok=True)   # work is under way: hands off the media
         logf = open(job_dir / f"{stage}.log", "ab")
         log.info("job %s: %s (epoch %s)", jid[:8], stage, epoch)
-        with self.lock:
-            self.active.add(jid)
         cmd = [sys.executable, str(HERE / "stages.py"), stage, jid, str(epoch),
                "--base", self.args.base, "--name", self.args.name, "--workdir", str(job_dir)]
         # A 0.6 Worker names the labour as a task: the stage child reads it from task.json (and runs
@@ -468,8 +487,11 @@ class Runner:
             task_f.unlink(missing_ok=True)
         child = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
         (job_dir / "stage.pid").write_text(str(child.pid))
+        if not hasattr(self, "running"):   # tests build a bare Runner
+            self._init_control()
         with self.lock:
             self.children.add(child.pid)
+            self.running[jid] = (child, jc, stage)
         lost = False
         try:
             while True:
@@ -489,11 +511,24 @@ class Runner:
                     log.warning("renew: %s", e)
         finally:
             logf.close()
-            (job_dir / "stage.pid").unlink(missing_ok=True)
             with self.lock:
-                self.active.discard(jid)
                 self.children.discard(child.pid)
-        if lost:
+                # A newer run of the same job (resumed and claimed again while this one was being
+                # stopped) owns the job's entries and stage.pid now: leave them to it.
+                mine = self.owners.get(jid) is token
+                if mine:
+                    self.owners.pop(jid, None)
+                    self.active.discard(jid)
+                    self.running.pop(jid, None)
+                    try:
+                        if (job_dir / "stage.pid").read_text().strip() == str(child.pid):
+                            (job_dir / "stage.pid").unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                stopped_on_purpose = jid in self.pausing
+                if mine:
+                    self.pausing.discard(jid)
+        if lost or stopped_on_purpose:
             return
         if child.returncode not in (0, None):
             # The stage reports its own failures; this covers a crash before it could.
@@ -509,18 +544,91 @@ class Runner:
     def status(self):
         """What the menu-bar app shows: online or not, paused, a problem, and each job being worked on (its
         stage's status.json: title, stage, the whole job's % from the website, the live line)."""
+        if not hasattr(self, "running"):
+            self._init_control()
         with self.lock:
             active = sorted(self.active)
         jobs = []
         for jid in active:
             try:
-                jobs.append(json.loads((self.workdir / jid / "status.json").read_text(encoding="utf-8")))
+                j = json.loads((self.workdir / jid / "status.json").read_text(encoding="utf-8"))
             except (OSError, ValueError):
-                jobs.append({"job": jid})
+                j = {}
+            j["job"] = j["id"] = jid
+            j["lines"] = (j.get("lines") or []) + list(self.notes.get(jid, []))
+            j["lines"] = j["lines"][-5:]
+            jobs.append(j)
+        now = time.time()
+        paused = [{"id": p["id"], "title": p["title"]} for p in list(self.paused_jobs.values())
+                  if now - p["at"] < PAUSED_KEEP_S]
         online = self.last_ok is not None and time.time() - self.last_ok < 3 * HEARTBEAT_S
         return {"version": VERSION, "name": self.args.name, "online": online, "paused": self.paused.is_set(),
-                "problem": self.problem, "jobs": jobs, "low_disk": self.low_disk(), "cache": self.cache_info(),
+                "problem": self.problem, "jobs": jobs, "paused_jobs": paused, "low_disk": self.low_disk(), "cache": self.cache_info(),
                 "at": time.time()}
+
+    def control_dir(self):
+        return pathlib.Path(os.environ.get("SUBS_CONTROL") or self.workdir / "control").expanduser()
+
+    def process_controls(self):
+        """The app's requests: pause-<id> / resume-<id> files in the control folder. Each is deleted first, then
+        acted on, so a request is never run twice. Only names of exactly that shape are looked at."""
+        if not hasattr(self, "running"):
+            self._init_control()
+        d = self.control_dir()
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            return 0
+        n = 0
+        for name in names:
+            m = CONTROL_FILE.fullmatch(name)
+            if not m:
+                continue
+            try:
+                (d / name).unlink()
+            except OSError:
+                continue
+            n += 1
+            try:
+                (self.pause_job if m.group(1) == "pause" else self.resume_job)(m.group(2))
+            except Exception as e:
+                log.warning("%s %s: %s", m.group(1), m.group(2)[:8], redact(e))
+        return n
+
+    def pause_job(self, jid):
+        """Pause on the website, then stop this job's stage at once (not at its next renew)."""
+        with self.lock:
+            entry = self.running.get(jid)
+        if not entry:
+            log.info("pause %s: no stage of it is running here", jid[:8])
+            return False
+        child, jc, stage = entry
+        title = None
+        try:
+            title = json.loads((self.workdir / jid / "status.json").read_text(encoding="utf-8")).get("title")
+        except (OSError, ValueError):
+            pass
+        try:
+            jc.report(stage, activity=[PAUSED_LINE])   # while the lease still lets this computer write
+        except Exception as e:
+            log.debug("pause note: %s", redact(e))
+        self.client.pause(jid)   # refused (not in a machine stage, already moved on): nothing is stopped
+        with self.lock:
+            self.pausing.add(jid)
+            self.paused_jobs[jid] = {"id": jid, "title": title or "a video", "at": time.time()}
+            self.notes.setdefault(jid, []).append(PAUSED_LINE)
+        log.info("job %s: paused from the app, stopping %s", jid[:8], stage)
+        self.kill(child)
+        return True
+
+    def resume_job(self, jid):
+        self.client.resume(jid)
+        with self.lock:
+            self.paused_jobs.pop(jid, None)
+            self.notes.pop(jid, None)
+        log.info("job %s: resumed from the app", jid[:8])
+        self.wake()
+        return True
 
     def status_loop(self):
         """runner-status.json, every 2 s (SUBS_STATUS_FILE, default next to the job folders)."""
@@ -530,6 +638,10 @@ class Runner:
                 self.clear_requested()
             except Exception as e:
                 log.warning("clearing the cache: %s", redact(e))
+            try:
+                self.process_controls()
+            except Exception as e:
+                log.warning("control requests: %s", redact(e))
             try:
                 tmp = path.with_name("tmp-" + path.name)
                 tmp.write_text(json.dumps(self.status()), encoding="utf-8")
@@ -599,6 +711,10 @@ class Runner:
                 pathlib.Path(local).mkdir(parents=True, exist_ok=True)
             except OSError as e:
                 log.error("cannot create the output folder %s: %s", local, e)
+        try:
+            self.control_dir().mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            log.warning("cannot make the control folder: %s", e)
         problems = preflight(self.workdir)
         if problems:
             for p in problems:

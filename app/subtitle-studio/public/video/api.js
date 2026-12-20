@@ -9,7 +9,7 @@ export class ApiError extends Error {
 	}
 }
 
-export async function api(method, path, body) {
+export async function api(method, path, body, { keepalive = false } = {}) {
 	let res;
 	try {
 		res = await fetch('/video/api' + path, {
@@ -17,6 +17,7 @@ export async function api(method, path, body) {
 			headers: body !== undefined ? { 'content-type': 'application/json' } : {},
 			body: body !== undefined ? JSON.stringify(body) : undefined,
 			credentials: 'same-origin',
+			keepalive,
 		});
 	} catch {
 		throw new ApiError(0, { error: 'network' });

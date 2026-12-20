@@ -743,7 +743,7 @@ test('going back to the English from done keeps every edit and re-translates onl
 	const { env, call } = await setup();
 	const id = await toDone(call);
 	let j = (await call('GET', `/api/jobs/${id}`)).body.job;
-	assert.deepEqual(j.rewind, { back: ['english', 'style', 'check'], redo: ['download', 'english', 'translate', 'burn'] });
+	assert.deepEqual(j.rewind, { back: ['trim', 'english', 'style', 'check'], redo: ['download', 'english', 'translate', 'burn'] });
 	const rev = j.rev;
 	const back = await call('POST', `/api/jobs/${id}/back`, { to: 'english' });
 	assert.equal(back.status, 200, JSON.stringify(back.body));
@@ -784,6 +784,46 @@ test('going back stops a running stage: its lease is gone and its writes are ref
 	assert.equal(late.status, 409);
 });
 
+test('back to the sermon start and end: nothing is downloaded or heard again, and the English waits for a new span', async () => {
+	const { env, call } = await setup();
+	const id = await toDone(call);
+	const b = await call('POST', `/api/jobs/${id}/back`, { to: 'trim' });
+	assert.equal(b.status, 200, JSON.stringify(b.body));
+	let j = b.body.job;
+	assert.equal(j.state, 'english', 'the start and end are set in the English check state');
+	assert.equal(j.data.span_open, true);
+	assert.equal(j.render_rev, null);
+	assert.deepEqual(j.data.redo, undefined, 'no machine step is done again');
+	let s = (await call('GET', `/api/jobs/${id}/sentences`)).body.sentences;
+	assert.equal(s[0].tr.fa.text, 'fa:s0001', 'translations are kept');
+	// Next on the English is held until the span is set again.
+	assert.equal((await call('POST', `/api/jobs/${id}/advance`, { from: 'english' })).status, 400);
+	const sp = await call('POST', `/api/jobs/${id}/span`, { start: 1, end: 20 });
+	assert.equal(sp.status, 200);
+	j = sp.body.job;
+	assert.equal(j.span_start, 1);
+	assert.equal(j.data.span_open, undefined, 'setting the span closes it');
+	assert.equal((await call('POST', `/api/jobs/${id}/advance`, { from: 'english' })).status, 200);
+	const { results } = await env.DB.prepare('SELECT text FROM job_activity WHERE job = ?').bind(id).all();
+	assert.ok(results.some((r) => r.text.startsWith('Went back to the sermon start and end (from done)')), JSON.stringify(results));
+});
+
+test('the sermon start and end can be opened again only once past the English check', async () => {
+	const { call } = await setup();
+	const id = await toEnglish(call);
+	assert.equal((await call('POST', `/api/jobs/${id}/back`, { to: 'trim' })).status, 409, 'at the English check the picker is open anyway');
+	await call('POST', `/api/jobs/${id}/advance`, { from: 'english' });
+	assert.deepEqual((await call('GET', `/api/jobs/${id}`)).body.job.rewind.back, ['trim', 'english']);
+	const b = await call('POST', `/api/jobs/${id}/back`, { to: 'trim' });
+	assert.equal(b.body.job.data.span_open, true);
+	// Going back somewhere else clears it.
+	await call('POST', `/api/jobs/${id}/span`, { start: 0, end: 14 });
+	await call('POST', `/api/jobs/${id}/advance`, { from: 'english' });
+	await call('POST', `/api/jobs/${id}/back`, { to: 'trim' });
+	await call('POST', `/api/jobs/${id}/redo`, { what: 'download' });
+	assert.equal((await call('GET', `/api/jobs/${id}`)).body.job.data.span_open, undefined);
+});
+
 test('going back is only to an earlier step', async () => {
 	const { call } = await setup();
 	const id = await toEnglish(call);
@@ -802,7 +842,7 @@ test('a job made before 0.5.2 that is past the English check can go back', async
 	// As 0.5.1 left it: no rewind data anywhere, a failed delivery.
 	await env.DB.prepare(`UPDATE jobs SET state = 'failed', failed_stage = 'delivering', data = '{"duration":30}' WHERE id = ?`).bind(id).run();
 	const j = (await call('GET', `/api/jobs/${id}`)).body.job;
-	assert.deepEqual(j.rewind.back, ['english', 'style', 'check']);
+	assert.deepEqual(j.rewind.back, ['trim', 'english', 'style', 'check']);
 	const b = await call('POST', `/api/jobs/${id}/back`, { to: 'english' });
 	assert.equal(b.status, 200);
 	assert.equal(b.body.job.state, 'english');
@@ -1015,4 +1055,52 @@ test('a line the model never translated: translating still finishes, Send waits,
 	const s = (await call('GET', `/api/jobs/${id}/sentences`)).body.sentences;
 	assert.equal(s.find((x) => x.sid === 's0003').tr.zh.text, '對吧？');
 	assert.equal((await call('POST', `/api/jobs/${id}/advance`, { from: 'check' })).status, 200);
+});
+
+// ---------------------------------------------------------------- pause and resume (2026-12-20)
+
+test('pause stops the running stage at once; resume starts the same stage again', async () => {
+	const { env, call } = await setup();
+	const { id, epoch } = await toRendering(call);
+	const p = await call('POST', `/api/jobs/${id}/pause`);
+	assert.equal(p.status, 200, JSON.stringify(p.body));
+	assert.equal(p.body.job.state, 'failed');
+	assert.equal(p.body.job.failed_stage, 'rendering');
+	assert.ok(p.body.job.data.paused);
+	assert.equal((await call('POST', `/api/runner/jobs/${id}/renew`, { epoch }, { runner: 'mini' })).status, 409, 'the running stage loses its lease');
+	assert.equal((await call('POST', `/api/jobs/${id}/pause`)).status, 409, 'already paused');
+	const r = await call('POST', `/api/jobs/${id}/resume`);
+	assert.equal(r.body.job.state, 'rendering', 'a paused render resumes rendering (not the check, as a failed one would)');
+	assert.equal(r.body.job.data.paused, undefined);
+	assert.equal((await call('POST', `/api/jobs/${id}/resume`)).status, 409);
+	const { results } = await env.DB.prepare('SELECT text FROM job_activity WHERE job = ?').bind(id).all();
+	assert.ok(results.some((x) => x.text.startsWith('Paused (by')));
+	assert.ok(results.some((x) => x.text.startsWith('Resumed (by')));
+});
+
+test('the church computer can pause and resume too; a person step cannot be paused', async () => {
+	const { call } = await setup();
+	const id = await toEnglish(call);
+	assert.equal((await call('POST', `/api/jobs/${id}/pause`)).status, 409, 'nothing is running at the English check');
+	await call('POST', `/api/jobs/${id}/advance`, { from: 'english' });
+	await call('POST', `/api/jobs/${id}/advance`, { from: 'style', style: STYLE });
+	const p = await call('POST', `/api/runner/jobs/${id}/pause`, {}, { runner: 'mini' });
+	assert.equal(p.status, 200, JSON.stringify(p.body));
+	assert.equal(p.body.job.failed_stage, 'translating');
+	assert.equal((await call('POST', `/api/runner/jobs/${id}/resume`, {}, { runner: 'mini' })).body.job.state, 'translating');
+	assert.equal((await call('POST', `/api/runner/jobs/${id}/pause`, {})).status, 401, 'needs a runner key');
+});
+
+test('going back from a paused job forgets the pause; notes saved meanwhile survive the move and reports', async () => {
+	const { call } = await setup();
+	const id = await toEnglish(call);
+	await call('POST', `/api/jobs/${id}/advance`, { from: 'english' });
+	await call('POST', `/api/jobs/${id}/advance`, { from: 'style', style: STYLE });
+	assert.equal((await call('POST', `/api/jobs/${id}/pause`)).status, 200);
+	assert.equal((await call('PUT', `/api/jobs/${id}/notes`, { notes: 'Speakers: Zorbo' })).status, 200);
+	const back = await call('POST', `/api/jobs/${id}/back`, { to: 'english' });
+	assert.equal(back.status, 200, JSON.stringify(back.body));
+	assert.equal(back.body.job.state, 'english');
+	assert.equal(back.body.job.data.paused, undefined, 'the pause does not ride along');
+	assert.equal(back.body.job.data.notes, 'Speakers: Zorbo');
 });

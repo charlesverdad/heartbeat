@@ -20,6 +20,8 @@ enum Paths {
     /// The job folders: each stage's outputs, kept for going back (the runner's stage cache). The runner's
     /// own default, named here so the menu can measure and clear it.
     static let work = home.appendingPathComponent("Library/Application Support/heartbeat-subtitles")
+    /// Where "Pause this video" / "Resume" leave a request file for the runner (pause-<job id>, resume-<job id>).
+    static let control = support.appendingPathComponent("control")
     static let log = logs.appendingPathComponent("runner.log")
     static let res = Bundle.main.resourceURL!
     static let python = res.appendingPathComponent("python/bin/python3")
@@ -118,6 +120,7 @@ struct RunnerStatus {
     var online = false, paused = false, lowDisk = false
     var problem: String?
     var jobs: [[String: Any]] = []
+    var pausedJobs: [[String: Any]] = []
     var at: Double = 0
     var cacheBytes: Int64?, cacheJobs: Int?
 
@@ -130,6 +133,7 @@ struct RunnerStatus {
         s.lowDisk = o["low_disk"] as? Bool ?? false
         s.problem = o["problem"] as? String
         s.jobs = o["jobs"] as? [[String: Any]] ?? []
+        s.pausedJobs = o["paused_jobs"] as? [[String: Any]] ?? []
         s.at = o["at"] as? Double ?? 0
         if let c = o["cache"] as? [String: Any] {
             s.cacheBytes = (c["bytes"] as? NSNumber)?.int64Value
@@ -142,8 +146,18 @@ struct RunnerStatus {
 let stageWords: [String: String] = [
     "fetching": "getting the video", "transcribing": "writing out the English", "resolving": "checking unsure words",
     "translating": "translating", "building": "getting the style ready", "rendering": "making the video",
-    "delivering": "saving the video", "publishing": "putting the subtitles on YouTube",
+    "delivering": "saving it", "publishing": "putting the subtitles on YouTube",
 ]
+
+func sentence(_ s: String) -> String { s.prefix(1).uppercased() + s.dropFirst() }
+
+/// A job id is 32 lowercase hex digits; anything else never becomes a file name or a web address.
+func validJobId(_ id: String?) -> Bool { id?.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil }
+
+func shortTitle(_ t: String?) -> String {
+    let t = (t?.isEmpty == false ? t! : "a video")
+    return t.count > 48 ? String(t.prefix(47)) + "…" : t
+}
 
 func run(_ path: String, _ args: [String], stdin: String? = nil) -> Int32 {
     let p = Process()
@@ -165,6 +179,10 @@ func run(_ path: String, _ args: [String], stdin: String? = nil) -> Int32 {
 func haveKey(_ name: String) -> Bool {
     // No -w: this only asks whether the item exists, it never reads the key.
     run("/usr/bin/security", ["find-generic-password", "-s", keychainService, "-a", name]) == 0
+}
+
+extension NSFont {
+    var bold: NSFont { NSFontManager.shared.convert(self, toHaveTrait: .boldFontMask) }
 }
 
 final class Runner {
@@ -208,6 +226,7 @@ final class Runner {
             "HF_HUB_DISABLE_TELEMETRY": "1",
             "SUBS_YOUTUBE_TRACKS": "0",
             "SUBS_STATUS_FILE": Paths.status.path,
+            "SUBS_CONTROL": Paths.control.path,
             "SUBS_WORKDIR": Paths.work.path,   // the runner's default, said out loud: the menu measures and clears it
             "SUBS_PARENT_PID": String(ProcessInfo.processInfo.processIdentifier),
             "SUBS_START_PAUSED": Settings.paused ? "1" : "0",
@@ -399,13 +418,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let s = s, Date().timeIntervalSince1970 - s.at < 15 else { return ("Starting…", "") }
         if let p = s.problem { return ("Problem: \(p)", "!") }
         if let j = s.jobs.first {
-            let title = (j["title"] as? String) ?? "a video"
-            let stage = stageWords[(j["stage"] as? String) ?? ""] ?? "working"
-            let pct = (j["overall"] as? Double).map { " · \(Int(($0 * 100).rounded()))% of the whole job" } ?? ""
-            let now = (j["now"] as? String).map { "\n\($0)" } ?? ""
-            let more = s.jobs.count > 1 ? " (and \(s.jobs.count - 1) more)" : ""
+            // The details of each video are listed under this line (see jobItems).
             let short = (j["overall"] as? Double).map { "\(Int(($0 * 100).rounded()))%" } ?? ""
-            return ("Working on “\(title)”\(more): \(stage)\(pct)\(now)", short)
+            return (s.jobs.count == 1 ? "Working on a video" : "Working on \(s.jobs.count) videos", short)
         }
         if s.paused { return ("Paused: finishes what it is doing, takes nothing new", "") }
         if s.lowDisk { return ("Online, but the disk is nearly full: no big jobs", "") }
@@ -428,6 +443,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(m)
         }
         menu.addItem(.separator())
+        if runner.running, let s = RunnerStatus.read(), Date().timeIntervalSince1970 - s.at < 15 {
+            if jobItems(menu, s) { menu.addItem(.separator()) }
+        }
         if let m = Folders.missing() {
             add(menu, "Choose the \(m.what)…", m.choose)
             menu.addItem(.separator())
@@ -454,8 +472,88 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let login = add(menu, "Start at login", #selector(toggleLogin))
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(.separator())
-        add(menu, Settings.paused ? "Resume" : "Pause", #selector(togglePause))
+        add(menu, Settings.paused ? "Resume the church computer" : "Pause the church computer (all videos)", #selector(togglePause))
         add(menu, "Quit Subtitle Studio", #selector(quit), key: "q")
+    }
+
+    /// For each video being worked on: its title, the step and % of the whole job, the live line, the last
+    /// few lines in a submenu, and Pause / Open. Then the videos paused from here, each with Resume.
+    /// Returns whether anything was added.
+    func jobItems(_ menu: NSMenu, _ s: RunnerStatus) -> Bool {
+        var any = false
+        for j in s.jobs {
+            guard let id = (j["id"] as? String) ?? (j["job"] as? String), validJobId(id) else { continue }
+            any = true
+            let title = NSMenuItem(title: shortTitle(j["title"] as? String), action: nil, keyEquivalent: "")
+            title.isEnabled = false
+            title.attributedTitle = NSAttributedString(string: title.title, attributes: [.font: NSFont.menuFont(ofSize: 0).bold])
+            menu.addItem(title)
+            let step = sentence(stageWords[(j["stage"] as? String) ?? ""] ?? "working")
+            let pct = (j["overall"] as? Double).map { ": \(Int(($0 * 100).rounded()))% done" } ?? ""
+            info(menu, step + pct)
+            if let now = j["now"] as? String, !now.isEmpty { info(menu, now) }
+            let sub = NSMenu()
+            let lines = (j["lines"] as? [String]) ?? []
+            if lines.isEmpty { let m = NSMenuItem(title: "Nothing to say yet", action: nil, keyEquivalent: ""); m.isEnabled = false; sub.addItem(m) }
+            for l in lines.suffix(5) { let m = NSMenuItem(title: l, action: nil, keyEquivalent: ""); m.isEnabled = false; sub.addItem(m) }
+            let what = NSMenuItem(title: "What it's doing", action: nil, keyEquivalent: "")
+            what.submenu = sub
+            what.indentationLevel = 1
+            menu.addItem(what)
+            let pause = add(menu, "Pause this video", #selector(pauseVideo(_:)))
+            pause.representedObject = id
+            pause.indentationLevel = 1
+            let open = add(menu, "Open in the browser", #selector(openVideo(_:)))
+            open.representedObject = id
+            open.indentationLevel = 1
+        }
+        let paused = s.pausedJobs.compactMap { j -> (String, String)? in
+            guard let id = j["id"] as? String, validJobId(id) else { return nil }
+            return (id, shortTitle(j["title"] as? String))
+        }
+        if !paused.isEmpty {
+            if any { menu.addItem(.separator()) }
+            any = true
+            let head = NSMenuItem(title: "Paused videos", action: nil, keyEquivalent: "")
+            head.isEnabled = false
+            menu.addItem(head)
+            for (id, title) in paused {
+                let r = add(menu, "Resume “\(title)”", #selector(resumeVideo(_:)))
+                r.representedObject = id
+                r.indentationLevel = 1
+            }
+        }
+        return any
+    }
+
+    func info(_ menu: NSMenu, _ text: String) {
+        let m = NSMenuItem(title: text, action: nil, keyEquivalent: "")
+        m.isEnabled = false
+        m.indentationLevel = 1
+        menu.addItem(m)
+    }
+
+    /// The runner reads these request files every 2 s (SUBS_CONTROL).
+    func askRunner(_ what: String, _ id: String) {
+        guard validJobId(id), runner.running else { return }
+        try? Paths.fm.createDirectory(at: Paths.control, withIntermediateDirectories: true)
+        Paths.fm.createFile(atPath: Paths.control.appendingPathComponent("\(what)-\(id)").path, contents: nil)
+    }
+
+    @objc func pauseVideo(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        askRunner("pause", id)
+    }
+
+    @objc func resumeVideo(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        askRunner("resume", id)
+    }
+
+    @objc func openVideo(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String, validJobId(id),
+              let u = URL(string: Settings.base + "/video/#/job/" + id) else { return }
+        NSWorkspace.shared.open(u)
     }
 
     @discardableResult

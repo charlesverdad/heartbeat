@@ -17,8 +17,10 @@ export const PLACE = {
 	done: 10,
 };
 
-export const BACK_TO = ['english', 'style', 'check'];
-export const STEP_WORDS = { english: 'the English check', style: 'languages and style', check: 'the translation check' };
+// 'trim' is the English check's state with the sermon's start and end opened again (data.span_open):
+// the whole recording is already written out, so a new start or end needs nothing downloaded or heard again.
+export const BACK_TO = ['trim', 'english', 'style', 'check'];
+export const STEP_WORDS = { trim: 'the sermon start and end', english: 'the English check', style: 'languages and style', check: 'the translation check' };
 
 export function placeOf(job) {
 	return PLACE[job.state === 'failed' ? job.failed_stage : job.state];
@@ -28,7 +30,7 @@ export function placeOf(job) {
 export function rewindOptions(job) {
 	const at = placeOf(job);
 	if (at === undefined || job.purged_at) return { back: [], redo: [] };
-	const back = BACK_TO.filter((s) => at > PLACE[s]);
+	const back = BACK_TO.filter((s) => at > PLACE[s === 'trim' ? 'english' : s]);
 	const redo = [];
 	if (at >= PLACE.transcribing && job.state !== 'fetching') redo.push('download');
 	if (at >= PLACE.english) redo.push('english');

@@ -1,6 +1,7 @@
 // Step 4: check and send, then progress, then the finished video (links, restyle, publish tracks).
 import { api, say, artifact, loadSentences, textHash, normText } from './api.js';
-import { h, fmt, fmtSize, clock, toast, progressBar, setProgress, runnerNote, failedCard, deleteNowControl, RETENTION_NOTE, workLog, wholeJob } from './ui.js';
+import { h, fmt, fmtSize, clock, toast, progressBar, setProgress, runnerNote, failedCard, deleteNowControl, RETENTION_NOTE, workLog, wholeJob, pauseControl } from './ui.js';
+import { redoButton } from './rewind.js';
 import { createStyleEditor, LANGS } from './look.js';
 import { choicePanel } from './english.js';
 
@@ -385,14 +386,15 @@ async function check(root, ctx) {
 		'details',
 		{ class: 'panel', open: true },
 		h('summary', { class: 'big', text: 'Look at the pictures' }),
-		h('p', { class: 'sub', style: { margin: '12px 0' }, text: 'A computer can’t see whether a subtitle covers a face, a camera box or the English already on screen. Take a quick look.' }),
+		h('p', { class: 'sub', style: { margin: '12px 0' }, text: 'Check the subtitles don’t cover anything important.' }),
 		h('video', { class: 'clip', controls: true, preload: 'metadata', src: artifact(id, 'previews/test-720p.mp4'), 'aria-label': 'A 20-second test clip with the subtitles burned in' }),
 		sheets.length ? h('div', { class: 'sheets', style: { marginTop: '12px' } }, sheets) : null,
 	);
 
 	// ---- send
 	const err = h('p', { class: 'warnline', role: 'alert' });
-	const send = h('button', { type: 'button', class: 'btn primary' }, 'Make the video and send');
+	const send = h('button', { type: 'button', class: 'btn primary' }, 'Make the video');
+	ctx.setNext(send);
 	async function go(btn, call) {
 		btn.disabled = true;
 		err.textContent = '';
@@ -417,9 +419,9 @@ async function check(root, ctx) {
 	const r2On = (ctx.delivers || []).includes('r2');
 	root.replaceChildren(
 		...[
-		h('section', { class: 'intro' }, h('h1', { text: 'Check and send' }), h('p', { text: 'The translation is done. Glance at the lines the AI was unsure of, choose where the video goes, and we’ll make it.' })),
+		h('section', { class: 'intro' }, h('h1', { text: 'Check and send' }), h('p', { text: 'Look over the translation, then make the video.' })),
 		timeline,
-		job.error && job.failed_stage === 'rendering' ? h('div', { class: 'note problem', role: 'alert' }, h('div', { class: 'grow' }, h('b', { text: 'The last try at making the video stopped.' }), h('span', { class: 'small', text: job.error }), h('span', { text: 'If the text is the cause, fix it below. Then send again.' }))) : null,
+		job.error && job.failed_stage === 'rendering' ? h('div', { class: 'note problem', role: 'alert' }, h('div', { class: 'grow' }, h('b', { text: 'The last try at making the video stopped.' }), h('span', { class: 'small', text: job.error }), h('span', { text: 'Fix the line below if needed, then try again.' }))) : null,
 		h(
 			'div',
 			{ class: 'cols' },
@@ -428,7 +430,7 @@ async function check(root, ctx) {
 				{ class: 'main' },
 				h('section', { 'aria-labelledby': 'chk', class: 'panel' }, h('div', { class: 'headrow' }, h('div', { class: 'grow', id: 'chk' }, heading), toggle), general.length ? h('div', { class: 'note' }, h('div', { class: 'grow' }, general.slice(0, 5).map((g) => h('span', { text: g })))) : null, table),
 				pictures,
-				h('details', { class: 'panel' }, h('summary', { class: 'big', text: 'Change how the subtitles look' }), h('div', { style: { display: 'flex', flexDirection: 'column', gap: '16px', marginTop: '16px' } }, ed.preview, ed.cards, h('div', { class: 'row' }, restyle, h('span', { class: 'hint', text: 'This makes the video straight away, like “Make the video and send”.' })))),
+				h('details', { class: 'panel' }, h('summary', { class: 'big', text: 'Change how the subtitles look' }), h('div', { style: { display: 'flex', flexDirection: 'column', gap: '16px', marginTop: '16px' } }, ed.preview, ed.cards, h('div', { class: 'row' }, restyle, ''))),
 			),
 			h(
 				'aside',
@@ -436,19 +438,17 @@ async function check(root, ctx) {
 				h('h2', { text: 'Where should it go?' }),
 					// Where it goes is set up on the church computer, so these rows show what is on (the runner
 					// reports it). They are not switches. Download from this page is the default.
-					h('section', { class: 'dest', 'aria-labelledby': 'lc' }, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: localOn, disabled: true }), h('span', {}, h('b', { id: 'lc', text: 'Saved on the church computer' }), h('span', { class: 'hint', text: localOn ? `A video file with the subtitles burned in, saved in ${ctx.localDir ? 'the folder ' + ctx.localDir : 'the Subtitled Sermons folder in Movies'} on the church computer. Nothing is uploaded anywhere.` : 'Not switched on at the church computer.' })))),
-						r2On ? h('section', { class: 'dest', 'aria-labelledby': 'gd' }, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: true, disabled: true }), h('span', {}, h('b', { id: 'gd', text: 'Download from this page' }), h('span', { class: 'hint', text: 'Also kept on this website, so you can download it here. Only people signed in to this site can get it.' })))) : null,
-					driveOn ? h('section', { class: 'dest', 'aria-labelledby': 'dv' }, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: true, disabled: true }), h('span', {}, h('b', { id: 'dv', text: 'Google Drive' }), h('span', { class: 'hint', text: 'Also copied to the church’s Translated Sermons folder in Google Drive.' })))) : null,
+					h('section', { class: 'dest', 'aria-labelledby': 'lc' }, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: localOn, disabled: true }), h('span', {}, h('b', { id: 'lc', text: 'Saved on the church computer' }), h('span', { class: 'hint', text: localOn ? (ctx.localDir || 'Movies › Subtitled Sermons') : 'Off' })))),
+						r2On ? h('section', { class: 'dest', 'aria-labelledby': 'gd' }, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: true, disabled: true }), h('span', {}, h('b', { id: 'gd', text: 'Download from this page' }), ''))) : null,
+					driveOn ? h('section', { class: 'dest', 'aria-labelledby': 'dv' }, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: true, disabled: true }), h('span', {}, h('b', { id: 'dv', text: 'Google Drive' }), h('span', { class: 'hint', text: 'Translated Sermons' })))) : null,
 				h(
 					'section',
 					{ class: 'dest', 'aria-labelledby': 'yt' },
-					h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: job.source_kind === 'youtube', disabled: true }), h('span', {}, h('b', { id: 'yt', text: 'Subtitle tracks on YouTube' }), h('span', { class: 'hint', text: job.source_kind === 'youtube' ? 'Added to the YouTube video as drafts: nothing is public until you publish them. Viewers pick one language with the CC button, one at a time, in YouTube’s own style.' : 'Only for videos that came from a YouTube link. A recording’s timing may not match the copy on YouTube.' }))),
+					h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: job.source_kind === 'youtube', disabled: true }), h('span', {}, h('b', { id: 'yt', text: 'Subtitle tracks on YouTube' }), h('span', { class: 'hint', text: job.source_kind === 'youtube' ? 'As drafts. You publish them later.' : 'Only for YouTube links.' }))),
 				),
-				problems ? h('div', { class: 'note' }, h('span', { text: `The last check found ${problems} ${problems === 1 ? 'problem' : 'problems'}. If one is still there when the video is made, it comes back here.` })) : null,
 				err,
-				send,
-				h('div', { class: 'hint' }, 'Subtitle files you can keep: ', srtLinks(job)),
-				h('p', { class: 'hint', text: 'Times in the files start at the beginning of the sermon, like the video.' }),
+				h('div', { class: 'hint' }, 'Subtitle files: ', srtLinks(job)),
+				h('p', {}, redoButton(ctx, 'translate', 'Translate again') || ''),
 			),
 		),
 		].filter(Boolean),
@@ -460,9 +460,9 @@ async function check(root, ctx) {
 // ------------------------------------------------------------------ progress
 
 const SEND_STAGES = [
-	['rendering', 'Making the video', 'About 10 minutes for a long sermon. The church computer burns the subtitles in.'],
-	['delivering', 'Saving it', 'Saving the video on the church computer. The copy is checked against the original before it gets its final name.'],
-	['publishing', 'Publishing the tracks', 'Making the YouTube subtitle tracks public.'],
+	['rendering', 'Making the video', 'About 10 minutes.'],
+	['delivering', 'Saving it', ''],
+	['publishing', 'Publishing the YouTube tracks', ''],
 ];
 
 function progress(root, ctx) {
@@ -473,15 +473,17 @@ function progress(root, ctx) {
 	const sub = h('p', { class: 'sub' });
 	const note = h('div');
 	const fail = h('div');
+	const pause = pauseControl(ctx);
 	function draw() {
 		const job = ctx.job;
+		pause.update();
 		const failed = job.state === 'failed';
 		const state = failed ? job.failed_stage : job.state;
 		const shown = state === 'publishing' ? SEND_STAGES.slice(2) : SEND_STAGES.slice(0, 2);
 		const at = Math.max(0, shown.findIndex((s) => s[0] === state));
 		stages.replaceChildren(...shown.map(([, label], i) => h('li', { class: i < at ? 'done' : i === at && !failed ? 'now' : '' }, h('span', { class: 'mk', text: i < at ? '✓' : '' }), label)));
-		head.textContent = failed ? 'Stopped' : shown[at][1];
-		sub.textContent = shown[at][2];
+		head.textContent = failed ? (job.data?.paused ? 'Paused' : 'Stopped') : shown[at][1];
+		sub.textContent = failed ? '' : shown[at][2];
 		bar.hidden = failed;
 		setProgress(bar, wholeJob(job));
 		note.replaceChildren(runnerNote(job, ctx.online, ctx.lowDisk) || '');
@@ -501,8 +503,8 @@ function progress(root, ctx) {
 		);
 	}
 	root.append(
-		h('section', { class: 'intro' }, h('h1', { text: 'Making your video' }), h('p', { text: "You can leave this page. It keeps going, and you'll find this under “Your recent videos” on the first page." })),
-		h('div', { class: 'cols' }, h('div', { class: 'main' }, h('section', { class: 'panel', 'aria-live': 'polite' }, head, sub, bar, log.live, stages, log.heard, note, fail), log.box)),
+		h('section', { class: 'intro' }, h('h1', { text: 'Making your video' }), h('p', { text: 'You can close this page. It keeps going.' })),
+		h('div', { class: 'cols' }, h('div', { class: 'main' }, h('section', { class: 'panel', 'aria-live': 'polite' }, head, sub, bar, log.live, stages, log.heard, note, fail, pause.el), log.box)),
 	);
 	draw();
 	return { update: draw };
@@ -583,7 +585,7 @@ function done(root, ctx) {
 			confirming
 				? h('div', { class: 'row' }, h('span', { class: 'sub', text: 'This removes the file from this page. It can be made again.' }), yes, h('button', { type: 'button', class: 'btn ghost', onclick: () => drawVideo(false) }, 'Keep it'))
 				: h('div', { class: 'row' }, h('a', { class: 'btn primary', href: artifact(id, video.key), download: video.name }, 'Download video'), gone),
-			h('p', { class: 'hint', text: 'The subtitles are burned in, so it plays anywhere. It stays here until you delete it, and only people signed in to this site can download it.' }),
+			
 		);
 		videoPanel.replaceChildren(...kids);
 	}
@@ -604,6 +606,7 @@ function done(root, ctx) {
 		}
 	});
 
+	ctx.setNext(h('a', { class: 'btn primary', href: '#/' }, 'Start another video'));
 	root.append(
 		h('section', { class: 'intro' }, h('h1', { text: 'Your video is ready' }), h('p', { text: job.title })),
 		h(
@@ -621,7 +624,7 @@ function done(root, ctx) {
 								h('div', { class: 'copyline' }, h('code', { text: localFolder })),
 								h('p', { class: 'hint', text: 'File name:' }),
 								h('div', { class: 'copyline' }, h('code', { text: localName }), h('button', { type: 'button', class: 'btn small', onclick: async () => { try { await navigator.clipboard.writeText(localName); toast('Copied the file name.'); } catch { toast('Could not copy. Select the name and copy it.', true); } } }, 'Copy name')),
-								h('p', { class: 'hint', text: 'The subtitles are burned in, so it plays anywhere. Nothing was uploaded: the file is only on the church computer.' }),
+								
 						  )
 						: null,
 					videoPanel,
@@ -631,7 +634,7 @@ function done(root, ctx) {
 							{ class: 'panel', 'aria-labelledby': 'dr' },
 							h('h2', { id: 'dr', text: 'Google Drive' }),
 							h('div', { class: 'copyline' }, h('code', { text: where }), copy),
-							h('p', { class: 'hint', text: 'The subtitles are burned in, so it plays anywhere. Drive may take a few minutes to make it playable.' }),
+							
 					  )
 					: null,
 				job.source_kind === 'youtube'
@@ -639,13 +642,13 @@ function done(root, ctx) {
 							'section',
 							{ class: 'panel', 'aria-labelledby': 'ytt' },
 							h('h2', { id: 'ytt', text: 'YouTube subtitle tracks' }),
-							tracks.length ? h('ul', { class: 'fixes' }, tracks.map((l) => h('li', {}, h('span', { lang: l === 'zh' ? 'zh-Hant' : 'fa', text: LANGS[l].native }), h('span', { class: 'muted', text: LANG_NAME[l] }), h('span', { class: 'n', text: published.has(d[`yt_${l}`]) ? 'Published' : 'Draft' })))) : h('p', { class: 'sub', text: 'No tracks were added. YouTube may have refused them, or tracks are switched off on the church computer.' }),
+							tracks.length ? h('ul', { class: 'fixes' }, tracks.map((l) => h('li', {}, h('span', { lang: l === 'zh' ? 'zh-Hant' : 'fa', text: LANGS[l].native }), h('span', { class: 'muted', text: LANG_NAME[l] }), h('span', { class: 'n', text: published.has(d[`yt_${l}`]) ? 'Published' : 'Draft' })))) : h('p', { class: 'sub', text: 'No tracks were added.' }),
 							publishBox,
 					  )
 					: null,
-				h('details', { class: 'panel' }, h('summary', { class: 'big', text: 'Change the style and make it again' }), h('div', { style: { display: 'flex', flexDirection: 'column', gap: '16px', marginTop: '16px' } }, ed.preview, ed.cards, h('div', { class: 'row' }, again, h('span', { class: 'hint', text: 'No new translation. The new video is saved next to this one with a new number in its name.' })))),
+				h('details', { class: 'panel' }, h('summary', { class: 'big', text: 'Change the style and make it again' }), h('div', { style: { display: 'flex', flexDirection: 'column', gap: '16px', marginTop: '16px' } }, ed.preview, ed.cards, h('div', { class: 'row' }, again, h('span', { class: 'hint', text: 'Saved as a new file next to this one.' })))),
 			),
-			h('aside', {}, err, h('section', { class: 'well' }, h('h2', { text: 'Privacy' }), h('p', { class: 'hint', text: RETENTION_NOTE }), deleteNowControl(job)), h('section', { class: 'well' }, h('h2', { text: 'Subtitle files' }), h('p', { class: 'hint', text: 'To keep or upload yourself. Times start at the beginning of the sermon, like the video.' }), srtLinks(job)), h('a', { class: 'btn primary', href: '#/' }, 'Start another video')),
+			h('aside', {}, err, h('section', { class: 'well' }, h('h2', { text: 'Subtitle files' }), srtLinks(job)), h('section', { class: 'well' }, h('p', { class: 'hint', text: RETENTION_NOTE }), deleteNowControl(job)), h('p', {}, redoButton(ctx, 'burn', 'Make the video again') || '')),
 		),
 	);
 	return {};

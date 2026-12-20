@@ -228,6 +228,12 @@ const DATA_MAX = 32_000;
 const GOTO = { rendering: 'check', delivering: 'rendering' };
 
 /** A runner's stage report: progress, done (advance), or failed. */
+/**
+ * `data = <snapshot>` for a write that read the job first: the service notes a person saved in the
+ * meantime (PUT /notes, which does not bump the epoch) are carried over, never reverted. Two binds.
+ */
+export const DATA_KEEP_NOTES = `data = CASE WHEN json_extract(data, '$.notes') IS NULL THEN ? ELSE json_set(?, '$.notes', json_extract(data, '$.notes')) END`;
+
 export async function report(db, id, runner, { epoch, stage, ok, progress, error, data, goto, activity }, now, { thin = false } = {}) {
 	if (goto !== undefined && (ok !== true || GOTO[stage] !== goto)) throw new HttpError(400, 'goto');
 	const job = await fenced(db, id, runner, epoch);
@@ -236,6 +242,8 @@ export async function report(db, id, runner, { epoch, stage, ok, progress, error
 	// data.now is the live line under the bar ("Downloading: 45%"); it ends with the stage.
 	if (ok !== undefined) delete merged.now;
 	else if (merged.now !== undefined) merged.now = activityLines(merged.now)[0] ?? null;
+	// A real failure is not a pause, even when the job was paused once before.
+	if (ok === false) delete merged.paused;
 	// A stage asked to run again (src/rewind.mjs) has used up its cache bypass when it finishes. After
 	// getting the video again, the job returns to the person step it came from.
 	let returnTo = null;
@@ -266,11 +274,11 @@ export async function report(db, id, runner, { epoch, stage, ok, progress, error
 
 	let sql, args;
 	if (phaseDone) {
-		sql = `UPDATE jobs SET runner = NULL, lease_until = 0, progress = NULL, data = ?, updated_at = ?`;
-		args = [mergedText, now];
+		sql = `UPDATE jobs SET runner = NULL, lease_until = 0, progress = NULL, ${DATA_KEEP_NOTES}, updated_at = ?`;
+		args = [mergedText, mergedText, now];
 	} else if (ok === false) {
-		sql = `UPDATE jobs SET state = 'failed', failed_stage = ?, error = ?, runner = NULL, lease_until = 0, progress = NULL, data = ?, updated_at = ?`;
-		args = [stage, String(error || 'failed').slice(0, 2000), mergedText, now];
+		sql = `UPDATE jobs SET state = 'failed', failed_stage = ?, error = ?, runner = NULL, lease_until = 0, progress = NULL, ${DATA_KEEP_NOTES}, updated_at = ?`;
+		args = [stage, String(error || 'failed').slice(0, 2000), mergedText, mergedText, now];
 	} else if (ok === true) {
 		const next = goto ?? returnTo ?? NEXT[stage];
 		const extra = [];
@@ -285,16 +293,16 @@ export async function report(db, id, runner, { epoch, stage, ok, progress, error
 				extra.push('span_start = ?', 'span_end = ?'), extraArgs.push(Number(g[0]), Number(g[1]));
 			}
 		}
-		sql = `UPDATE jobs SET state = ?, failed_stage = NULL, error = NULL, runner = NULL, lease_until = 0, progress = NULL, data = ?, updated_at = ?${extra.map((e) => ', ' + e).join('')}`;
-		args = [next, mergedText, now, ...extraArgs];
+		sql = `UPDATE jobs SET state = ?, failed_stage = NULL, error = NULL, runner = NULL, lease_until = 0, progress = NULL, ${DATA_KEEP_NOTES}, updated_at = ?${extra.map((e) => ', ' + e).join('')}`;
+		args = [next, mergedText, mergedText, now, ...extraArgs];
 	} else if (progress === undefined) {
 		// An activity line alone leaves the bar where it is.
-		sql = `UPDATE jobs SET data = ?, updated_at = ?`;
-		args = [mergedText, now];
+		sql = `UPDATE jobs SET ${DATA_KEEP_NOTES}, updated_at = ?`;
+		args = [mergedText, mergedText, now];
 	} else {
 		const p = typeof progress === 'number' && progress >= 0 && progress <= 1 ? progress : null;
-		sql = `UPDATE jobs SET progress = ?, data = ?, updated_at = ?`;
-		args = [p, mergedText, now];
+		sql = `UPDATE jobs SET progress = ?, ${DATA_KEEP_NOTES}, updated_at = ?`;
+		args = [p, mergedText, mergedText, now];
 	}
 	// Activity lines go in the same batch, before the update, fenced by the same condition: a runner
 	// that lost its lease writes neither. (After an ok/failed update the job has no runner, so the
@@ -503,6 +511,25 @@ export async function saveChoices(db, id, style, now) {
 		const job = await getJob(db, id);
 		throw new HttpError(409, `the languages are fixed once translating starts (the video is ${job.state})`, 'wrong_state');
 	}
+	return getJob(db, id);
+}
+
+export const NOTES_MAX = 1000;
+
+/**
+ * Names the AI check should know (job.data.notes): speakers, people and places mentioned. Plain text, set
+ * at any time before the job is purged; the AI check reads it when it next runs. Written with json_set; the
+ * writes that rewrite data from a snapshot (report, rewind) carry the notes over (DATA_KEEP_NOTES).
+ */
+export async function saveNotes(db, id, notes, now) {
+	refusePurged(await getJob(db, id));
+	if (typeof notes !== 'string') throw new HttpError(400, 'notes must be text');
+	const text = notes.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim();
+	if (text.length > NOTES_MAX) throw new HttpError(400, `notes: at most ${NOTES_MAX} characters`);
+	await db
+		.prepare(`UPDATE jobs SET data = json_set(COALESCE(data, '{}'), '$.notes', ?), updated_at = ? WHERE id = ? AND purged_at IS NULL`)
+		.bind(text, now, id)
+		.run();
 	return getJob(db, id);
 }
 
@@ -848,7 +875,7 @@ export async function advance(db, id, from, body, now) {
 	refusePurged(job);
 	if (job.state !== from) throw new HttpError(409, `job is in ${job.state}`, 'wrong_state');
 	if (from === 'english') {
-		if (job.span_start == null || job.span_end == null || job.span_end <= job.span_start) throw new HttpError(400, 'set where the sermon starts and ends first');
+		if (job.span_start == null || job.span_end == null || job.span_end <= job.span_start || job.data?.span_open) throw new HttpError(400, 'set where the sermon starts and ends first');
 		await setState(db, id, from, 'style', now);
 	} else if (from === 'style') {
 		const style = body.style;
@@ -862,10 +889,9 @@ export async function advance(db, id, from, body, now) {
 		await requireTranslated(db, job);
 		// The state guard is what makes this race-free: an English edit moves the job out of
 		// 'check' in its own batch, so whichever of the two wins, the other changes nothing.
-		const data = { ...job.data, publish_tracks: !!body.publish_tracks };
 		const r = await db
-			.prepare(`UPDATE jobs SET state = 'rendering', render_rev = rev, data = ?, runner = NULL, lease_until = 0, updated_at = ? WHERE id = ? AND state = 'check'`)
-			.bind(JSON.stringify(data), now, id)
+			.prepare(`UPDATE jobs SET state = 'rendering', render_rev = rev, data = json_set(COALESCE(data, '{}'), '$.publish_tracks', json(?)), runner = NULL, lease_until = 0, updated_at = ? WHERE id = ? AND state = 'check'`)
+			.bind(body.publish_tracks ? 'true' : 'false', now, id)
 			.run();
 		if (!r.meta.changes) throw new HttpError(409, 'state changed', 'wrong_state');
 	} else {
@@ -889,10 +915,49 @@ async function setState(db, id, from, to, now) {
 	if (!r.meta.changes) throw new HttpError(409, 'state changed', 'wrong_state');
 }
 
+/**
+ * Pause: the machine stage stops now and waits for Resume. The job sits as failed with data.paused
+ * (so every page and list that knows "stopped" works unchanged), the runner and lease are cleared
+ * and the epoch goes up, so the running stage loses its lease at its next renew or write. Nothing
+ * done so far is thrown away; Resume starts the same stage again (the runner's cache keeps its files).
+ */
+export async function pause(db, id, by, now) {
+	const job = await getJob(db, id);
+	refusePurged(job);
+	if (!MACHINE.includes(job.state)) throw new HttpError(409, 'only work in progress can be paused', 'wrong_state');
+	// Only its own keys change (json_set), so a report or a notes save landing meanwhile is kept.
+	const r = await db
+		.prepare(
+			`UPDATE jobs SET state = 'failed', failed_stage = state, error = 'Paused', runner = NULL, lease_until = 0, epoch = epoch + 1, progress = NULL,
+			 data = json_remove(json_set(COALESCE(data, '{}'), '$.paused', json(?)), '$.now'), updated_at = ?
+			 WHERE id = ? AND state = ? AND epoch = ?`,
+		)
+		.bind(JSON.stringify({ at: now, by }), now, id, job.state, job.epoch)
+		.run();
+	if (!r.meta.changes) throw new HttpError(409, 'state changed', 'wrong_state');
+	await addActivity(db, id, job.state, `Paused (by ${by}).`, now);
+	return getJob(db, id);
+}
+
+/** Resume a paused job: the stage it was paused in starts again. */
+export async function resume(db, id, by, now) {
+	const job = await getJob(db, id);
+	refusePurged(job);
+	if (job.state !== 'failed' || !job.data?.paused || !MACHINE.includes(job.failed_stage)) throw new HttpError(409, 'this video is not paused', 'wrong_state');
+	const r = await db
+		.prepare(`UPDATE jobs SET state = failed_stage, failed_stage = NULL, error = NULL, runner = NULL, lease_until = 0, data = json_remove(data, '$.paused'), updated_at = ? WHERE id = ? AND state = 'failed' AND epoch = ?`)
+		.bind(now, id, job.epoch)
+		.run();
+	if (!r.meta.changes) throw new HttpError(409, 'state changed', 'wrong_state');
+	await addActivity(db, id, job.failed_stage, `Resumed (by ${by}).`, now);
+	return getJob(db, id);
+}
+
 export async function retry(db, id, now) {
 	const job = await getJob(db, id);
 	refusePurged(job);
 	if (job.state !== 'failed' || !MACHINE.includes(job.failed_stage)) throw new HttpError(409, 'only a failed job can be retried');
+	if (job.data?.paused) return resume(db, id, 'retry', now);
 	// A failed render usually means the text is the problem: go back to checking, so a person
 	// can fix it and Send again, instead of rendering the same text into the same failure.
 	if (job.failed_stage === 'rendering') {
@@ -932,7 +997,9 @@ export async function setSpan(db, id, start, end, now) {
 	end = Number(end);
 	if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) throw new HttpError(400, 'span');
 	const r = await db
-		.prepare(`UPDATE jobs SET span_start = ?, span_end = ?, updated_at = ? WHERE id = ? AND state = 'english' AND (duration IS NULL OR ? <= duration + 1)`)
+		.prepare(
+			`UPDATE jobs SET span_start = ?, span_end = ?, data = json_remove(data, '$.span_open'), updated_at = ? WHERE id = ? AND state = 'english' AND (duration IS NULL OR ? <= duration + 1)`,
+		)
 		.bind(start, end, now, id, end)
 		.run();
 	if (!r.meta.changes) throw new HttpError(409, 'the span can only be set while checking the English, inside the recording');

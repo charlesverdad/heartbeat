@@ -267,7 +267,18 @@ async function resolving(env, params, step, clock) {
 		for (const [sid, v] of Object.entries(sus)) if (!locked.has(sid)) suggestions[sid] = { words: v.words, decision: 'unchecked' };
 		await say(env, job, alts ? `${Object.keys(sus).length} lines may have a misheard word (listened to again)` : `${Object.keys(sus).length} lines may have a misheard word`, clock());
 		const vocab = [...ASR_VOCAB.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#')), ...(await T.wordList(env.DB))];
-		return { lines, suggestions, vocab: [...new Set(vocab)] };
+		const allLines = ex.sentences.filter((s) => s.kind === 'speech').map((s) => ({ sid: s.sid, text: s.text }));
+		return { lines, suggestions, vocab: [...new Set(vocab)], allLines, service: AI.serviceBlock(job.title, job.data?.notes) };
+	});
+	// Names first, over the whole sermon; only suggestions, so a failed call is skipped with a line, never the job.
+	const nm = await step.do('names', { retries: { limit: 1, delay: '20 seconds' }, timeout: '15 minutes' }, async () => {
+		const job = await hold(env, params, clock());
+		try {
+			return { list: await AI.names(completer(env, job, { clock }), prep.allLines, prep.vocab, prep.service), err: null };
+		} catch (e) {
+			if (isStale(e) || e?.fatal) throw e;
+			return { list: [], err: resolverReason(e) };
+		}
 	});
 	const chunk = AI.RESOLVE_CHUNK;
 	const parts = [];
@@ -278,7 +289,7 @@ async function resolving(env, params, step, clock) {
 				const job = await hold(env, params, clock());
 				// The part with its neighbours for context: resolve() asks only about [a, b).
 				try {
-					const got = await AI.resolvePart(completer(env, job, { clock }), prep.lines, prep.vocab, a, b, { k: i + 1, n: parts.length });
+					const got = await AI.resolvePart(completer(env, job, { clock }), prep.lines, prep.vocab, a, b, { k: i + 1, n: parts.length, names: nm.list, service: prep.service });
 					return { res: got.out, checked: got.checked, err: null };
 				} catch (e) {
 					if (isStale(e) || e?.fatal) throw e;
@@ -295,16 +306,18 @@ async function resolving(env, params, step, clock) {
 		const textOf = Object.fromEntries(prep.lines.map((l) => [l.sid, l.text]));
 		const fixes = [];
 		const lines = [];
+		if (nm.err) lines.push(`Names check skipped: ${nm.err}`);
+		else if (nm.list.length) lines.push(`${nm.list.length} name${nm.list.length === 1 ? '' : 's'} found to check`);
 		answers.forEach((a, i) => a.err && lines.push(`AI suggestions skipped for part ${i + 1} of ${answers.length}: ${a.err}`));
-		for (const a of answers) {
-			for (const sid of a.checked) if (suggestions[sid]?.decision === 'unchecked') suggestions[sid].decision = 'keep';
-			for (const [sid, fix] of Object.entries(a.res)) {
-				const entry = (suggestions[sid] ||= {});
-				Object.assign(entry, fix);
-				if (fix.decision === 'fix') {
-					entry.from = textOf[sid];
-					fixes.push({ sid, from: textOf[sid], text: fix.suggest });
-				}
+		const resAll = Object.assign({}, ...answers.map((a) => a.res));
+		if (nm.list.length) AI.mergeNameFixes(resAll, prep.lines, nm.list);
+		for (const a of answers) for (const sid of a.checked) if (suggestions[sid]?.decision === 'unchecked') suggestions[sid].decision = 'keep';
+		for (const [sid, fix] of Object.entries(resAll)) {
+			const entry = (suggestions[sid] ||= {});
+			Object.assign(entry, fix);
+			if (fix.decision === 'fix') {
+				entry.from = textOf[sid];
+				fixes.push({ sid, from: textOf[sid], text: fix.suggest });
 			}
 		}
 		const vals = Object.values(suggestions);

@@ -35,7 +35,7 @@ export const KEEPALIVE_MS = 10_000;
  * the model's default. `reasoning_effort` is the chat-completions name (low is the lowest gpt-6.x takes).
  */
 // Fixed per call kind (0.5.2): the resolver only judges words (low); translation needs some thought (medium).
-export const KINDS = { resolve: { reasoning_effort: 'low' }, translate: { reasoning_effort: 'medium' } };
+export const KINDS = { resolve: { reasoning_effort: 'low' }, names: { reasoning_effort: 'medium' }, translate: { reasoning_effort: 'medium' } };
 
 const bad = (m) => new HttpError(400, `llm request: ${m}`, 'bad_llm_request');
 
