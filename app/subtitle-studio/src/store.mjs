@@ -506,6 +506,25 @@ export async function saveChoices(db, id, style, now) {
 	return getJob(db, id);
 }
 
+export const NOTES_MAX = 1000;
+
+/**
+ * Names the AI check should know (job.data.notes): speakers, people and places mentioned. Plain text, set
+ * at any time before the job is purged; the AI check reads it when it next runs. Written with json_set so a
+ * runner's own report (which rewrites data) and this never overwrite each other's keys.
+ */
+export async function saveNotes(db, id, notes, now) {
+	refusePurged(await getJob(db, id));
+	if (typeof notes !== 'string') throw new HttpError(400, 'notes must be text');
+	const text = notes.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim();
+	if (text.length > NOTES_MAX) throw new HttpError(400, `notes: at most ${NOTES_MAX} characters`);
+	await db
+		.prepare(`UPDATE jobs SET data = json_set(COALESCE(data, '{}'), '$.notes', ?), updated_at = ? WHERE id = ? AND purged_at IS NULL`)
+		.bind(text, now, id)
+		.run();
+	return getJob(db, id);
+}
+
 /**
  * Machine translations. Stored only where the English is still what was translated
  * (en_hash matches), and never over a person's wording for that same English.

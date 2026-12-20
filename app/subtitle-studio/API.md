@@ -49,6 +49,7 @@ state with `lease_until = 0`, so it becomes claimable.
 | GET | `/api/jobs/:id/sentences` | | `{rev, sentences:[{sid, start, end, kind, text, base, hash, suggest?, edited_by?, tr?:{fa?, zh?}}]}` |
 | POST | `/api/jobs/:id/edits` | `{edits:[{sid, field:'en'\|'fa'\|'zh'\|'kind', text, base_hash, en_hash?}]}` | `{rev, applied:[sid], conflicts:[{sid, field, current}]}`. `en_hash` is required for `fa`/`zh` (see below) |
 | POST | `/api/jobs/:id/replace` | `{find, replace, remember?:bool}` | `{rev, applied:[sid], count}`. Whole-word, case-insensitive, only in `en` of `kind='speech'` lines |
+| PUT | `/api/jobs/:id/notes` | `{notes}` (plain text, at most 1000 characters; empty clears) | `{job}` with `job.data.notes`. Names the AI check should know (speakers, people and places mentioned); read by the names pass and the resolver on their next run. Refused (409) once the job is purged |
 | POST | `/api/jobs/:id/span` | `{start, end}` | `{job}`. Allowed only in `english` |
 | POST | `/api/jobs/:id/advance` | `{from:'english'\|'style'\|'check', style?, publish_tracks?}` | `{job}`, or 409 if `from` is not the current state |
 | POST | `/api/jobs/:id/retry` | | `{job}`. From `failed`, back to `failed_stage`, claimable; a job that failed in `rendering` goes back to `check` instead, so the text can be fixed and sent again |
