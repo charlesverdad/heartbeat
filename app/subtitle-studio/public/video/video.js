@@ -1,5 +1,6 @@
-// Step 1 for a job that exists: progress while the church computer fetches and transcribes,
-// then the sermon span picker (start and end, with Play at each end).
+// Step 1 for a job that exists: progress while the church computer fetches and transcribes, then
+// what was fetched (with "Download it again"). Step 2 (mountTrim): the sermon's start and end, with
+// Play at each end. The whole recording is written out, so a new start or end costs nothing again.
 import { api, say, artifact } from './api.js';
 import { h, icon, fmt, fmtLong, parseTime, progressBar, setProgress, runnerNote, failedCard, STATE_WORDS, workLog, wholeJob, machineLoader } from './ui.js';
 import { createPlayer } from './player.js';
@@ -12,10 +13,72 @@ const PRE = [
 ];
 const PEEK = 15; // seconds played at each end
 
+const EARLY = ['queued', 'uploading', 'fetching', 'transcribing', 'resolving'];
+
 export async function mountVideo(root, ctx) {
 	const job = ctx.job;
-	if (job.state === 'english') return span(root, ctx);
-	return progress(root, ctx);
+	if (EARLY.includes(job.state) || (job.state === 'failed' && EARLY.includes(job.failed_stage))) return progress(root, ctx);
+	return fetched(root, ctx);
+}
+
+export async function mountTrim(root, ctx) {
+	return span(root, ctx);
+}
+
+const SOURCE_WORDS = { youtube: 'YouTube', drive: 'Google Drive', upload: 'Uploaded from this website', local: 'The church computer' };
+
+/** Step 1 once the video is in: what was fetched, and the one thing to do here (get it again). */
+function fetched(root, ctx) {
+	const job = ctx.job;
+	const src = job.source_kind === 'youtube' ? h('a', { href: `https://www.youtube.com/watch?v=${encodeURIComponent(job.source_id)}`, target: '_blank', rel: 'noopener' }, 'YouTube') : SOURCE_WORDS[job.source_kind] || job.source_kind;
+	const box = h('div');
+	const draw = () => box.replaceChildren(redoDownload(ctx) || h('p', { class: 'hint', text: 'It can be downloaded again once the church computer has finished with it.' }));
+	root.append(
+		h('section', { class: 'intro' }, h('h1', { text: job.title }), h('p', { text: 'The video is on the church computer. To change where the sermon starts and ends, use step 2: nothing has to be downloaded again for that.' })),
+		h(
+			'div',
+			{ class: 'cols' },
+			h(
+				'div',
+				{ class: 'main' },
+				h(
+					'section',
+					{ class: 'panel' },
+					h('h2', { text: 'The video' }),
+					h(
+						'dl',
+						{ class: 'facts' },
+						h('div', {}, h('dt', { text: 'From' }), h('dd', {}, src)),
+						h('div', {}, h('dt', { text: 'Recording length' }), h('dd', { text: job.duration ? fmtLong(job.duration) : '–' })),
+						h('div', {}, h('dt', { text: 'Sermon' }), h('dd', { text: job.span_start != null && job.span_end != null ? `${fmt(job.span_start)} to ${fmt(job.span_end)}` : 'not set yet' })),
+					),
+					h('p', {}, h('a', { class: 'btn', href: `#/job/${job.id}/trim` }, 'Change the start and end', icon('arrow', 18))),
+				),
+				h('section', { class: 'panel' }, h('h2', { text: 'Download it again' }), box),
+			),
+		),
+	);
+	draw();
+	return { update: draw };
+}
+
+/** "Download it again", with what it keeps, behind one confirm. Null when it can't be done now. */
+function redoDownload(ctx) {
+	const job = ctx.job;
+	if (!job.rewind?.redo?.includes('download')) return null;
+	const err = h('p', { class: 'warnline', role: 'alert' });
+	const go = h('button', { type: 'button', class: 'btn' }, 'Download it again');
+	go.addEventListener('click', async () => {
+		if (!confirm('Download the video again? The English, the translations and every edit are kept. Only do this if the video itself was wrong or incomplete.')) return;
+		go.disabled = true;
+		try {
+			ctx.setJob((await api('POST', `/jobs/${job.id}/redo`, { what: 'download', keep_edits: true, lines: 'untouched' })).job);
+		} catch (e) {
+			go.disabled = false;
+			err.textContent = say(e);
+		}
+	});
+	return h('div', {}, h('p', { class: 'sub', text: 'Only if the video itself was wrong or cut short. The English, the translations and every edit are kept.' }), go, err);
 }
 
 function progress(root, ctx) {
@@ -120,6 +183,12 @@ function whileYouWait(ctx) {
 	return { el, destroy: () => clearTimeout(timer) };
 }
 
+/** The start and end are still the runner's guess (nobody has set them). */
+function isGuess(job) {
+	const g = job.data?.span_guess;
+	return job.span_start != null && Array.isArray(g) && Math.abs(g[0] - job.span_start) < 0.5 && Math.abs(g[1] - job.span_end) < 0.5;
+}
+
 function span(root, ctx) {
 	const job = ctx.job;
 	const dur = job.duration || 0;
@@ -216,8 +285,9 @@ function span(root, ctx) {
 		if (b <= a) return void (err.textContent = 'The sermon has to end after it starts.');
 		next.disabled = true;
 		try {
-			await api('POST', `/jobs/${job.id}/span`, { start: a, end: b });
+			const r = await api('POST', `/jobs/${job.id}/span`, { start: a, end: b });
 			localStorage.setItem(`hb-span-seen:${job.id}`, '1');
+			ctx.job = r.job; // span_open is cleared: the English step is open now
 			ctx.go(`#/job/${job.id}/english`);
 		} catch (e) {
 			next.disabled = false;
@@ -227,7 +297,7 @@ function span(root, ctx) {
 	});
 
 	root.append(
-		h('section', { class: 'intro' }, h('h1', { text: ctx.job.title }), h('p', { text: 'The English is ready. Check where the sermon starts and ends, then move on.' })),
+		h('section', { class: 'intro' }, h('h1', { text: ctx.job.title }), h('p', { text: job.data?.span_open ? 'Set where the sermon starts and ends again. The whole recording is already written out, so nothing is downloaded or heard again; lines that come into the sermon are translated when you go on.' : 'The English is ready. Check where the sermon starts and ends, then move on.' })),
 		h(
 			'div',
 			{ class: 'cols' },
@@ -237,7 +307,7 @@ function span(root, ctx) {
 				h(
 					'section',
 					{ class: 'panel', 'aria-labelledby': 'ser' },
-					h('div', { class: 'row base' }, h('h2', { id: 'ser', class: 'grow', text: 'The sermon' }), h('span', { class: 'hint', text: job.span_start != null ? 'Our best guess, from the sound' : '' })),
+					h('div', { class: 'row base' }, h('h2', { id: 'ser', class: 'grow', text: 'The sermon' }), h('span', { class: 'hint', text: isGuess(job) ? 'Our best guess, from the sound' : job.span_start != null ? 'As set before' : '' })),
 					h('p', { class: 'sub', text: "From when the pastor takes the stage after the reading, to the amen of the closing prayer. No worship or notices. Play each end to check: it plays a few seconds there." }),
 					h('div', {}, bar, h('div', { class: 'row num hint', style: { justifyContent: 'space-between', marginTop: '8px' } }, h('span', { text: '0:00' }), h('span', { text: fmt(dur) }))),
 					h(

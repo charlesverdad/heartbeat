@@ -848,7 +848,7 @@ export async function advance(db, id, from, body, now) {
 	refusePurged(job);
 	if (job.state !== from) throw new HttpError(409, `job is in ${job.state}`, 'wrong_state');
 	if (from === 'english') {
-		if (job.span_start == null || job.span_end == null || job.span_end <= job.span_start) throw new HttpError(400, 'set where the sermon starts and ends first');
+		if (job.span_start == null || job.span_end == null || job.span_end <= job.span_start || job.data?.span_open) throw new HttpError(400, 'set where the sermon starts and ends first');
 		await setState(db, id, from, 'style', now);
 	} else if (from === 'style') {
 		const style = body.style;
@@ -932,7 +932,9 @@ export async function setSpan(db, id, start, end, now) {
 	end = Number(end);
 	if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) throw new HttpError(400, 'span');
 	const r = await db
-		.prepare(`UPDATE jobs SET span_start = ?, span_end = ?, updated_at = ? WHERE id = ? AND state = 'english' AND (duration IS NULL OR ? <= duration + 1)`)
+		.prepare(
+			`UPDATE jobs SET span_start = ?, span_end = ?, data = json_remove(data, '$.span_open'), updated_at = ? WHERE id = ? AND state = 'english' AND (duration IS NULL OR ? <= duration + 1)`,
+		)
 		.bind(start, end, now, id, end)
 		.run();
 	if (!r.meta.changes) throw new HttpError(409, 'the span can only be set while checking the English, inside the recording');

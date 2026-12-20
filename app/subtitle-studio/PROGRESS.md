@@ -264,3 +264,21 @@ Deploy (Charles's OK): `deploy.sh --secret` (sets AZURE_SPEECH_KEY), then `scrip
 - [x] Change it everywhere: names only, never pre-checked, preview + "Change all n", Undo (also for older replaces), word list Remove on the setup page. Worker tests.
 - [x] A line with no translation no longer fails the job; it waits on the translation check for a person to type it.
 - [x] Translation in parallel: ~200-line parts, 4 in flight; 854 lines x 2 languages 13.2 min -> 2.7 min in the fake-upstream test.
+
+## The step bar is the way back; "Start and end" is its own step (2026-12-20, Opus-5.5; asked for by Charles)
+
+Charles: "a lot of steps are impossible to go back to … video download has to be done if i want to re-trim the start/end".
+On job 3d61fd8b the delivered video was cut 1:15:29-1:44:18 (the runner's guess) and the only way found to re-trim was
+"Download the video again", which also re-ran Whisper and the AI check.
+- [x] Five steps: Video · Start and end · Check the English · Languages and style · Check and send. Every step up to
+      the job's own is a link. A step it has moved past opens `past.js`: what going back keeps (the rewind panel's words)
+      and one "Go back" button; nothing changes until it is pressed.
+- [x] `POST /jobs/:id/back {to:'trim'}`: the job returns to the English check's state with `data.span_open`; the page
+      opens the start/end picker, "Next" on the English is refused until the span is set again (setSpan clears it).
+      Nothing is downloaded or heard again (the whole recording is written out); lines that come into the sermon are
+      translated when the person goes on. Decided by Opus-5.5: re-trim still passes through the English check (new
+      lines there need a look) rather than jumping straight to translating.
+- [x] Step 1 after the fetch shows what was fetched, the current span, "Change the start and end", and "Download it
+      again" (behind a confirm). "Our best guess" shows only while the span is still the guess.
+- [x] Tests: flow +2 (Worker 215 with `--test-concurrency=1`; the parallel run's failures were a missing `npm ci`).
+      Clicked through locally on a copy of job 3d61 (done → back to start and end → 38:50 → English check, 553 lines).

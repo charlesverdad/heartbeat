@@ -32,8 +32,13 @@ function stops(job) {
 }
 
 /** What each choice keeps and redoes, in words. */
-function choices(job) {
+export function choices(job) {
 	const back = {
+		trim: {
+			label: 'Back to the sermon start and end',
+			go: 'Go back',
+			text: `Nothing is downloaded or written out again: the whole recording is already in English. Every edit and translation is kept; lines that come into the sermon are translated when you go on, and you check the English again on the way.${MADE(job)}${stops(job)}`,
+		},
 		english: {
 			label: 'Back to the English check',
 			go: 'Go back',
@@ -98,7 +103,7 @@ export function rewindPanel(el) {
 			const r = await api('POST', `/jobs/${job.id}/${kind}`, body);
 			open = null;
 			busy = false;
-			if (what === 'english' && kind === 'back') localStorage.setItem(`hb-span-seen:${job.id}`, '1');
+			if ((what === 'english' || what === 'trim') && kind === 'back') localStorage.setItem(`hb-span-seen:${job.id}`, '1');
 			ctxRef.setJob(r.job);
 		} catch (e) {
 			busy = false;
