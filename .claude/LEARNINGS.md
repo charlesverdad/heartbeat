@@ -988,3 +988,13 @@ Decided by Opus 5.5, for Charles's request to "only correct a few" lines:
 - **Slides beat the reviewer for name spellings.** The family's own slide spelled a child's name differently from the reviewer's edit; check the contact sheets before burning.
 - **Sensitive services:** when a speaker asks the room not to upload names or locations, keep every name out of `asr_vocab.txt`, the repo and commits (pass them only via `--vocab`), and tell Charles before delivery.
 - The Drive quota loop happened again (3 GiB sent for 1 GB in 10 min) and finished on its own about 17 min in. Give the backup funnel link up front when the deadline is tight.
+
+## Subtitle Studio steps/names deploy, 2026-12-21
+
+- **deploy.sh reads `tofu output`, so a fresh checkout needs `bin/tf -f prod init` in terraform/subtitle-studio first** (it fails with "Backend initialization required"). Init only wires the remote state; it changes nothing in Cloudflare.
+- **Run deploy.sh under direnv and any test that copies `os.environ` sees the real keys.** A failed `assertNotIn(key, os.environ)` prints the whole environment, secrets included. Strip known keys from env copies and assert on a boolean.
+- **In zsh, `W="npx --yes wrangler@…"; $W …` is "command not found"** (no word splitting); write the command out or use an array.
+- **The runner payload only ships DIRS plus `EXTRA` in make_payload.py.** A runner import from elsewhere (for example `public/video/commonwords.js`) must be listed in EXTRA, or the church Mac breaks after the update.
+- **Headless Chrome over CDP for page checks:** call `Emulation.setFocusEmulationEnabled` or blur/visibility handlers never fire. The chrome-devtools MCP can time out on long sessions; a small CDP script is a solid fallback.
+- `sed -i ''` fails here (GNU sed on PATH): use `sed -i`.
+- Runner versions are in D1 `runners` (version, last_seen ms). That is how to check the church Mac took a payload.
