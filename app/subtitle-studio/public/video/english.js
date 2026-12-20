@@ -342,7 +342,15 @@ export async function mountEnglish(root, ctx) {
 	}
 
 	/** Save one English line. A line changed by someone else meanwhile is shown, not overwritten. */
-	async function sendEdit(s, field, text) {
+	// One save at a time per line: typing then tapping a choice must not race on the same base hash.
+	const queue = new Map();
+	function sendEdit(s, field, text) {
+		const run = (queue.get(s.sid) || Promise.resolve()).then(() => sendEditNow(s, field, text));
+		queue.set(s.sid, run.catch(() => {}));
+		return run;
+	}
+	async function sendEditNow(s, field, text) {
+		if (field === 'en' && normText(text) === s.text) return true;
 		try {
 			const r = await api('POST', `/jobs/${id}/edits`, { edits: [{ sid: s.sid, field, text, base_hash: s.hash }] });
 			if (r.conflicts.length) {
