@@ -200,6 +200,7 @@ export async function mountEnglish(root, ctx) {
 	// so the list doesn't jump under the person's finger.
 	const answered = new Set();
 	const drafts = new Map(); // sid -> typed text not saved yet
+	let leaving = false; // the page is being hidden or closed: saves must outlive it (keepalive)
 	const offers = new Map(); // sid -> {find, replace, n}: "change it everywhere" after a pick
 
 	/** The whole-line choices for a line that needs a look: as it is first, then the AI's. */
@@ -272,7 +273,7 @@ export async function mountEnglish(root, ctx) {
 		if (aiFixed(s) && !look) {
 			const back = h('button', { type: 'button', class: 'link' }, 'Put back');
 			back.addEventListener('click', async () => {
-				if (await sendEdit(s, 'en', s.suggest.from)) bump(s);
+				if (await sendEdit(s, 'en', s.suggest.from)) (drafts.delete(s.sid), bump(s));
 				redraw(s.sid);
 			});
 			body.append(h('p', { class: 'aiwas' }, h('span', { class: 'tag fixed', text: 'AI changed' }), ' heard: ', h('s', { text: s.suggest.from }), ' ', back));
@@ -299,9 +300,10 @@ export async function mountEnglish(root, ctx) {
 		answered.add(s.sid);
 		bump(s);
 		const keepAsHeard = () => (dismissed.add(s.sid), localStorage.setItem(`hb-dismissed:${id}`, JSON.stringify([...dismissed])));
-		if (text === s.text) return void (text === s.base && keepAsHeard(), redraw(s.sid));
+		if (text === s.text) return void (drafts.delete(s.sid), text === s.base && keepAsHeard(), redraw(s.sid));
 		const before = s.text;
 		if (await sendEdit(s, 'en', text)) {
+			drafts.delete(s.sid);
 			if (text === s.base) keepAsHeard();
 			const d = smallDiff(before, text);
 			const n = d ? countWord(d.find) : 0;
@@ -364,7 +366,7 @@ export async function mountEnglish(root, ctx) {
 	async function sendEditNow(s, field, text) {
 		if (field === 'en' && normText(text) === s.text) return true;
 		try {
-			const r = await api('POST', `/jobs/${id}/edits`, { edits: [{ sid: s.sid, field, text, base_hash: s.hash }] });
+			const r = await api('POST', `/jobs/${id}/edits`, { edits: [{ sid: s.sid, field, text, base_hash: s.hash }] }, { keepalive: leaving });
 			if (r.conflicts.length) {
 				const cur = r.conflicts[0].current;
 				if (cur) Object.assign(s, { text: cur.text ?? s.text, hash: cur.hash ?? s.hash, kind: cur.kind ?? s.kind });
@@ -374,6 +376,7 @@ export async function mountEnglish(root, ctx) {
 				} catch {
 					// keep what the conflict gave us
 				}
+				drafts.delete(s.sid);
 				notes.set(s.sid, 'Someone else just changed this line. Theirs is shown.');
 				return false;
 			}
@@ -668,8 +671,12 @@ export async function mountEnglish(root, ctx) {
 			if (s && normText(text) && normText(text) !== s.text) commit(s, text);
 		}
 	};
-	const onHide = () => document.visibilityState === 'hidden' && flush();
+	const onHide = () => {
+		leaving = document.visibilityState === 'hidden';
+		if (leaving) flush();
+	};
 	const onLeave = (e) => {
+		leaving = true;
 		flush();
 		if (drafts.size) e.preventDefault();
 	};

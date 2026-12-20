@@ -461,12 +461,18 @@ class Runner:
         jc = self.client.job(jid, epoch)
         job_dir = self.workdir / jid
         job_dir.mkdir(exist_ok=True)
+        # This run owns the job from here (before the stale stage is killed): an older run's cleanup
+        # compares against this token and leaves the job's entries alone once it is not the owner.
+        token = object()
+        with self.lock:
+            if not hasattr(self, "owners"):
+                self.owners = {}
+            self.owners[jid] = token
+            self.active.add(jid)
         kill_stale_stage(job_dir)
         (job_dir / ".done").unlink(missing_ok=True)   # work is under way: hands off the media
         logf = open(job_dir / f"{stage}.log", "ab")
         log.info("job %s: %s (epoch %s)", jid[:8], stage, epoch)
-        with self.lock:
-            self.active.add(jid)
         cmd = [sys.executable, str(HERE / "stages.py"), stage, jid, str(epoch),
                "--base", self.args.base, "--name", self.args.name, "--workdir", str(job_dir)]
         # A 0.6 Worker names the labour as a task: the stage child reads it from task.json (and runs
@@ -509,8 +515,9 @@ class Runner:
                 self.children.discard(child.pid)
                 # A newer run of the same job (resumed and claimed again while this one was being
                 # stopped) owns the job's entries and stage.pid now: leave them to it.
-                mine = self.running.get(jid, (child,))[0] is child
+                mine = self.owners.get(jid) is token
                 if mine:
+                    self.owners.pop(jid, None)
                     self.active.discard(jid)
                     self.running.pop(jid, None)
                     try:

@@ -525,6 +525,8 @@ def _common_words():
                 for blk in re.findall(r"(?:FUNCTION_WORDS = new Set\(\[|COMMON = new Set\(\[)(.*?)\]\)", js, re.S):
                     _COMMON.update(w.lower() for w in re.findall(r'"([^"]+)"', blk))
                 break
+        if not _COMMON:
+            print("names pass: commonwords.js not found; single ordinary words are not refused", file=sys.stderr)
     return _COMMON
 
 

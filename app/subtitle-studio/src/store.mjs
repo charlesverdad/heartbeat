@@ -241,9 +241,9 @@ export async function report(db, id, runner, { epoch, stage, ok, progress, error
 	const merged = { ...job.data, ...(data && typeof data === 'object' ? data : {}) };
 	// data.now is the live line under the bar ("Downloading: 45%"); it ends with the stage.
 	if (ok !== undefined) delete merged.now;
+	else if (merged.now !== undefined) merged.now = activityLines(merged.now)[0] ?? null;
 	// A real failure is not a pause, even when the job was paused once before.
 	if (ok === false) delete merged.paused;
-	else if (merged.now !== undefined) merged.now = activityLines(merged.now)[0] ?? null;
 	// A stage asked to run again (src/rewind.mjs) has used up its cache bypass when it finishes. After
 	// getting the video again, the job returns to the person step it came from.
 	let returnTo = null;
@@ -889,10 +889,9 @@ export async function advance(db, id, from, body, now) {
 		await requireTranslated(db, job);
 		// The state guard is what makes this race-free: an English edit moves the job out of
 		// 'check' in its own batch, so whichever of the two wins, the other changes nothing.
-		const data = { ...job.data, publish_tracks: !!body.publish_tracks };
 		const r = await db
-			.prepare(`UPDATE jobs SET state = 'rendering', render_rev = rev, data = ?, runner = NULL, lease_until = 0, updated_at = ? WHERE id = ? AND state = 'check'`)
-			.bind(JSON.stringify(data), now, id)
+			.prepare(`UPDATE jobs SET state = 'rendering', render_rev = rev, data = json_set(COALESCE(data, '{}'), '$.publish_tracks', json(?)), runner = NULL, lease_until = 0, updated_at = ? WHERE id = ? AND state = 'check'`)
+			.bind(body.publish_tracks ? 'true' : 'false', now, id)
 			.run();
 		if (!r.meta.changes) throw new HttpError(409, 'state changed', 'wrong_state');
 	} else {
