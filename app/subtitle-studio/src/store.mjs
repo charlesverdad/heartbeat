@@ -889,10 +889,49 @@ async function setState(db, id, from, to, now) {
 	if (!r.meta.changes) throw new HttpError(409, 'state changed', 'wrong_state');
 }
 
+/**
+ * Pause: the machine stage stops now and waits for Resume. The job sits as failed with data.paused
+ * (so every page and list that knows "stopped" works unchanged), the runner and lease are cleared
+ * and the epoch goes up, so the running stage loses its lease at its next renew or write. Nothing
+ * done so far is thrown away; Resume starts the same stage again (the runner's cache keeps its files).
+ */
+export async function pause(db, id, by, now) {
+	const job = await getJob(db, id);
+	refusePurged(job);
+	if (!MACHINE.includes(job.state)) throw new HttpError(409, 'only work in progress can be paused', 'wrong_state');
+	const data = { ...job.data, paused: { at: now, by } };
+	const r = await db
+		.prepare(
+			`UPDATE jobs SET state = 'failed', failed_stage = state, error = 'Paused', runner = NULL, lease_until = 0, epoch = epoch + 1, progress = NULL, data = ?, updated_at = ?
+			 WHERE id = ? AND state = ? AND epoch = ?`,
+		)
+		.bind(JSON.stringify(data), now, id, job.state, job.epoch)
+		.run();
+	if (!r.meta.changes) throw new HttpError(409, 'state changed', 'wrong_state');
+	await addActivity(db, id, job.state, `Paused (by ${by}).`, now);
+	return getJob(db, id);
+}
+
+/** Resume a paused job: the stage it was paused in starts again. */
+export async function resume(db, id, by, now) {
+	const job = await getJob(db, id);
+	refusePurged(job);
+	if (job.state !== 'failed' || !job.data?.paused || !MACHINE.includes(job.failed_stage)) throw new HttpError(409, 'this video is not paused', 'wrong_state');
+	const { paused, ...data } = job.data;
+	const r = await db
+		.prepare(`UPDATE jobs SET state = failed_stage, failed_stage = NULL, error = NULL, runner = NULL, lease_until = 0, data = ?, updated_at = ? WHERE id = ? AND state = 'failed' AND epoch = ?`)
+		.bind(JSON.stringify(data), now, id, job.epoch)
+		.run();
+	if (!r.meta.changes) throw new HttpError(409, 'state changed', 'wrong_state');
+	await addActivity(db, id, job.failed_stage, `Resumed (by ${by}).`, now);
+	return getJob(db, id);
+}
+
 export async function retry(db, id, now) {
 	const job = await getJob(db, id);
 	refusePurged(job);
 	if (job.state !== 'failed' || !MACHINE.includes(job.failed_stage)) throw new HttpError(409, 'only a failed job can be retried');
+	if (job.data?.paused) return resume(db, id, 'retry', now);
 	// A failed render usually means the text is the problem: go back to checking, so a person
 	// can fix it and Send again, instead of rendering the same text into the same failure.
 	if (job.failed_stage === 'rendering') {

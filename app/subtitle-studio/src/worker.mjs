@@ -272,6 +272,12 @@ async function pageApi(request, env, path, who, now) {
 		const opts = { keep_edits: body.keep_edits === true, lines: body.lines === 'all' ? 'all' : 'untouched' };
 		return json({ job: S.publicJob(await RW.redo(db, r[1], String(body.what), opts, now), now) });
 	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/pause$/)) && method === 'POST') {
+		return json({ job: S.publicJob(await S.pause(db, r[1], who.email, now), now) });
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/resume$/)) && method === 'POST') {
+		return json({ job: S.publicJob(await S.resume(db, r[1], who.email, now), now) });
+	}
 	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/retry$/)) && method === 'POST') {
 		return json({ job: S.publicJob(await S.retry(db, r[1], now)) });
 	}
@@ -564,6 +570,13 @@ async function runnerApi(request, env, path, now, ctx) {
 		return json({ ok: true, min_version: env.MIN_RUNNER_VERSION || null, payload });
 	}
 	if (path.startsWith('/payload/') && method === 'GET') return PAYLOAD.archive(env, decodeURIComponent(path.slice('/payload/'.length)));
+	// The Mac app's Pause / Resume for the job it is working on (same rules as the page's).
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/pause$/)) && method === 'POST') {
+		return json({ job: S.publicJob(await S.pause(db, r[1], `the church computer (${runner.name})`, now), now) });
+	}
+	if ((r = m(path, /^\/jobs\/([0-9a-f]{32})\/resume$/)) && method === 'POST') {
+		return json({ job: S.publicJob(await S.resume(db, r[1], `the church computer (${runner.name})`, now), now) });
+	}
 	if (path === '/self' && method === 'GET') {
 	// The installer's "is it online yet": the runner's own row, read with its own key.
 	const me = await db.prepare('SELECT name, version, last_seen FROM runners WHERE name = ?').bind(runner.name).first();

@@ -1056,3 +1056,37 @@ test('a line the model never translated: translating still finishes, Send waits,
 	assert.equal(s.find((x) => x.sid === 's0003').tr.zh.text, '對吧？');
 	assert.equal((await call('POST', `/api/jobs/${id}/advance`, { from: 'check' })).status, 200);
 });
+
+// ---------------------------------------------------------------- pause and resume (2026-12-20)
+
+test('pause stops the running stage at once; resume starts the same stage again', async () => {
+	const { env, call } = await setup();
+	const { id, epoch } = await toRendering(call);
+	const p = await call('POST', `/api/jobs/${id}/pause`);
+	assert.equal(p.status, 200, JSON.stringify(p.body));
+	assert.equal(p.body.job.state, 'failed');
+	assert.equal(p.body.job.failed_stage, 'rendering');
+	assert.ok(p.body.job.data.paused);
+	assert.equal((await call('POST', `/api/runner/jobs/${id}/renew`, { epoch }, { runner: 'mini' })).status, 409, 'the running stage loses its lease');
+	assert.equal((await call('POST', `/api/jobs/${id}/pause`)).status, 409, 'already paused');
+	const r = await call('POST', `/api/jobs/${id}/resume`);
+	assert.equal(r.body.job.state, 'rendering', 'a paused render resumes rendering (not the check, as a failed one would)');
+	assert.equal(r.body.job.data.paused, undefined);
+	assert.equal((await call('POST', `/api/jobs/${id}/resume`)).status, 409);
+	const { results } = await env.DB.prepare('SELECT text FROM job_activity WHERE job = ?').bind(id).all();
+	assert.ok(results.some((x) => x.text.startsWith('Paused (by')));
+	assert.ok(results.some((x) => x.text.startsWith('Resumed (by')));
+});
+
+test('the church computer can pause and resume too; a person step cannot be paused', async () => {
+	const { call } = await setup();
+	const id = await toEnglish(call);
+	assert.equal((await call('POST', `/api/jobs/${id}/pause`)).status, 409, 'nothing is running at the English check');
+	await call('POST', `/api/jobs/${id}/advance`, { from: 'english' });
+	await call('POST', `/api/jobs/${id}/advance`, { from: 'style', style: STYLE });
+	const p = await call('POST', `/api/runner/jobs/${id}/pause`, {}, { runner: 'mini' });
+	assert.equal(p.status, 200, JSON.stringify(p.body));
+	assert.equal(p.body.job.failed_stage, 'translating');
+	assert.equal((await call('POST', `/api/runner/jobs/${id}/resume`, {}, { runner: 'mini' })).body.job.state, 'translating');
+	assert.equal((await call('POST', `/api/runner/jobs/${id}/pause`, {})).status, 401, 'needs a runner key');
+});
