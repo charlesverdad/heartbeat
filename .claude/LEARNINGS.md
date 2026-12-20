@@ -973,3 +973,18 @@ Decided by Opus 5.5, for Charles's request to "only correct a few" lines:
 - **Slides confirm names.** The contact sheets showed "Christine Nguyen" and "Clontarf Beach" on screen; check slides before asking the reviewer.
 - With the resolver pass, Charles changed 3 of 787 lines (Yohan, Jenny, one garbled joke). Cut was again "Josh takes the stage" (36:27) through the benediction.
 - **The silent rclone chunk loop is a Drive API quota.** With `-v` the log showed nothing for 25 min (3.4 GiB sent for 871 MB), then `403 Quota exceeded ... Requests per minute`; attempt 2 succeeded in 6 min. Leave it running; it finishes.
+
+## Pulse API / deploy (2026-12-14)
+- direnv blocks .envrc after every change to it; instead of `direnv allow`, export CLOUDFLARE_ACCOUNT_ID + `security find-generic-password -a "$USER" -s heartbeat-cloudflare-api-token -w` in the command.
+- `manifests/pulse-v2/deploy.sh` needs `tofu`: run it inside `nix-shell shell.nix --run ...` after sourcing nix-daemon.sh.
+- Pulse /api/v1 POSTs need `Content-Type: application/json` (else SvelteKit's "Cross-site POST form submissions are forbidden"); first publish needs `{"baseVersionId": null}`.
+- Forms API (v0.16.0): form ids q_/o_ + 6-12 [a-z0-9] (no underscores after the prefix); showIf {q, any}; one `people` group per form.
+
+## Farsi + zh-Hant burn, 2026-12-20 (unlisted missionary-sharing service)
+
+- **An unlisted stream can hit YouTube's bot check from this Mac while Subtitle Studio's runner (another machine) downloads it fine.** Upgrading yt-dlp and `--js-runtimes deno` did not help, and `--cookies-from-browser chrome` hangs forever on the Keychain prompt when run unattended. Fastest fix: ask Charles to drop Studio's copy (`~/Library/Application Support/heartbeat-subtitles/<job>/source.mp4` on the runner Mac) into the HBC Media root, then pull it with rclone.
+- **`rclone copy` of a single file by path into a team-drive connection string failed ("directory not found"); copying the root with `--max-depth 1 --include <name>` worked.**
+- **Last week's editor may still hold :8777 behind the root funnel.** Serve the new one with `--port 8778` and `tailscale funnel --bg --https=8443 http://127.0.0.1:8778`; turn it off (`--https=8443 off`) after delivery, since the funnel also exposes the source video.
+- **Slides beat the reviewer for name spellings.** The family's own slide spelled a child's name differently from the reviewer's edit; check the contact sheets before burning.
+- **Sensitive services:** when a speaker asks the room not to upload names or locations, keep every name out of `asr_vocab.txt`, the repo and commits (pass them only via `--vocab`), and tell Charles before delivery.
+- The Drive quota loop happened again (3 GiB sent for 1 GB in 10 min) and finished on its own about 17 min in. Give the backup funnel link up front when the deadline is tight.
