@@ -4,6 +4,7 @@
 import { api, say, artifact } from './api.js';
 import { h, icon, fmt, fmtLong, parseTime, progressBar, setProgress, runnerNote, failedCard, STATE_WORDS, workLog, wholeJob, machineLoader, pauseControl } from './ui.js';
 import { redoButton } from './rewind.js';
+import { notesBox } from './notes.js';
 import { createPlayer } from './player.js';
 import { createStyleEditor } from './look.js';
 
@@ -71,12 +72,14 @@ function progress(root, ctx) {
 	const spin = machineLoader();
 	const pause = pauseControl(ctx);
 	const meanwhile = whileYouWait(ctx);
+	const names = h('section', { class: 'panel' }, notesBox({ job: ctx.job }));
 
 	function draw() {
 		const job = ctx.job;
 		spin.update(job);
 		pause.update();
 		meanwhile.el.hidden = job.state === 'failed' || job.state === 'uploading';
+		names.hidden = meanwhile.el.hidden || job.state === 'resolving';
 		const failed = job.state === 'failed';
 		const state = failed ? job.failed_stage : job.state;
 		const at = Math.max(0, PRE.findIndex((s) => s[0] === state));
@@ -117,7 +120,7 @@ function progress(root, ctx) {
 			h('h1', { text: ctx.job.title }),
 			h('p', { text: 'You can close this page. It keeps going.' }),
 		),
-		h('div', { class: 'cols' }, h('div', { class: 'main' }, h('section', { class: 'panel', 'aria-live': 'polite' }, h('div', { class: 'workhead' }, spin.el, head), sub, bar, log.live, stages, log.heard, note, fail, pause.el), log.box, meanwhile.el)),
+		h('div', { class: 'cols' }, h('div', { class: 'main' }, h('section', { class: 'panel', 'aria-live': 'polite' }, h('div', { class: 'workhead' }, spin.el, head), sub, bar, log.live, stages, log.heard, note, fail, pause.el), log.box, names, meanwhile.el)),
 	);
 	draw();
 	return { update: draw, destroy: meanwhile.destroy };

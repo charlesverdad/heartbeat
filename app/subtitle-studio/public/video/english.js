@@ -5,6 +5,7 @@ import { h, icon, fmt, toast } from './ui.js';
 import { createPlayer } from './player.js';
 import { mayChangeEverywhere, MAX_EVERYWHERE } from './commonwords.js';
 import { redoButton } from './rewind.js';
+import { notesBox } from './notes.js';
 
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // Same word rule as the Worker's "change it everywhere".
@@ -166,8 +167,9 @@ export async function mountEnglish(root, ctx) {
 	const SHOWN = { look: needsLook, ai: aiFixed };
 	const suggestionOf = (s) => {
 		const g = s.suggest || {};
-		if (typeof g.suggest === 'string' && g.suggest.trim() && g.suggest.trim() !== s.text.trim()) return g.suggest.trim();
-		if (g.to && g.words?.[0]) return s.text.replace(wordRe(g.words[0]), g.to);
+		const from = s.base ?? s.text;
+		if (typeof g.suggest === 'string' && g.suggest.trim() && g.suggest.trim() !== from.trim()) return g.suggest.trim();
+		if (g.to && g.words?.[0]) return from.replace(wordRe(g.words[0]), g.to);
 		return null;
 	};
 	const countWord = (find) => sentences.reduce((n, s) => n + (s.kind === 'speech' ? (s.text.match(wordRe(find)) || []).length : 0), 0);
@@ -613,6 +615,7 @@ export async function mountEnglish(root, ctx) {
 				{ style: { position: 'sticky', top: '24px' } },
 				h('section', { class: 'well', 'aria-labelledby': 'ev' }, h('h2', { id: 'ev', text: 'Changed everywhere' }), fixesBox),
 				err,
+				h('section', { class: 'well' }, notesBox({ job: ctx.job })),
 				again,
 				h('p', {}, redoButton(ctx, 'english', 'Write out the English again') || ''),
 			),

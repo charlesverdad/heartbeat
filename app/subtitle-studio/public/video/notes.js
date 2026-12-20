@@ -13,7 +13,7 @@ export const NOTES_MAX = 1000;
 export function notesBox(ctx) {
 	const job = ctx.job;
 	const id = `notes-${job.id}`;
-	const ta = h('textarea', { id, class: 'notes-text', rows: 3, maxlength: NOTES_MAX, placeholder: 'Speakers: ...' });
+	const ta = h('textarea', { id, class: 'notes-text', rows: 3, maxlength: NOTES_MAX, placeholder: 'Who is speaking, and names they mention' });
 	ta.value = job.data?.notes || '';
 	const save = h('button', { type: 'button', class: 'btn small' }, 'Save');
 	const status = h('span', { class: 'hint', role: 'status' });
@@ -32,8 +32,9 @@ export function notesBox(ctx) {
 			const r = await api('PUT', `/jobs/${job.id}/notes`, { notes: ta.value });
 			saved = r.job?.data?.notes || '';
 			ta.value = saved;
-			status.textContent = 'Saved. The AI check will use it next time it runs.';
+			status.textContent = 'Saved.';
 			if (ctx.setJob) ctx.setJob(r.job);
+			else if (r.job?.data) ctx.job.data = r.job.data;
 		} catch (e) {
 			toast(say(e), true);
 		}
@@ -42,7 +43,7 @@ export function notesBox(ctx) {
 	return h(
 		'div',
 		{ class: 'notes-box' },
-		h('label', { for: id, class: 'notes-label', text: 'Names the AI should know (speakers, people and places mentioned)' }),
+		h('label', { for: id, class: 'notes-label', text: 'Names in this video' }),
 		ta,
 		h('div', { class: 'row' }, save, status),
 	);
