@@ -381,3 +381,25 @@ mark.chg { background: #fde9a8; border-radius: 4px; padding: 0 2px; font-weight:
 .stepnav .btn { width: auto; flex: 0 0 auto; min-width: 140px; justify-content: center; }
 .stepnav .btn svg { width: 18px; height: 18px; }
 @media (max-width: 900px) { .stepnav { padding: 16px 20px 48px; } .stepnav .btn { min-width: 0; } }
+
+/* ---------- Check the English: lines you type into, choices you tap (2026-12-20) */
+.line { grid-template-columns: 84px minmax(0, 1fr) auto; }
+.line .play { width: auto; height: 36px; padding: 0 12px 0 10px; border-radius: 999px; display: inline-flex; gap: 6px; align-items: center; justify-self: start; }
+.line .play .time { padding-top: 0; color: var(--ink); font-size: 13px; }
+.linebox { font: inherit; font-size: 17px; line-height: 1.5; width: 100%; resize: none; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; background: #fff; color: var(--ink); }
+.linebox:focus { outline: none; border-color: var(--ink); box-shadow: 0 0 0 3px rgba(0, 0, 0, 0.08); }
+.line .why { margin: 8px 0 4px; font-size: 14px; color: var(--text-2, #555); }
+.opts { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.pick { display: flex; align-items: flex-start; gap: 10px; text-align: left; font: inherit; font-size: 16px; line-height: 1.45; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: #fff; cursor: pointer; color: var(--ink); }
+.pick:hover { border-color: var(--ink); }
+.pick .dot { flex: none; width: 18px; height: 18px; box-sizing: border-box; margin-top: 3px; border-radius: 50%; border: 2px solid var(--line-strong, #bbb); }
+.pick.on { border-color: #1f7a3a; background: #eef8f0; }
+.pick.on .dot { border-color: #1f7a3a; background: radial-gradient(circle, #1f7a3a 45%, transparent 50%); }
+.pick .txt { flex: 1; }
+.pick.keep { color: var(--text-2, #555); font-size: 15px; padding: 8px 12px; border-style: dashed; }
+.pick mark.chg { background: #fff1a8; color: inherit; border-radius: 3px; padding: 0 2px; }
+.aiwas { margin: 6px 0 0; font-size: 14px; color: var(--text-3); }
+.aiwas s { color: var(--text-2, #555); }
+.skipline { margin: 6px 0; color: var(--text-3); display: flex; gap: 12px; align-items: baseline; }
+.link.quiet { color: var(--text-3); font-size: 13px; }
+@media (max-width: 900px) { .line { grid-template-columns: 1fr; } .line .tags { grid-column: 1; } }
