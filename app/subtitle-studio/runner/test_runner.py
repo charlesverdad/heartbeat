@@ -1227,12 +1227,14 @@ class WorkerProviderWiring(unittest.TestCase):
     """SUBS_PROVIDER=worker (the default): the runner holds no AI key; the Worker meters the budget."""
 
     def test_the_default_provider_is_worker_and_needs_no_keychain_key(self):
-        env = {k: v for k, v in os.environ.items() if k != "SUBS_PROVIDER"}
+        # Leave out keys a developer's shell may hold (direnv), and never print the environment on failure.
+        env = {k: v for k, v in os.environ.items() if k not in ("SUBS_PROVIDER", "AZURE_OPENAI_KEY", "ANTHROPIC_API_KEY")}
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(subprocess, "run", side_effect=AssertionError("keychain read")):
             stages.secrets_into_env()
             prov = stages.provider(mock.Mock(llm=lambda body: {}))
+            leaked = "AZURE_OPENAI_KEY" in os.environ
         self.assertEqual(prov.name, "worker")
-        self.assertNotIn("AZURE_OPENAI_KEY", os.environ)
+        self.assertFalse(leaked, "secrets_into_env put AZURE_OPENAI_KEY in the environment")
 
     def test_local_providers_still_read_their_key(self):
         with mock.patch.dict(os.environ, {"SUBS_PROVIDER": "azure"}, clear=False), \
