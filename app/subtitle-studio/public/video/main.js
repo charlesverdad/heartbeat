@@ -133,7 +133,7 @@ function drawNav() {
 		next = h('button', { type: 'button', class: 'btn' }, 'Next', icon('arrow', 18));
 		next.addEventListener('click', () => goTo(editable(job, STEP_IDS[i + 1]) ? STEP_IDS[i + 1] : STEP_IDS[home]));
 	}
-	navEl.hidden = false;
+	navEl.hidden = i === 0 && !next;
 	navEl.replaceChildren(prev, next || h('span'));
 }
 

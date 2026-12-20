@@ -60,6 +60,109 @@ function fetched(root, ctx) {
 	return { update: draw };
 }
 
+function progress(root, ctx) {
+	const bar = progressBar(null);
+	const log = workLog(ctx);
+	const stages = h('ol', { class: 'stages', 'aria-label': 'Progress' });
+	const note = h('div');
+	const head = h('h2');
+	const sub = h('p', { class: 'sub' });
+	const fail = h('div');
+	const spin = machineLoader();
+	const pause = pauseControl(ctx);
+	const meanwhile = whileYouWait(ctx);
+
+	function draw() {
+		const job = ctx.job;
+		spin.update(job);
+		pause.update();
+		meanwhile.el.hidden = job.state === 'failed' || job.state === 'uploading';
+		const failed = job.state === 'failed';
+		const state = failed ? job.failed_stage : job.state;
+		const at = Math.max(0, PRE.findIndex((s) => s[0] === state));
+		stages.replaceChildren(
+			...PRE.map(([id, label], i) =>
+				h('li', { class: i < at ? 'done' : i === at && !failed ? 'now' : '' }, h('span', { class: 'mk', text: i < at ? '✓' : '' }), label),
+			),
+		);
+		if (job.state === 'uploading') {
+			head.textContent = 'Uploading…';
+			sub.textContent = 'The upload stopped. Start it again from the first page.';
+		} else {
+			head.textContent = failed ? (job.data?.paused ? 'Paused' : 'Stopped') : STATE_WORDS[job.state] || 'Working';
+			sub.textContent = failed ? '' : PRE[at]?.[2] || '';
+		}
+		setProgress(bar, failed ? 0 : wholeJob(job));
+		bar.hidden = failed;
+		note.replaceChildren(runnerNote(job, ctx.online, ctx.lowDisk) || '');
+		log.update();
+		fail.replaceChildren(
+			failed
+				? failedCard(job, async (btn) => {
+						btn.disabled = true;
+						try {
+							ctx.setJob((await api('POST', `/jobs/${job.id}/retry`)).job);
+						} catch (e) {
+							btn.disabled = false;
+							fail.append(h('p', { class: 'warnline', role: 'alert', text: say(e) }));
+						}
+					})
+				: '',
+		);
+	}
+	root.append(
+		h(
+			'section',
+			{ class: 'intro' },
+			h('h1', { text: ctx.job.title }),
+			h('p', { text: 'You can close this page. It keeps going.' }),
+		),
+		h('div', { class: 'cols' }, h('div', { class: 'main' }, h('section', { class: 'panel', 'aria-live': 'polite' }, h('div', { class: 'workhead' }, spin.el, head), sub, bar, log.live, stages, log.heard, note, fail, pause.el), log.box, meanwhile.el)),
+	);
+	draw();
+	return { update: draw, destroy: meanwhile.destroy };
+}
+
+/**
+ * "While you wait": the languages and the subtitle look can be chosen while the computer works.
+ * Each change is kept on the website (PUT /choices); the style step opens with it, and translating
+ * and the video use whatever was chosen last.
+ */
+function whileYouWait(ctx) {
+	const job = ctx.job;
+	const saved = h('p', { class: 'hint saved', 'aria-live': 'polite' });
+	let timer = null;
+	let seq = 0;
+	const save = () => {
+		clearTimeout(timer);
+		saved.textContent = '';
+		timer = setTimeout(async () => {
+			const my = ++seq;
+			try {
+				const r = await api('PUT', `/jobs/${job.id}/choices`, { style: ed.getStyle() });
+				if (my !== seq) return;
+				ctx.job.style = r.job.style;
+				ctx.job.langs = r.job.langs;
+				saved.textContent = 'Saved.';
+			} catch (e) {
+				if (my === seq) saved.textContent = say(e);
+			}
+		}, 700);
+	};
+	const ed = createStyleEditor({ job, style: job.style, onChange: save });
+	const el = h(
+		'section',
+		{ class: 'panel meanwhile', 'aria-labelledby': 'meanwhile' },
+		h('h2', { id: 'meanwhile', text: 'While you wait: languages and style' }),
+		ed.preview,
+		h('section', { 'aria-labelledby': 'lg' }, h('h2', { id: 'lg', text: 'Languages', style: { marginBottom: '12px' } }), ed.langs),
+		ed.cards,
+		ed.presets,
+		saved,
+	);
+	return { el, destroy: () => clearTimeout(timer) };
+}
+
 /** The start and end are still the runner's guess (nobody has set them). */
 function isGuess(job) {
 	const g = job.data?.span_guess;
