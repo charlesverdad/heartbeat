@@ -415,7 +415,7 @@ the NAMES in it that the recogniser got wrong. Names are the commonest and costl
 names, full names), places, the church, ministries, Bible people and places, and any unusual proper word.
 
 For every name that is spoken in this service, give its right spelling and EVERY way the transcript
-misheard it (each variant exactly as it appears in the lines: "Hanky", "Han Kyu", "Hunky's" ...). Use the
+misheard it (each variant exactly as it appears in the lines: "Zorbow", "Zor Bo", "Zorbow's" ...). Use the
 whole transcript: a name introduced or spelled out in one place tells you what a garbled copy elsewhere was.
 A sound-alike of a known name or of a name in "This service" is a mishearing. Keep the spelling of the
 known names and "This service" EXACTLY as written there, case included. Do not list a name the recogniser
@@ -424,7 +424,9 @@ spelled right everywhere. Do not list ordinary words used as words.
 `always` is true ONLY when the heard form can be nothing else in this sermon, so it may be replaced on
 every line without looking (a made-up sound-alike such as "Harpik" for "Heartbeat"). It is false when the
 heard form might be a real, different word or person ("Justin" might really be Justin), or it depends on
-the sentence. When unsure, false.
+the sentence. When unsure, false. Decide per variant, not per name: put the invented, unlikely spellings
+("Zorbow", "Zor Bo", "Zorbooo") in one entry with always true, and the variants that could be a real different
+word or person in a second entry for the same name with always false.
 
 Reply with ONLY this JSON, no prose and no code fence:
 {"names": [{"right": "<right spelling>", "heard": ["<variant>", "..."], "always": true, "why": "<short>"}]}
@@ -458,8 +460,9 @@ def _clean_names(obj):
         if not isinstance(n, dict) or not isinstance(n.get("right"), str) or not n["right"].strip():
             continue
         right = n["right"].strip()[:60]
-        heard = [h.strip()[:60] for h in n.get("heard") or [] if isinstance(h, str) and h.strip()
-                 and h.strip() != right]
+        # "Zorbow's" is the variant "Zorbow" with its possessive: replace the stem, keep the 's on the line.
+        heard = [re.sub(r"['\u2019]s$", "", h.strip())[:60] for h in n.get("heard") or [] if isinstance(h, str) and h.strip()]
+        heard = [h for h in heard if h and h != right]
         if heard:
             out.append({"right": right, "heard": list(dict.fromkeys(heard)),
                         "always": n.get("always") is True, "why": str(n.get("why", ""))[:200]})
@@ -492,7 +495,7 @@ def _variant_re(heard):
 
 def apply_names(text, names):
     """Replace every `always` heard form in `text` with its right spelling: whole words only (a possessive
-    's is kept), multi-word forms allowed ("Han Kyu"), any case ("HANKY" -> "HANQ"). A heard form that is
+    's is kept), multi-word forms allowed ("Zor Bo"), any case ("ZORBOW" -> "ZORBO"). A heard form that is
     itself the right spelling of another name is never replaced. Returns the new text."""
     rights = {n["right"].lower() for n in names or []}
     for n in names or []:

@@ -1500,7 +1500,7 @@ def test_provider():
                 self.seen.append((system, user))
                 if isinstance(self.reply, Exception): raise self.reply
                 return self.reply
-        np_ = NamesP(json.dumps({"names": [{"right": "Zorbo", "heard": ["Zorbow", " Zor Bo ", "Zorbo", 7], "always": True, "why": "speaker"},
+        np_ = NamesP(json.dumps({"names": [{"right": "Zorbo", "heard": ["Zorbow", " Zor Bo ", "Zorbo", 7, "Zorbow's"], "always": True, "why": "speaker"},
                                            {"right": "Quillan", "heard": []}, {"right": "", "heard": ["x"]}, "junk"]}))
         got = P.names(np_, nl, ["Heartbeat Church"], P.service_block("Sunday Zorbo", "Speakers: Zorbo"))
         check("names: one call, parsed and cleaned", len(np_.seen) == 1 and got == [{"right": "Zorbo", "heard": ["Zorbow", "Zor Bo"], "always": True, "why": "speaker"}], got)

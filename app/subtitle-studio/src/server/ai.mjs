@@ -133,7 +133,7 @@ the NAMES in it that the recogniser got wrong. Names are the commonest and costl
 names, full names), places, the church, ministries, Bible people and places, and any unusual proper word.
 
 For every name that is spoken in this service, give its right spelling and EVERY way the transcript
-misheard it (each variant exactly as it appears in the lines: "Hanky", "Han Kyu", "Hunky's" ...). Use the
+misheard it (each variant exactly as it appears in the lines: "Zorbow", "Zor Bo", "Zorbow's" ...). Use the
 whole transcript: a name introduced or spelled out in one place tells you what a garbled copy elsewhere was.
 A sound-alike of a known name or of a name in "This service" is a mishearing. Keep the spelling of the
 known names and "This service" EXACTLY as written there, case included. Do not list a name the recogniser
@@ -142,7 +142,9 @@ spelled right everywhere. Do not list ordinary words used as words.
 \`always\` is true ONLY when the heard form can be nothing else in this sermon, so it may be replaced on
 every line without looking (a made-up sound-alike such as "Harpik" for "Heartbeat"). It is false when the
 heard form might be a real, different word or person ("Justin" might really be Justin), or it depends on
-the sentence. When unsure, false.
+the sentence. When unsure, false. Decide per variant, not per name: put the invented, unlikely spellings
+("Zorbow", "Zor Bo", "Zorbooo") in one entry with always true, and the variants that could be a real different
+word or person in a second entry for the same name with always false.
 
 Reply with ONLY this JSON, no prose and no code fence:
 {"names": [{"right": "<right spelling>", "heard": ["<variant>", "..."], "always": true, "why": "<short>"}]}
@@ -176,7 +178,7 @@ function cleanNames(obj) {
 	for (const n of Array.isArray(obj.names) ? obj.names : []) {
 		if (!isObj(n) || typeof n.right !== 'string' || !n.right.trim()) continue;
 		const right = n.right.trim().slice(0, 60);
-		const heard = uniq((Array.isArray(n.heard) ? n.heard : []).filter((h) => typeof h === 'string' && h.trim()).map((h) => h.trim().slice(0, 60)).filter((h) => h !== right));
+		const heard = uniq((Array.isArray(n.heard) ? n.heard : []).filter((h) => typeof h === 'string' && h.trim()).map((h) => h.trim().replace(/['\u2019]s$/, '').slice(0, 60)).filter((h) => h && h !== right)); // a possessive form is its stem plus the possessive
 		if (heard.length) out.push({ right, heard, always: n.always === true, why: String(n.why ?? '').slice(0, 200) });
 	}
 	return out;
@@ -200,7 +202,7 @@ const escapeRe = (w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /**
  * Replace every `always` heard form in `text` with its right spelling: whole words only (a possessive 's is
- * kept), multi-word forms allowed ("Han Kyu"), any case ("HANKY" -> "HANQ"). A heard form that is itself the
+ * kept), multi-word forms allowed ("Zor Bo"), any case ("ZORBOW" -> "ZORBO"). A heard form that is itself the
  * right spelling of another name is never replaced. Mirrors provider.py apply_names().
  */
 export function applyNames(text, names) {

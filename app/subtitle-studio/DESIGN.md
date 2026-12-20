@@ -722,6 +722,14 @@ with the resolver brief, about 30 need a person.
   (English check only: `POST /jobs/:id/recheck`) sends the job back to resolving; lines a person changed are
   left alone (the runner skips lines whose text is no longer their base), open suggestions are replaced.
 
+### Names pass (2026-12-20)
+
+Before the per-part resolver, one call reads the whole transcript with the job title and the person's notes
+(`job.data.notes`, `PUT /jobs/:id/notes`) and lists the names and every way they were misheard. The list goes
+into every part's prompt; `always:true` variants are also replaced by code (whole words, possessives, case) as
+ordinary AI fixes, and such name-only fixes are exempt from the changed-words cap. A failed names call is
+skipped, never the job. See PROGRESS.md for the eval.
+
 ### Streamed AI calls
 
 The Worker asks Azure (v1 API: `/openai/v1/chat/completions`, the deployment as `model`; a dated

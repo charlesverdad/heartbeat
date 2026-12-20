@@ -21,7 +21,7 @@ const L = [{ sid: 's0001', start: 1, text: 'Zorbow is here.' }, { sid: 's0002', 
 
 test('names: one call over the whole transcript; prompt carries vocab and service; reply is parsed and cleaned', async () => {
 	const o = seq([JSON.stringify({ names: [
-		{ right: 'Zorbo', heard: ['Zorbow', ' Zor Bo ', 'Zorbo', 7], always: true, why: 'speaker' },
+		{ right: 'Zorbo', heard: ['Zorbow', ' Zor Bo ', 'Zorbo', 7, "Zorbow's"], always: true, why: 'speaker' },
 		{ right: 'Quillan', heard: [], always: true },
 		{ right: '', heard: ['x'] }, 'junk'] })]);
 	const got = await names(o.complete, L, ['Heartbeat Church'], serviceBlock('Sunday Zorbo', 'Speakers: Zorbo'));
