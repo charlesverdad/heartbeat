@@ -973,3 +973,38 @@ Decided by Opus 5.5, for Charles's request to "only correct a few" lines:
 - **Slides confirm names.** The contact sheets showed "Christine Nguyen" and "Clontarf Beach" on screen; check slides before asking the reviewer.
 - With the resolver pass, Charles changed 3 of 787 lines (Yohan, Jenny, one garbled joke). Cut was again "Josh takes the stage" (36:27) through the benediction.
 - **The silent rclone chunk loop is a Drive API quota.** With `-v` the log showed nothing for 25 min (3.4 GiB sent for 871 MB), then `403 Quota exceeded ... Requests per minute`; attempt 2 succeeded in 6 min. Leave it running; it finishes.
+
+## Josh quote catalogue (2026-12-23 extension)
+
+- **Quote IDs come from the order of the `mining/batch*.jsonl` files, which are sorted as text.** A file called `batch10.jsonl` sorts between batch1 and batch2 and renumbers every quote after it. Name new files `batch9b`, `batch9c` and so on, or zero-pad. Diff the IDs against the previous `catalog.json` after every rebuild.
+- **A sermon can repeat its opening words** (a rhetorical question asked twice, 8 Nov at 01:05 and 01:16). `build_catalog.py` now breaks a tie between equally good starts by how well the quote's closing words match.
+- **A garden pre-record has no stream timestamps.** Shift its markers by the offset found with audio cross-correlation (+2469 s on 22 Nov) into a `-stream-timed.txt` file, so catalogue links open at the right moment.
+
+## Year-in-review video pipeline (2026-12-23, youtube/year-in-review/)
+
+- **Read Google Photos zips in place.** The disk had about 6 GB free against 11 GB of zips. `tools/contact_sheets.py` streams one zip member at a time (extract to a temp file, thumbnail, delete), and `extract_media.py` pulls out only the files a timeline references.
+- **Google Photos exports drop GPS from most photos, but phone videos keep it.** The Churchmates zip still had GPS on 366 of 435 items. Merrylands is at -33.8266, 150.981.
+- **Visual triage of 675 items:** one Sonnet agent reading labelled 6×5 contact sheets into tags.jsonl took about 3.5 minutes. Spot-check its picks with `tools/refsheet.py` before trusting them: it mislabelled a camp prayer station as Practicing the Way.
+- **Voice-over lines:** `fetch_vo.py` downloads a short audio slice per line, aligns it with Whisper word timestamps, and trims to `first`…`last` phrases. Use `last_occ: "first"` when the closing phrase repeats ("full life in Christ"). The saved word timings drive the on-screen captions.
+- **QA the mix by transcribing it.** Lines Whisper can't hear under a sung chorus were also hard for people to hear. A -12 dB duck was not enough under Goodness of God's full chorus; use -15 dB plus `music_auto` dips under the last lines.
+- **The renderer is PIL frames piped to ffmpeg, one cached segment per shot, run in parallel.** A full 5-minute 1080p render took about 50 s on 7 workers.
+- **`sed -i ''` fails inside the nix-shell (GNU sed).** Use Python for in-place edits there.
+- **Face/people focus for camera moves:** `youtube/year-in-review/tools/focus.swift` uses Apple Vision and handles 135 photos in about 1 s. Build it outside the nix SDK with `env -u SDKROOT -u DEVELOPER_DIR -u NIX_CFLAGS_COMPILE -u NIX_LDFLAGS PATH=/usr/bin:/bin /usr/bin/swiftc -O -sdk "$(xcrun --show-sdk-path)" focus.swift`; inside the nix-shell, swiftc picks up nix's macOS 11 SDK and fails. Ignore faces smaller than 0.25% of the frame: a single stray face at the edge of a group photo otherwise pulls the camera there.
+- **Put a quiet moment inside the song's own bridge:** measure the track's loudness in 5 s steps, then set the music offset so the segment's first shot lands just after the band drops out. This avoids switching songs.
+- **On-camera cut-ins from our streams:** VO clips store `src = vid@start`. To sync, download the same range with `yt-dlp --force-keyframes-at-cuts --download-sections "*start-end"`, then check by cross-correlating the clip's audio against the VO wav (ours came within 0.05 s). Streams top out at 720p, and some moments show a slide with Pastor Josh only picture-in-picture, so check a frame first.
+- **Phone videos from a zip:** `youtube/year-in-review/tools/extract_clips.py` streams each one out and re-encodes it. At CRF 20, 1080p, the mezzanines still averaged about 30 MB; trim them to the moments actually used once the edit settles.
+- **rclone uploads can hang silently** (`--tpslimit 1` with 256M chunks sat for 90 minutes). Run them with `--log-file` and `--stats` so a stall shows up.
+- **Public Google Photos shared albums without a browser:** `curl -sL -A Mozilla/5.0 <share link>` returns HTML whose largest `AF_initDataCallback` data array is the item list (key, base url, w, h, capture ms, added ms; videos carry a `76647426` dict). Download photos with `<url>=d`, videos with `<url>=m37`; a thumbnail is `<url>=w400-h400`. `=m37` sometimes returns 0 bytes: retry. Diff by media key to find new items. An album can hold far more than an earlier zip export of it, so list the album itself before saying media isn't there.
+- **Review copies:** `render.py --debug-ids` burns the 0-based shot # and media refs and caches to `build/seg_dbg`. Reviewers quote the # back; map with `TL["shots"][n]`, not 1-based enumeration.
+- **Segment cache keys include `STYLE_VERSION`:** bump it whenever drawing code changes (captions, titles), or old segments come back.
+- **Quiet words under music:** duck music with look-ahead (0.4 s before each VO span), and lift a soft word with `tools/vo_lift.py` (ramped gain). Check with RMS per 100 ms; a word still 9 dB under its neighbours gets lost. Noise just before a cut can be heard as a word ("that"), so mute it with a negative lift.
+- **Hand-corrected captions:** align corrected text to Whisper tokens by token count per cue (`captions_edit.py` prints MISMATCH); far more robust than fuzzy matching.
+- **Tracked text:** don't add tracking after the last glyph, or titles sit off-centre; crop text layers to their ink box.
+- **SendUserFile caps at 30 MiB:** a 7-minute 1280-wide phone copy fits at ~460k video + 96k AAC.
+- **4K camera clip, faces too small:** cut a crop/scale push-in from the card original with ffmpeg time expressions (`crop=w='iw/Z':...` with smoothstep in t). HEVC seeking can make the first frame magenta: seek ~1 s earlier and `trim`.
+- **4K from the same timeline:** `render.py --4k` sets a scale S=2; every pixel constant goes through `px()` (fonts, blurs, pads, gaps, upscale thresholds) and segments cache to `build/seg_x2`. Check a few shots side by side against HD before the full run. A 7-minute 4K render is about 1.1 GB.
+- **Quiet room-mic voice next to studio lines:** `tools/vo_clean.py` (noise-floor Wiener filter, then EQ matched to reference lines, then loudnorm) lowers the hiss that levelling brings up. It doesn't remove room echo. It keeps the cut's exact length, so it's a drop-in swap.
+- **Lip sync on a sound-on clip:** a `cue(vo, offset)` delays the audio by `offset` against the clip start. Start the clip `offset` seconds earlier than the VO's source time, or a speaker on camera will be visibly out of sync.
+- **Photo drops from a shared Drive folder:** `rclone --drive-root-folder-id <id> copy gdrive: <dir>`; convert HEIC with `sips -s format jpeg`; the EXIF date is in ifd 0x8769, tag 36867.
+- **Wide photos in a 3-up grid get side-cropped:** pass `pad=[ref]` so the whole photo shows on a blurred background.
+- **rtk rewrites `find` and `sed -i`:** use `/usr/bin/find … -delete` and Python replacements instead.

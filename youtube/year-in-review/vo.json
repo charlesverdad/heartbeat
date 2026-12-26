@@ -1,0 +1,167 @@
+[
+ {
+  "id": "v01_theme",
+  "vid": "x2-X6gQx590",
+  "t": 3287,
+  "len": 60,
+  "first": "the theme for this year",
+  "last": "full life in christ",
+  "last_occ": "first"
+ },
+ {
+  "id": "v01b_notmediocre",
+  "raw": "v01_theme",
+  "vid": "x2-X6gQx590",
+  "t": 3287,
+  "len": 60,
+  "first": "i really believe that god",
+  "last": "good life"
+ },
+ {
+  "id": "v02_question",
+  "vid": "x2-X6gQx590",
+  "t": 3426,
+  "len": 16,
+  "first": "so questions that we're asking",
+  "last": "look like"
+ },
+ {
+  "id": "v03_worship",
+  "vid": "x2-X6gQx590",
+  "t": 6407,
+  "len": 20,
+  "first": "i dream about that community",
+  "last": "like this"
+ },
+ {
+  "id": "v04_camp",
+  "vid": "CbPqCJcPjlY",
+  "t": 2538,
+  "len": 40,
+  "first": "now we are here",
+  "last": "walks of life"
+ },
+ {
+  "id": "v05_church",
+  "vid": "YgYa4DR6QOo",
+  "t": 1578,
+  "len": 36,
+  "first": "church is not the building",
+  "last": "brought together"
+ },
+ {
+  "id": "v06_babies",
+  "vid": "YoAGy5khXD4",
+  "t": 2037,
+  "len": 10,
+  "first": "we've been blessed",
+  "last": "in the church"
+ },
+ {
+  "id": "v07_leaders",
+  "vid": "_UxOgJ8YxyY",
+  "t": 3242,
+  "len": 16,
+  "first": "leaders from this church",
+  "last": "next generation"
+ },
+ {
+  "id": "v08_multiply",
+  "vid": "YoAGy5khXD4",
+  "t": 2370,
+  "len": 14,
+  "first": "we have been such",
+  "last": "left and right"
+ },
+ {
+  "id": "v09_rhythm",
+  "vid": "wH7dUv59Fss",
+  "t": 4188,
+  "len": 13,
+  "first": "so coming to house church",
+  "last": "now you love it"
+ },
+ {
+  "id": "v10_ptw",
+  "vid": "0A6JbtzTCyc",
+  "t": 3888,
+  "len": 10,
+  "first": "practicing the way of jesus",
+  "last": "into his life"
+ },
+ {
+  "id": "v11_whatayear",
+  "vid": "T2gyxvhC2T4",
+  "t": 2924,
+  "len": 42,
+  "first": "wow",
+  "last": "we indeed have full life",
+  "last_occ": "first"
+ },
+ {
+  "id": "v12_place",
+  "vid": "rQ-vYOK5-CQ",
+  "t": 5599,
+  "len": 16,
+  "first": "jesus died for you",
+  "last": "there now"
+ },
+ {
+  "id": "v13_valuable",
+  "vid": "T2gyxvhC2T4",
+  "t": 4518,
+  "len": 12,
+  "first": "you are valuable",
+  "last": "died for you"
+ },
+ {
+  "id": "v14_beginning",
+  "vid": "0A6JbtzTCyc",
+  "t": 4209,
+  "len": 12,
+  "first": "it's only the beginning",
+  "last": "the beginning"
+ },
+ {
+  "id": "v15_2027",
+  "vid": "T2gyxvhC2T4",
+  "t": 5535,
+  "len": 24,
+  "first": "as your pastor",
+  "last": "own heart"
+ },
+ {
+  "id": "v16_shout",
+  "vid": "T2gyxvhC2T4",
+  "t": 2875,
+  "len": 12,
+  "first": "one two go",
+  "last": "full life in christ"
+ },
+ {
+  "id": "v00_testimony",
+  "vid": "FMhIfiXiykk",
+  "t": 5980,
+  "len": 22,
+  "first": "what if this next year",
+  "last": "life turns around"
+ },
+ {
+  "id": "v00_fulllife",
+  "vid": "FMhIfiXiykk",
+  "t": 6050,
+  "len": 22,
+  "first": "do you know what full life looks like",
+  "last": "next year is all about"
+ },
+ {
+  "id": "v00_john10",
+  "vid": "FMhIfiXiykk",
+  "t": 6037,
+  "len": 19,
+  "raw": "v00_john10",
+  "first": "because i really believe jesus",
+  "last": "have it to what full",
+  "last_occ": "last"
+ }
+]
